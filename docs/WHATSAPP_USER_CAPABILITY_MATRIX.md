@@ -27,7 +27,7 @@ verified during this audit.
 |---:|---|---|---|---|
 | 1 | Check whether the linked WhatsApp runtime is connected | PROVEN | `get_runtime_health` | yes |
 | 2 | Pair this product as a linked device by QR | PROVEN | guided installation/runtime | yes |
-| 3 | Pair by phone-number code | ABSENT | no MCP/setup path | yes |
+| 3 | Pair by phone-number code | IMPLEMENTED | `bob-whatsapp pair --phone <E164>` / `--pair-only --phone` | yes |
 | 4 | View the linked account identity | PARTIAL | runtime health exposes bounded identity | yes |
 | 5 | Change own display name | IMPLEMENTED | synchronized `set_display_name` | yes |
 | 6 | Change own About text | IMPLEMENTED | `set_about_text` | yes |

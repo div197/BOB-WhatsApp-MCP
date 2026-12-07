@@ -9,6 +9,7 @@ from urllib.error import URLError
 from urllib.request import urlopen
 from mcp.server import MCPServer
 from mcp.types import ToolAnnotations
+from bob_whatsapp_mcp import __version__
 from bob_whatsapp_mcp.bridge_manager import ManagedBridge, ensure_bridge_running
 from bob_whatsapp_mcp.paths import sqlite_ro_uri
 from bob_whatsapp_mcp.runtime_control import DraftStore, RuntimeControl
@@ -113,6 +114,8 @@ mcp = MCPServer(
     "bob-whatsapp-mcp",
     title="BOB WhatsApp MCP",
     description="Universal local-first WhatsApp search, context, media, and governed messaging tools for MCP agents.",
+    website_url="https://github.com/div197/BOB-WhatsApp-MCP",
+    version=__version__,
     lifespan=_server_lifespan,
     instructions=(
         f"Local-first governed WhatsApp tools for {OWNER_NAME} (BOB WhatsApp MCP). Read-only tools may be used "
@@ -227,7 +230,7 @@ def whatsapp_status() -> str:
         "runtime": RUNTIME.public_status(),
     }
     try:
-        with sqlite3.connect(MESSAGES_DB_PATH, timeout=5) as connection:
+        with sqlite3.connect(sqlite_ro_uri(MESSAGES_DB_PATH), uri=True, timeout=5) as connection:
             connection.execute("PRAGMA busy_timeout = 5000")
             status["chat_count"] = connection.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
             status["message_count"] = connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
@@ -325,7 +328,7 @@ def get_runtime_health() -> Dict[str, Any]:
         return blocked
     database = {"available": False, "messages": 0, "latest_message": None}
     try:
-        with sqlite3.connect(MESSAGES_DB_PATH, timeout=5) as connection:
+        with sqlite3.connect(sqlite_ro_uri(MESSAGES_DB_PATH), uri=True, timeout=5) as connection:
             connection.execute("PRAGMA busy_timeout = 5000")
             row = connection.execute("SELECT COUNT(*), MAX(timestamp) FROM messages").fetchone()
             database = {"available": True, "messages": row[0], "latest_message": row[1]}

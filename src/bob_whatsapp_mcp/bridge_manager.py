@@ -37,20 +37,27 @@ class ManagedBridge:
     pid: int | None
     started_by_us: bool
     process: subprocess.Popen[bytes] | None = None
+    runtime_file: Path | None = None
 
     def stop(self) -> None:
         if not self.started_by_us or self.process is None:
             return
-        if self.process.poll() is not None:
-            return
-        try:
-            self.process.terminate()
-            self.process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait(timeout=3)
-        except OSError:
-            pass
+        if self.process.poll() is None:
+            try:
+                self.process.terminate()
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=3)
+            except OSError:
+                pass
+        if self.runtime_file is not None and self.runtime_file.is_file():
+            try:
+                meta = json.loads(self.runtime_file.read_text(encoding="utf-8"))
+                if isinstance(meta, dict) and meta.get("pid") == self.pid:
+                    self.runtime_file.unlink(missing_ok=True)
+            except (OSError, ValueError, TypeError):
+                pass
 
 
 def read_runtime_metadata(state_dir: Path) -> dict[str, Any] | None:
@@ -179,10 +186,11 @@ def ensure_bridge_running(
                     pid=proc.pid,
                     started_by_us=True,
                     process=proc,
+                    runtime_file=runtime_file,
                 )
         time.sleep(0.25)
 
-    ManagedBridge(api_base_url="", port=0, pid=proc.pid, started_by_us=True, process=proc).stop()
+    ManagedBridge(api_base_url="", port=0, pid=proc.pid, started_by_us=True, process=proc, runtime_file=runtime_file).stop()
     return None
 
 
@@ -293,8 +301,8 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
         "After=network-online.target\n\n"
         "[Service]\n"
         f"WorkingDirectory={bridge_bin.parent}\n"
-        f"Environment=BOB_WHATSAPP_HOME={state_dir}\n"
-        f"Environment=BOB_WHATSAPP_BRIDGE_TOKEN_FILE={token_file}\n"
+        f'Environment="BOB_WHATSAPP_HOME={state_dir}"\n'
+        f'Environment="BOB_WHATSAPP_BRIDGE_TOKEN_FILE={token_file}"\n'
         f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
         "RestartSec=5\n\n"

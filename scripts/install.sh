@@ -3,8 +3,15 @@ set -euo pipefail
 
 # BOB WhatsApp MCP — Universal macOS & Linux Installer
 REPO_URL="${BOB_WHATSAPP_REPO:-https://github.com/div197/BOB-WhatsApp-MCP.git}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+ROOT_DIR=""
+if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
+  SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
+  CANDIDATE_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+  if [[ -f "$CANDIDATE_ROOT/bridge/go.mod" ]]; then
+    ROOT_DIR="$CANDIDATE_ROOT"
+  fi
+fi
 
 echo "==> BOB WhatsApp MCP Installer (macOS / Linux)"
 
@@ -14,18 +21,33 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
-if [[ -f "$ROOT_DIR/bridge/go.mod" ]] && command -v go >/dev/null 2>&1; then
+if [[ -n "$ROOT_DIR" ]] && command -v go >/dev/null 2>&1; then
   echo "==> Building pure-Go WhatsApp bridge (CGO_ENABLED=0)..."
   (
     cd "$ROOT_DIR/bridge"
-    CGO_ENABLED=0 go build -ldflags="-s -w" -o "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge" .
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge" .
   )
   chmod +x "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge"
   echo "==> Installing bob-whatsapp-mcp from local checkout..."
   uv tool install --force --editable "$ROOT_DIR"
+elif command -v git >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  echo "==> Cloning repository and building pure-Go WhatsApp bridge..."
+  git clone --depth 1 "$REPO_URL" "$TMP_DIR/repo"
+  (
+    cd "$TMP_DIR/repo/bridge"
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP_DIR/repo/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge" .
+  )
+  chmod +x "$TMP_DIR/repo/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge"
+  echo "==> Installing bob-whatsapp-mcp with bundled bridge binary..."
+  uv tool install --force "$TMP_DIR/repo"
 else
-  echo "==> Installing bob-whatsapp-mcp package..."
-  uv tool install --force bob-whatsapp-mcp || uv tool install --force "git+$REPO_URL"
+  echo "==> Installing bob-whatsapp-mcp package (prebuilt wheel path)..."
+  if ! uv tool install --force bob-whatsapp-mcp; then
+    echo "Prebuilt PyPI wheel unavailable; install Go 1.26+ and Git to build from $REPO_URL cleanly, or use Docker." >&2
+    exit 1
+  fi
 fi
 
 echo

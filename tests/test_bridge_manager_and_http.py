@@ -136,8 +136,10 @@ s.serve_forever()
             try:
                 spawned = ensure_bridge_running(mock_state, configured_url="http://127.0.0.1:0/api", auto_start=True)
                 assert spawned is not None and spawned.started_by_us is True
+                assert (mock_state / "bridge.runtime.json").is_file()
                 assert probe_bridge_status(spawned.api_base_url)["connected"] is True
                 spawned.stop()
+                assert not (mock_state / "bridge.runtime.json").exists()
             finally:
                 if prev_bin is None:
                     os.environ.pop("BOB_WHATSAPP_BRIDGE_BIN", None)

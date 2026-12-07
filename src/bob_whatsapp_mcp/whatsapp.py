@@ -57,7 +57,7 @@ def _diagnostic(*args: Any, **kwargs: Any) -> None:
 
 
 def _connect_db() -> sqlite3.Connection:
-    connection = sqlite3.connect(MESSAGES_DB_PATH, timeout=5)
+    connection = sqlite3.connect(sqlite_ro_uri(MESSAGES_DB_PATH), uri=True, timeout=5)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout = 5000")
     return connection

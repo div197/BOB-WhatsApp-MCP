@@ -153,6 +153,7 @@ def setup_client(
     if normalized_client == "gemini":
         gemini_bin = shutil.which("gemini")
         if gemini_bin and not dry_run:
+            subprocess.run([gemini_bin, "mcp", "remove", "--scope", "user", SERVER_NAME], check=False, capture_output=True)
             subprocess.run([gemini_bin, "mcp", "add", "--scope", "user", SERVER_NAME, command, *args], check=True)
             return {"client": normalized_client, "method": "cli", "command": [command, *args]}
         res = _json_config_upsert(Path.home() / ".gemini" / "settings.json", "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
@@ -162,8 +163,9 @@ def setup_client(
         claude_bin = shutil.which("claude")
         if claude_bin and not dry_run:
             exists = subprocess.run([claude_bin, "mcp", "get", SERVER_NAME], check=False, capture_output=True)
-            if exists.returncode != 0:
-                subprocess.run([claude_bin, "mcp", "add", "--scope", "user", SERVER_NAME, "--", command, *args], check=True)
+            if exists.returncode == 0:
+                subprocess.run([claude_bin, "mcp", "remove", "--scope", "user", SERVER_NAME], check=False, capture_output=True)
+            subprocess.run([claude_bin, "mcp", "add", "--scope", "user", SERVER_NAME, "--", command, *args], check=True)
             return {"client": normalized_client, "method": "cli", "command": [command, *args]}
         res = _json_config_upsert(Path.home() / ".claude.json", "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
         return {"client": normalized_client, "method": "json", **res}
@@ -173,8 +175,9 @@ def setup_client(
     skill_path = _install_codex_skill(dry_run)
     if codex_bin and not dry_run:
         exists = subprocess.run([codex_bin, "mcp", "get", SERVER_NAME], check=False, capture_output=True)
-        if exists.returncode != 0:
-            subprocess.run([codex_bin, "mcp", "add", SERVER_NAME, "--", command, *args], check=True)
+        if exists.returncode == 0:
+            subprocess.run([codex_bin, "mcp", "remove", SERVER_NAME], check=False, capture_output=True)
+        subprocess.run([codex_bin, "mcp", "add", SERVER_NAME, "--", command, *args], check=True)
         return {"client": normalized_client, "method": "cli", "skill_path": skill_path, "command": [command, *args]}
     return {
         "client": normalized_client,

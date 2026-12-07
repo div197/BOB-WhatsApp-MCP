@@ -8,4 +8,4 @@
 - Built cross-platform `bob-whatsapp` / `bob-whatsapp-mcp` Python package with OS-native state directories (`%LOCALAPPDATA%`, `~/Library/Application Support`, `$XDG_STATE_HOME`), auto-managed bridge sidecar, native OS service installers (`launchd`, `systemd --user`, Windows Task Scheduler), and multi-client `setup` adapters (Antigravity, Claude Code, Claude Desktop, Codex, Gemini CLI, Cursor, Windsurf, VS Code).
 - Added modular MCP toolsets (`core` 26, `social` 83, `orchestrator` 57, `full` 114) and dual transports (`stdio` + bearer-protected `streamable-http`).
 - Added built-in AES-256-GCM encrypted backup/restore (with optional GPG), LID-to-PN chat unification, and iOS/Android `.zip`/`.txt` WhatsApp export importer.
-- Added 3-OS GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`), PEP 425 wheel builder, installers (`install.sh` / `install.ps1`), Dockerfiles, and `server.json` MCP Registry manifest.
+- Added cross-platform verification gate (`scripts/verify-all.py`), 6-target CGO-free Go build matrix, PEP 425 wheel builder, installers (`install.sh` / `install.ps1`), Dockerfiles, and `server.json` MCP Registry manifest.

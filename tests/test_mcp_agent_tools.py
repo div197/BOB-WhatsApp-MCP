@@ -206,7 +206,10 @@ async def verify_mcp_contract() -> None:
 
     async with stdio_client(parameters) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
-            await session.initialize()
+            init = await session.initialize()
+            server_info = model_field(init, "server_info", "serverInfo")
+            assert server_info.name == "bob-whatsapp-mcp"
+            assert server_info.version == "0.1.0"
             listed = await session.list_tools()
             tools = {tool.name: tool for tool in listed.tools}
 

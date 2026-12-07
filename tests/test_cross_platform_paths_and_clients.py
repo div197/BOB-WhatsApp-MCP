@@ -47,13 +47,14 @@ def main() -> None:
 
         with patch.object(Path, "home", return_value=fake_home):
             clients.setup_client("antigravity", toolset="core")
+            clients.setup_client("antigravity", toolset="full")
             clients.setup_client("cursor", toolset="social")
             clients.setup_client("vscode", toolset="core", workspace_dir=root)
 
             ag_data = json.loads(antigravity_cfg.read_text(encoding="utf-8"))
             assert "existing-tool" in ag_data["mcpServers"]
             assert clients.SERVER_NAME in ag_data["mcpServers"]
-            assert "--toolset" in ag_data["mcpServers"][clients.SERVER_NAME]["args"]
+            assert "full" in ag_data["mcpServers"][clients.SERVER_NAME]["args"]
 
             vs_data = json.loads((root / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
             assert vs_data["servers"][clients.SERVER_NAME]["type"] == "stdio"
@@ -62,6 +63,19 @@ def main() -> None:
             ag_after = json.loads(antigravity_cfg.read_text(encoding="utf-8"))
             assert "existing-tool" in ag_after["mcpServers"]
             assert clients.SERVER_NAME not in ag_after["mcpServers"]
+
+        # Verify read-only SQLite access never creates a spurious empty messages.db
+        missing_db = root / "missing-store" / "messages.db"
+        missing_db.parent.mkdir(parents=True)
+        from bob_whatsapp_mcp import whatsapp
+
+        prev_db = whatsapp.MESSAGES_DB_PATH
+        whatsapp.MESSAGES_DB_PATH = str(missing_db)
+        try:
+            assert whatsapp.search_contacts("alice") == []
+            assert not missing_db.exists()
+        finally:
+            whatsapp.MESSAGES_DB_PATH = prev_db
 
     # Verify OS state directory helper honors override
     with patch.dict(os.environ, {"BOB_WHATSAPP_HOME": "/custom/bob-home"}):
