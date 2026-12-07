@@ -1,0 +1,24 @@
+# WinGet Package Manifest Template (update InstallerUrl and InstallerSha256 from `scripts/release-local.py` CHECKSUMS.txt)
+PackageIdentifier: div197.BOBWhatsAppMCP
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Divyanshu Singh Chouhan (@div197)
+PackageName: BOB WhatsApp MCP
+PackageUrl: https://github.com/div197/BOB-WhatsApp-MCP
+License: MIT
+ShortDescription: Universal, local-first, governed WhatsApp MCP server and pure-Go linked-device bridge.
+Installers:
+  - Architecture: x64
+    InstallerType: portable
+    InstallerUrl: https://example.invalid/bob-whatsapp-bridge-windows-amd64.exe
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_CHECKSUMS_TXT
+    Commands:
+      - bob-whatsapp-bridge
+  - Architecture: arm64
+    InstallerType: portable
+    InstallerUrl: https://example.invalid/bob-whatsapp-bridge-windows-arm64.exe
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_CHECKSUMS_TXT
+    Commands:
+      - bob-whatsapp-bridge
+ManifestType: singleton
+ManifestVersion: 1.6.0

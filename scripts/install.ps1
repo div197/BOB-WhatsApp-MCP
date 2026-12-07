@@ -33,6 +33,24 @@ if ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
     Write-Host "==> Installing bob-whatsapp-mcp from local checkout..."
     uv tool install --force --editable $RootDir
     if ($LASTEXITCODE -ne 0) { throw "uv tool install failed" }
+} elseif ($env:BOB_WHATSAPP_WHEEL_URL) {
+    $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("bob-wa-" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $TempRoot | Out-Null
+    try {
+        $WheelFile = Join-Path $TempRoot "bob_whatsapp_mcp.whl"
+        Write-Host "==> Downloading verified platform wheel..."
+        Invoke-WebRequest -Uri $env:BOB_WHATSAPP_WHEEL_URL -OutFile $WheelFile
+        if ($env:BOB_WHATSAPP_WHEEL_SHA256) {
+            $ActualHash = (Get-FileHash -Path $WheelFile -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($ActualHash -ne $env:BOB_WHATSAPP_WHEEL_SHA256.ToLowerInvariant()) {
+                throw "Wheel SHA-256 mismatch: expected $($env:BOB_WHATSAPP_WHEEL_SHA256), got $ActualHash"
+            }
+        }
+        uv tool install --force $WheelFile
+        if ($LASTEXITCODE -ne 0) { throw "uv tool install failed" }
+    } finally {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TempRoot
+    }
 } elseif ((Get-Command git -ErrorAction SilentlyContinue) -and (Get-Command go -ErrorAction SilentlyContinue)) {
     $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("bob-wa-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $TempRoot | Out-Null

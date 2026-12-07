@@ -31,6 +31,7 @@ CORE_TOOLS: frozenset[str] = frozenset(
         "react_to_message",
         "mark_as_read",
         "set_presence",
+        "request_media_retry",
         "get_group_info",
         "list_joined_groups",
     }
@@ -39,11 +40,13 @@ CORE_TOOLS: frozenset[str] = frozenset(
 SOCIAL_EXTRA_TOOLS: frozenset[str] = frozenset(
     {
         "revoke_message",
+        "delete_message_for_me",
         "star_message",
         "archive_chat",
         "pin_chat",
         "mute_chat",
         "request_history_sync",
+        "get_poll_results",
         "get_group_invite_link",
         "inspect_group_invite_link",
         "list_group_join_requests",
@@ -78,7 +81,9 @@ SOCIAL_EXTRA_TOOLS: frozenset[str] = frozenset(
         "send_contact_card",
         "send_location",
         "send_sticker",
+        "send_group_event",
         "forward_text_message",
+        "forward_media_message",
         "list_followed_channels",
         "get_channel_info",
         "inspect_channel_invite",
@@ -91,6 +96,7 @@ SOCIAL_EXTRA_TOOLS: frozenset[str] = frozenset(
         "react_to_channel_post",
         "subscribe_channel_updates",
         "get_status_audience",
+        "post_text_status",
         "mark_status_viewed",
         "react_to_status",
         "list_call_events",
@@ -100,6 +106,8 @@ SOCIAL_EXTRA_TOOLS: frozenset[str] = frozenset(
 
 ORCHESTRATOR_EXTRA_TOOLS: frozenset[str] = frozenset(
     {
+        "index_chat_memory",
+        "search_chat_memory",
         "register_conversation_agent",
         "list_conversation_agents",
         "configure_conversation_agent",

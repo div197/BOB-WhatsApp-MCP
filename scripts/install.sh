@@ -30,6 +30,23 @@ if [[ -n "$ROOT_DIR" ]] && command -v go >/dev/null 2>&1; then
   chmod +x "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge"
   echo "==> Installing bob-whatsapp-mcp from local checkout..."
   uv tool install --force --editable "$ROOT_DIR"
+elif [[ -n "${BOB_WHATSAPP_WHEEL_URL:-}" ]]; then
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  WHEEL_FILE="$TMP_DIR/bob_whatsapp_mcp.whl"
+  echo "==> Downloading verified platform wheel..."
+  curl -fsSL "$BOB_WHATSAPP_WHEEL_URL" -o "$WHEEL_FILE"
+  if [[ -n "${BOB_WHATSAPP_WHEEL_SHA256:-}" ]]; then
+    if command -v sha256sum >/dev/null 2>&1; then
+      echo "$BOB_WHATSAPP_WHEEL_SHA256  $WHEEL_FILE" | sha256sum -c -
+    elif command -v shasum >/dev/null 2>&1; then
+      echo "$BOB_WHATSAPP_WHEEL_SHA256  $WHEEL_FILE" | shasum -a 256 -c -
+    else
+      echo "No SHA-256 verification utility found to check BOB_WHATSAPP_WHEEL_SHA256" >&2
+      exit 1
+    fi
+  fi
+  uv tool install --force "$WHEEL_FILE"
 elif command -v git >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT

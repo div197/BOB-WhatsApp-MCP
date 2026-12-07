@@ -9,6 +9,7 @@ import sys
 
 from bob_whatsapp_mcp import audio
 from bob_whatsapp_mcp.paths import default_state_dir, sqlite_ro_uri
+from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
 _DEFAULT_STATE_DIR = default_state_dir()
 DEFAULT_MESSAGES_DB_PATH = str(_DEFAULT_STATE_DIR / "bridge" / "store" / "messages.db")
@@ -45,6 +46,11 @@ def _bridge_headers() -> Dict[str, str]:
             with open(BRIDGE_TOKEN_FILE, encoding="utf-8") as stream:
                 token = stream.read().strip()
         except OSError:
+            token = ""
+    if not token and detect_secret_backend() != "private_file":
+        try:
+            token = load_native_secret(default_state_dir(), "bridge.token")
+        except Exception:
             token = ""
     if token:
         headers["X-BOB-Bridge-Token"] = token
@@ -188,6 +194,7 @@ def get_message_state(message_id: str, chat_jid: str = "") -> Dict[str, Any]:
         }
         edited_column = "edited_at" if "edited_at" in message_columns else "NULL AS edited_at"
         deleted_column = "deleted_at" if "deleted_at" in message_columns else "NULL AS deleted_at"
+        filename_column = "filename" if "filename" in message_columns else "'' AS filename"
         semantic_columns = _semantic_select(connection).lstrip(", ")
         filters = "id = ?"
         parameters: list[Any] = [message_id]
@@ -198,7 +205,7 @@ def get_message_state(message_id: str, chat_jid: str = "") -> Dict[str, Any]:
             dict(row)
             for row in connection.execute(
                 f"""SELECT id, chat_jid, sender, content, timestamp, is_from_me,
-                media_type, filename, {edited_column}, {deleted_column}, {semantic_columns}
+                media_type, {filename_column}, {edited_column}, {deleted_column}, {semantic_columns}
                 FROM messages WHERE {filters} ORDER BY timestamp DESC""",
                 parameters,
             )
@@ -261,6 +268,14 @@ def get_message_state(message_id: str, chat_jid: str = "") -> Dict[str, Any]:
                             (message_id,),
                         )
                     ]
+            if "media_retry_requests" in tables:
+                retry_row = connection.execute(
+                    """SELECT status, COALESCE(error_code,'') AS error_code, updated_at
+                    FROM media_retry_requests WHERE message_id = ? AND chat_jid = ?""",
+                    (message_id, target_chat),
+                ).fetchone()
+                if retry_row is not None:
+                    state["media_retry"] = dict(retry_row)
             states.append(state)
         return {"success": True, "message_id": message_id, "states": states}
     except sqlite3.Error as error:
@@ -1415,3 +1430,125 @@ def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) 
         return True, results
     except Exception as e:
         return False, []
+
+
+def request_media_retry(message_id: str, chat_jid: str, operation_id: str) -> Dict[str, Any]:
+    """Ask the paired phone to re-upload expired WhatsApp media via encrypted retry receipt."""
+    return _post_governed_mutation(
+        "media/retry",
+        {"message_id": message_id, "chat_jid": chat_jid, "idempotency_key": operation_id},
+        timeout=30,
+    )
+
+
+def get_media_retry_status(message_id: str, chat_jid: str) -> Dict[str, Any]:
+    """Read local asynchronous media retry recovery status without hitting WhatsApp."""
+    return _get_bridge_data("media/retry", {"message_id": message_id, "chat_jid": chat_jid})
+
+
+def delete_message_for_me(
+    chat_jid: str,
+    message_id: str,
+    delete_media: bool,
+    operation_id: str,
+) -> Dict[str, Any]:
+    """Delete a message locally across the owner's linked devices via WhatsApp app-state sync."""
+    return _post_governed_mutation(
+        "message/delete-for-me",
+        {
+            "chat_jid": chat_jid,
+            "message_id": message_id,
+            "delete_media": delete_media,
+            "idempotency_key": operation_id,
+        },
+        timeout=20,
+    )
+
+
+def get_poll_results(poll_message_id: str, chat_jid: str = "") -> Dict[str, Any]:
+    """Aggregate locally observed decrypted poll votes against the source poll options."""
+    if not poll_message_id.strip():
+        return {"success": False, "message": "poll_message_id is required"}
+    try:
+        with _connect_db() as conn:
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+            if "message_kind" not in cols or "structured_data" not in cols:
+                return {"success": False, "message": "Poll schema columns require bridge schema v2"}
+            deleted_filter = "AND deleted_at IS NULL" if "deleted_at" in cols else ""
+            if chat_jid.strip():
+                polls = conn.execute(
+                    f"""SELECT id, chat_jid, sender, timestamp, structured_data FROM messages
+                    WHERE id = ? AND chat_jid = ? AND message_kind = 'poll' {deleted_filter}""",
+                    (poll_message_id, chat_jid),
+                ).fetchall()
+            else:
+                polls = conn.execute(
+                    f"""SELECT id, chat_jid, sender, timestamp, structured_data FROM messages
+                    WHERE id = ? AND message_kind = 'poll' {deleted_filter}""",
+                    (poll_message_id,),
+                ).fetchall()
+            if not polls:
+                return {"success": False, "message": "Poll message not found"}
+            if len(polls) > 1:
+                return {
+                    "success": False,
+                    "message": "Multiple chats match this poll_message_id; pass chat_jid explicitly",
+                    "matching_chats": [str(row["chat_jid"]) for row in polls],
+                }
+            poll = polls[0]
+            target_chat = str(poll["chat_jid"])
+            meta = _decode_structured(poll["structured_data"])
+            options = [str(opt) for opt in meta.get("options", []) if str(opt).strip()]
+            counts: Dict[str, int] = {opt: 0 for opt in options}
+
+            vote_rows = conn.execute(
+                f"""SELECT id, sender, timestamp, structured_data FROM messages
+                WHERE chat_jid = ? AND message_kind = 'poll_vote' {deleted_filter}
+                ORDER BY timestamp ASC, rowid ASC""",
+                (target_chat,),
+            ).fetchall()
+
+            latest_by_voter: Dict[str, Dict[str, Any]] = {}
+            undecrypted_votes = 0
+            for vrow in vote_rows:
+                vdata = _decode_structured(vrow["structured_data"])
+                if vdata.get("poll_message_id") != poll_message_id:
+                    continue
+                if not vdata.get("decrypted"):
+                    undecrypted_votes += 1
+                    continue
+                voter = str(vrow["sender"])
+                selected = [str(opt) for opt in vdata.get("selected_options", []) if str(opt) in counts]
+                latest_by_voter[voter] = {
+                    "voter": voter,
+                    "selected_options": selected,
+                    "timestamp": vrow["timestamp"],
+                }
+
+            for record in latest_by_voter.values():
+                for chosen in record["selected_options"]:
+                    counts[chosen] = counts.get(chosen, 0) + 1
+
+            total_voters = len(latest_by_voter)
+            tally = [
+                {
+                    "option": opt,
+                    "votes": counts[opt],
+                    "share": round(counts[opt] / total_voters, 4) if total_voters else 0.0,
+                }
+                for opt in options
+            ]
+            return {
+                "success": True,
+                "untrusted_content": True,
+                "chat_jid": target_chat,
+                "poll_message_id": poll_message_id,
+                "question": meta.get("question", ""),
+                "selectable_count": int(meta.get("selectable_count") or 0),
+                "total_voters": total_voters,
+                "undecrypted_votes": undecrypted_votes,
+                "options": tally,
+                "votes": list(latest_by_voter.values()),
+            }
+    except sqlite3.Error as error:
+        return {"success": False, "message": f"Failed to read poll results: {error}"}

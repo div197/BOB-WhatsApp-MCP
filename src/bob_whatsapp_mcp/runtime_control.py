@@ -20,6 +20,7 @@ from bob_whatsapp_mcp.paths import (
     ensure_private_dir,
     ensure_private_file,
 )
+from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
 
 Capability = Literal["read", "write", "destructive"]
@@ -303,12 +304,23 @@ class RuntimeControl:
 
     def _audit_key(self) -> bytes:
         if not self.audit_key_path.exists():
-            value = secrets.token_hex(32) + "\n"
-            try:
-                create_private_secret_file(self.audit_key_path, value)
-            except FileExistsError:
-                pass
-        raw = self.audit_key_path.read_text(encoding="utf-8").strip()
+            native_hex = ""
+            if detect_secret_backend() != "private_file":
+                try:
+                    native_hex = load_native_secret(self.state_dir, "audit.key")
+                except Exception:
+                    native_hex = ""
+            if native_hex:
+                raw = native_hex.strip()
+            else:
+                value = secrets.token_hex(32) + "\n"
+                try:
+                    create_private_secret_file(self.audit_key_path, value)
+                except FileExistsError:
+                    pass
+                raw = self.audit_key_path.read_text(encoding="utf-8").strip()
+        else:
+            raw = self.audit_key_path.read_text(encoding="utf-8").strip()
         try:
             key = bytes.fromhex(raw)
         except ValueError as error:

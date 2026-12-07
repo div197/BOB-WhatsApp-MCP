@@ -129,6 +129,8 @@ func extractMessageSemantics(msg *waProto.Message) MessageSemantics {
 		semantics.Kind = "location"
 		semantics.SearchText = strings.TrimSpace(location.GetName() + " " + location.GetAddress())
 		payload = map[string]interface{}{"latitude": location.GetDegreesLatitude(), "longitude": location.GetDegreesLongitude(), "name": location.GetName(), "address": location.GetAddress()}
+	case msg.GetEventMessage() != nil:
+		return extractEventMessageSemantics(msg.GetEventMessage())
 	case msg.GetStickerMessage() != nil:
 		sticker := msg.GetStickerMessage()
 		semantics.Kind = "sticker"
@@ -222,6 +224,7 @@ func mustJSON(value interface{}) string {
 type MessageStore struct {
 	db       *sql.DB
 	storeDir string
+	events   *eventBroker
 }
 
 // Initialize message store in the default local store directory
@@ -412,8 +415,12 @@ func NewMessageStoreAt(storeDir string) (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to prepare search index: %v", err)
 	}
+	if err := ensureExtensionSchema(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("failed to initialize bridge extensions: %v", err)
+	}
 
-	return &MessageStore{db: db, storeDir: storeDir}, nil
+	return &MessageStore{db: db, storeDir: storeDir, events: newEventBroker()}, nil
 }
 
 func recordAgentEvent(tx *sql.Tx, kind, messageID, chatJID, actorJID string, occurredAt time.Time, dedupeKey string) error {
@@ -556,7 +563,15 @@ func (store *MessageStore) recordReceipt(receipt *events.Receipt) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, messageID := range receipt.MessageIDs {
+		if strings.TrimSpace(string(messageID)) != "" {
+			store.publishAgentEvent("receipt", string(messageID), receipt.Chat.String(), receipt.MessageSender.String(), receipt.Timestamp)
+		}
+	}
+	return nil
 }
 
 func (store *MessageStore) operationalSummary() map[string]interface{} {
@@ -781,7 +796,13 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if emitAgentEvent {
+		store.publishAgentEvent("message", id, chatJID, sender, timestamp)
+	}
+	return nil
 }
 
 func storeMessageTx(tx *sql.Tx, id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
@@ -873,7 +894,11 @@ func (store *MessageStore) finishSentBridgeMessage(
 	if rows != 1 {
 		return errors.New("bridge operation is not pending")
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	store.publishAgentEvent("message", messageID, chatJID, sender, sentAt)
+	return nil
 }
 
 func (store *MessageStore) finishEditedBridgeMessage(
@@ -935,7 +960,11 @@ func (store *MessageStore) finishEditedBridgeMessage(
 	if rows != 1 {
 		return errors.New("bridge operation is not pending")
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	store.publishAgentEvent("edit", messageID, chatJID, actorJID, editedAt)
+	return nil
 }
 
 func (store *MessageStore) finishReactionBridgeMessage(
@@ -1010,7 +1039,11 @@ func (store *MessageStore) finishReactionBridgeMessage(
 	if rows != 1 {
 		return errors.New("bridge operation is not pending")
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	store.publishAgentEvent("reaction", targetMessageID, chatJID, actorJID, occurredAt)
+	return nil
 }
 
 func (store *MessageStore) finishRevokedBridgeMessage(
@@ -1069,7 +1102,11 @@ func (store *MessageStore) finishRevokedBridgeMessage(
 	if rows != 1 {
 		return errors.New("bridge operation is not pending")
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	store.publishAgentEvent("revoke", targetMessageID, chatJID, actorJID, occurredAt)
+	return nil
 }
 
 func messageMutationTarget(msg *events.Message) (string, string) {
@@ -1171,7 +1208,11 @@ func (store *MessageStore) applyMessageMutation(msg *events.Message) (bool, erro
 	if err = recordAgentEvent(tx, kind, targetID, chatJID, actorJID, msg.Info.Timestamp, dedupeKey); err != nil {
 		return true, err
 	}
-	return true, tx.Commit()
+	if err = tx.Commit(); err != nil {
+		return true, err
+	}
+	store.publishAgentEvent(kind, targetID, chatJID, actorJID, msg.Info.Timestamp)
+	return true, nil
 }
 
 // Get messages from a chat
@@ -1327,23 +1368,31 @@ type AccountActionRequest struct {
 }
 
 type RichMessageRequest struct {
-	Action          string   `json:"action"`
-	Recipient       string   `json:"recipient"`
-	Question        string   `json:"question,omitempty"`
-	Options         []string `json:"options,omitempty"`
-	SelectableCount int      `json:"selectable_count,omitempty"`
-	DisplayName     string   `json:"display_name,omitempty"`
-	VCard           string   `json:"vcard,omitempty"`
-	Latitude        float64  `json:"latitude,omitempty"`
-	Longitude       float64  `json:"longitude,omitempty"`
-	LocationName    string   `json:"location_name,omitempty"`
-	Address         string   `json:"address,omitempty"`
-	StickerPath     string   `json:"sticker_path,omitempty"`
-	Animated        bool     `json:"animated,omitempty"`
-	SourceChatJID   string   `json:"source_chat_jid,omitempty"`
-	SourceMessageID string   `json:"source_message_id,omitempty"`
-	SourceSenderJID string   `json:"source_sender_jid,omitempty"`
-	IdempotencyKey  string   `json:"idempotency_key"`
+	Action             string   `json:"action"`
+	Recipient          string   `json:"recipient"`
+	Question           string   `json:"question,omitempty"`
+	Options            []string `json:"options,omitempty"`
+	SelectableCount    int      `json:"selectable_count,omitempty"`
+	DisplayName        string   `json:"display_name,omitempty"`
+	VCard              string   `json:"vcard,omitempty"`
+	Latitude           float64  `json:"latitude,omitempty"`
+	Longitude          float64  `json:"longitude,omitempty"`
+	LocationName       string   `json:"location_name,omitempty"`
+	Address            string   `json:"address,omitempty"`
+	StickerPath        string   `json:"sticker_path,omitempty"`
+	Animated           bool     `json:"animated,omitempty"`
+	SourceChatJID      string   `json:"source_chat_jid,omitempty"`
+	SourceMessageID    string   `json:"source_message_id,omitempty"`
+	SourceSenderJID    string   `json:"source_sender_jid,omitempty"`
+	Caption            string   `json:"caption,omitempty"`
+	EventName          string   `json:"event_name,omitempty"`
+	EventDescription   string   `json:"event_description,omitempty"`
+	EventStartTime     int64    `json:"event_start_time,omitempty"`
+	EventEndTime       int64    `json:"event_end_time,omitempty"`
+	EventJoinLink      string   `json:"event_join_link,omitempty"`
+	ExtraGuestsAllowed bool     `json:"extra_guests_allowed,omitempty"`
+	IsCanceled         bool     `json:"is_canceled,omitempty"`
+	IdempotencyKey     string   `json:"idempotency_key"`
 }
 
 type ChannelActionRequest struct {
@@ -1359,9 +1408,12 @@ type ChannelActionRequest struct {
 
 type StatusActionRequest struct {
 	Action         string `json:"action"`
-	MessageID      string `json:"message_id"`
-	SenderJID      string `json:"sender_jid"`
+	MessageID      string `json:"message_id,omitempty"`
+	SenderJID      string `json:"sender_jid,omitempty"`
 	Reaction       string `json:"reaction,omitempty"`
+	Text           string `json:"text,omitempty"`
+	BackgroundARGB uint32 `json:"background_argb,omitempty"`
+	Font           int32  `json:"font,omitempty"`
 	IdempotencyKey string `json:"idempotency_key"`
 }
 
@@ -1380,11 +1432,21 @@ func validateRejectCallRequest(req RejectCallRequest) error {
 }
 
 func validateStatusActionRequest(req StatusActionRequest) error {
+	if strings.TrimSpace(req.IdempotencyKey) == "" {
+		return errors.New("idempotency key is required")
+	}
+	if req.Action == "post_text" {
+		trimmed := strings.TrimSpace(req.Text)
+		if trimmed == "" || len(trimmed) > 700 {
+			return errors.New("Status post text must contain 1 to 700 characters")
+		}
+		return nil
+	}
 	if req.Action != "view" && req.Action != "react" {
 		return errors.New("unsupported Status action")
 	}
-	if strings.TrimSpace(req.MessageID) == "" || strings.TrimSpace(req.IdempotencyKey) == "" {
-		return errors.New("message ID and idempotency key are required")
+	if strings.TrimSpace(req.MessageID) == "" {
+		return errors.New("message ID is required")
 	}
 	if _, err := parseUserJID(req.SenderJID, "Status sender"); err != nil {
 		return err
@@ -1539,12 +1601,19 @@ func validateRichMessageRequest(req RichMessageRequest) error {
 		if !filepath.IsAbs(req.StickerPath) {
 			return errors.New("sticker path must be absolute")
 		}
-	case "forward_text":
+	case "forward_text", "forward_media":
 		if strings.TrimSpace(req.SourceMessageID) == "" {
 			return errors.New("forward requires a source message ID")
 		}
 		if _, err := parseRequiredJID(req.SourceChatJID, "source chat"); err != nil {
 			return err
+		}
+	case "event":
+		if strings.TrimSpace(req.EventName) == "" || len(req.EventName) > 200 || req.EventStartTime <= 0 {
+			return errors.New("event requires a bounded name and positive start_time unix timestamp")
+		}
+		if req.EventEndTime > 0 && req.EventEndTime < req.EventStartTime {
+			return errors.New("event end_time must not precede start_time")
 		}
 	default:
 		return errors.New("unsupported rich message action")
@@ -2396,8 +2465,15 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 
 	fmt.Printf("Attempting governed media download...\n")
 
-	// Extract direct path from URL
-	directPath := extractDirectPathFromURL(url)
+	// Extract direct path from recovered direct_path column or stored URL
+	var directPath string
+	_ = messageStore.db.QueryRow(
+		"SELECT COALESCE(direct_path, '') FROM messages WHERE id = ? AND chat_jid = ?",
+		messageID, chatJID,
+	).Scan(&directPath)
+	if strings.TrimSpace(directPath) == "" {
+		directPath = extractDirectPathFromURL(url)
+	}
 
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
@@ -2410,6 +2486,8 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		waMediaType = whatsmeow.MediaAudio
 	case "document":
 		waMediaType = whatsmeow.MediaDocument
+	case "sticker":
+		waMediaType = whatsmeow.MediaImage
 	default:
 		return false, "", "", "", fmt.Errorf("unsupported media type: %s", mediaType)
 	}
@@ -3613,6 +3691,23 @@ func startRESTServerWithToken(client *whatsmeow.Client, messageStore *MessageSto
 				break
 			}
 			message = &waProto.Message{ExtendedTextMessage: &waProto.ExtendedTextMessage{Text: proto.String(content), ContextInfo: &waProto.ContextInfo{IsForwarded: proto.Bool(true), ForwardingScore: proto.Uint32(1)}}}
+		case "forward_media":
+			message, buildErr = buildForwardedMediaMessage(ctx, client, messageStore, req.SourceChatJID, req.SourceMessageID, req.Caption)
+		case "event":
+			evtMsg := &waProto.EventMessage{
+				Name:               proto.String(strings.TrimSpace(req.EventName)),
+				Description:        proto.String(req.EventDescription),
+				StartTime:          proto.Int64(req.EventStartTime),
+				ExtraGuestsAllowed: proto.Bool(req.ExtraGuestsAllowed),
+				IsCanceled:         proto.Bool(req.IsCanceled),
+			}
+			if req.EventEndTime > 0 {
+				evtMsg.EndTime = proto.Int64(req.EventEndTime)
+			}
+			if strings.TrimSpace(req.EventJoinLink) != "" {
+				evtMsg.JoinLink = proto.String(strings.TrimSpace(req.EventJoinLink))
+			}
+			message = &waProto.Message{EventMessage: evtMsg}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if buildErr != nil {
@@ -3826,7 +3921,7 @@ func startRESTServerWithToken(client *whatsmeow.Client, messageStore *MessageSto
 		json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "privacy": result})
 	})
 
-	// Exact Status view/reaction operations reconciled against the governed store.
+	// Exact Status post/view/reaction operations reconciled against the governed store.
 	mux.HandleFunc("/api/status/action", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -3841,14 +3936,61 @@ func startRESTServerWithToken(client *whatsmeow.Client, messageStore *MessageSto
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		payload, _ := json.Marshal(req)
+		operation := bridgeOperationFingerprint("status_"+req.Action, string(payload))
+		if req.Action == "post_text" {
+			reservedID := client.GenerateMessageID()
+			if reservedID == "" {
+				http.Error(w, "failed to allocate WhatsApp Status message ID", http.StatusServiceUnavailable)
+				return
+			}
+			status, prior, reserved, err := messageStore.reserveBridgeOperationWithMessageID(req.IdempotencyKey, operation, string(reservedID))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusConflict)
+				return
+			}
+			if !reserved {
+				writeOperationReplay(w, status, prior, req.IdempotencyKey, messageStore.bridgeOperationMessageID(req.IdempotencyKey))
+				return
+			}
+			bg := req.BackgroundARGB
+			if bg == 0 {
+				bg = 0xFF0F766E
+			}
+			font := waProto.ExtendedTextMessage_FontType(req.Font)
+			msg := &waProto.Message{
+				ExtendedTextMessage: &waProto.ExtendedTextMessage{
+					Text:           proto.String(req.Text),
+					BackgroundArgb: proto.Uint32(bg),
+					TextArgb:       proto.Uint32(0xFFFFFFFF),
+					Font:           &font,
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			resp, sendErr := client.SendMessage(context.Background(), types.StatusBroadcastJID, msg, whatsmeow.SendRequestExtra{ID: reservedID})
+			if sendErr != nil {
+				_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", sendErr.Error(), "")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": sendErr.Error(), "delivery_status": "failed", "idempotency_key": req.IdempotencyKey})
+				return
+			}
+			sender := ""
+			if client.Store.ID != nil {
+				sender = client.Store.ID.User
+			}
+			if err := messageStore.finishSentBridgeMessage(req.IdempotencyKey, "Status published", string(resp.ID), types.StatusBroadcastJID.String(), sender, msg, resp.Timestamp); err != nil {
+				writeOperationReplay(w, "pending", "", req.IdempotencyKey, string(resp.ID))
+				return
+			}
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "message": "Status published", "delivery_status": "sent", "idempotency_key": req.IdempotencyKey, "message_id": string(resp.ID)})
+			return
+		}
 		storedSender, timestamp, deleted, err := messageStore.statusMessageIdentity(req.MessageID)
 		senderJID, _ := parseUserJID(req.SenderJID, "Status sender")
 		if err != nil || deleted || !storedSenderMatchesJID(storedSender, senderJID) {
 			http.Error(w, "Status identity does not match the governed store", http.StatusConflict)
 			return
 		}
-		payload, _ := json.Marshal(req)
-		operation := bridgeOperationFingerprint("status_"+req.Action, string(payload))
 		status, prior, reserved, err := messageStore.reserveBridgeOperation(req.IdempotencyKey, operation)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
@@ -3995,6 +4137,8 @@ func startRESTServerWithToken(client *whatsmeow.Client, messageStore *MessageSto
 			json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: fmt.Sprintf("Requested %d older messages from phone for %s", count, req.ChatJID)})
 		}
 	})
+
+	registerExtensionRoutes(mux, client, messageStore, waLog.Stdout("Extensions", "WARN", true))
 
 	server := &http.Server{
 		Addr:              listener.Addr().String(),
@@ -4202,6 +4346,12 @@ func runBridge() int {
 		case *events.ConnectFailure:
 			logger.Errorf("WhatsApp connection failure: %s", v.PermanentDisconnectDescription())
 			_ = messageStore.recordBridgeEvent("connect_failure", v.PermanentDisconnectDescription())
+
+		case *events.MediaRetry:
+			handleMediaRetryEvent(messageStore, v, logger)
+
+		case *events.DeleteForMe:
+			_ = messageStore.markMessageDeletedLocal(v.MessageID, v.ChatJID.String(), v.Timestamp)
 		}
 	})
 

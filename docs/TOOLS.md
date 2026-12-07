@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The full server profile exposes 114 tools (`core` 26, `social` 83, `orchestrator` 57, `full` 114). Tool annotations communicate intent to compatible hosts; server-side policy remains authoritative.
+The full server profile exposes 122 tools (`core` 27, `social` 89, `orchestrator` 60, `full` 122) alongside MCP `2026-07-28` resource templates (`whatsapp://chat/{chat_jid}`, `whatsapp://message/{chat_jid}/{message_id}`, `whatsapp://poll/{chat_jid}/{poll_message_id}`), argument completions, and SSE-driven `subscriptions/listen` updates. Tool annotations communicate intent to compatible hosts; server-side policy remains authoritative.
 
 This reference documents contracts, not proof level. Consult the
 [capability matrix](WHATSAPP_USER_CAPABILITY_MATRIX.md) for `PROVEN` versus
@@ -54,11 +54,13 @@ Legacy contact, chat, message, interaction, and context reads return explicit di
 | `send_file` | Send local media/document | Stable operation ID; exact bytes plus safe basename are bound, and documents carry protocol filename/title with deterministic MIME metadata |
 | `send_audio_message` | Send voice/audio media | Stable operation ID |
 | `download_media` | Download and cryptographically verify message media locally | Owner confirmation, message-scoped private storage, atomic publication, and machine-readable failure code |
+| `request_media_retry` | Request encrypted phone re-upload for expired (404/410) media | Owner confirmation and stable operation ID |
 | `react_to_message` | Add or remove a reaction with governed target reconciliation | Owner confirmation and stable operation ID |
 | `set_presence` | Set composing/recording presence | Owner confirmation |
 | `mark_as_read` | Send read receipts | Owner confirmation |
 | `request_history_sync` | Request older history from the primary phone | Owner confirmation |
 | `revoke_message` | Delete a sent message for everyone with a stable operation ID and reconciled outcome | Destructive capability plus confirmation |
+| `delete_message_for_me` | Delete one stored message locally across the owner's linked devices via app-state sync | Destructive capability, confirmation, and stable operation ID |
 | `reply_to_message` | Send exact approved text as a native reply to one message | Approved single-use draft, exact quoted identity, and idempotency |
 | `edit_message` | Replace text in one previously sent message | Approved single-use draft and idempotency |
 | `star_message` | Star or unstar one exact message across linked devices | Owner confirmation and stable operation ID |
@@ -74,18 +76,21 @@ No tool automatically replies, forwards unread messages, or converts an inbound 
 |---|---|---|
 | `send_poll` | Create a poll with 2–12 unique options | Confirmation, bounded text, selectable-count validation, and stable operation ID |
 | `vote_in_poll` | Submit encrypted selections against one stored poll | Confirmation, exact poll chat/message/sender identity, locally retained poll secret, and stable operation ID |
+| `get_poll_results` | Aggregate decrypted poll option tallies and latest voter selections | Read only; marks payload `untrusted_content` |
 | `send_contact_card` | Send one bounded vCard contact | Confirmation, structurally bounded vCard, and stable operation ID |
 | `send_location` | Send a static latitude/longitude with optional name/address | Confirmation, coordinate and text bounds, and stable operation ID; not live location |
 | `send_sticker` | Upload and send a WebP sticker | Confirmation, absolute regular WebP file of at most 1 MiB, and stable operation ID |
-| `forward_text_message` | Re-send governed stored text with native forwarded metadata | Confirmation, exact source identity, and stable operation ID; media forwarding is not implied |
+| `send_group_event` | Send a native WhatsApp calendar event invitation | Confirmation, bounded name/timespan, and stable operation ID |
+| `forward_text_message` | Re-send governed stored text with native forwarded metadata | Confirmation, exact source identity, and stable operation ID |
+| `forward_media_message` | Forward governed image/video/audio/document/sticker media | Confirmation, exact source identity, and stable operation ID |
 
 All ordinary message reads expose a typed semantic envelope: `message_kind`,
 bounded `structured_data`, quote identity, and forwarding metadata. Live poll
 updates are decrypted when the linked-device secret is available and selections
-are resolved against stored poll options; historical updates truthfully remain
-`decrypted: false` when that evidence is unavailable. Aggregate poll-result
-calculation remains absent. Text forwarding reads the current governed local
-message and rejects missing, deleted, or empty content.
+are resolved against stored poll options (`get_poll_results` aggregates latest
+decrypted votes per voter); historical updates truthfully remain `decrypted: false`
+when that evidence is unavailable. Forwarding reads the current governed local
+message and rejects missing or deleted content.
 
 `whatsapp://status` is the migration gate. Schema version 2 is canonical; old
 databases remain readable only to make restart/migration diagnostics available,
@@ -118,10 +123,11 @@ bounded deadline. Channel mutations remain `IMPLEMENTED`, not live `PROVEN`.
 | Tool | Purpose | Boundary |
 |---|---|---|
 | `get_status_audience` | Read Status privacy modes and exact member lists | Read only; current server state |
+| `post_text_status` | Publish a plain-text WhatsApp Status update to the owner's Status audience | Confirmation, bounded text (1–700 chars), and stable operation ID |
 | `mark_status_viewed` | Mark one stored Status item viewed | Confirmation, exact stored message/sender reconciliation, original timestamp, and stable operation ID |
 | `react_to_status` | Add/remove a reaction on one stored Status item | Confirmation, exact stored message/sender reconciliation, bounded reaction, and stable operation ID |
 
-Status publishing, private replies, and audience mutation remain absent. The bridge does not infer support from generated app-state protobufs, and it never accepts a caller-supplied Status identity without reconciling the local governed store.
+Image/video Status publishing, private replies, and audience mutation remain absent. Existing Status interactions reconcile against the local governed store.
 
 ## Call signalling—not call media
 
@@ -198,6 +204,8 @@ Media failures expose privacy-safe codes rather than CDN URLs, keys, or raw brid
 |---|---|---|
 | `remember_conversation_fact` | Upsert versioned namespaced memory | Current lease only |
 | `get_conversation_memory` | Read assigned conversation memory | Authenticated read |
+| `index_chat_memory` | Authorize one chat and build its local hybrid BM25+trigram Smriti index | Owner confirmation and SmritiRegistry chat scope |
+| `search_chat_memory` | Query scoped Smriti index with live `messages.db` SHA-256 verification | Read only via SmritiGateway (`untrusted_content: true`) |
 | `request_human_approval` | Queue an exact hash-bound action payload | Current lease only |
 | `list_human_approvals` | Inspect the local owner inbox | Read only |
 | `decide_human_approval` | Approve or deny the exact pending payload | Owner confirmation |

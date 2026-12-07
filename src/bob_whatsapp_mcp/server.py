@@ -7,13 +7,17 @@ import os
 import sqlite3
 from urllib.error import URLError
 from urllib.request import urlopen
+import anyio
 from mcp.server import MCPServer
-from mcp.types import ToolAnnotations
+from mcp.server.mcpserver import Context
+from mcp.server.subscriptions import ResourceUpdated
+from mcp.types import Completion, PromptReference, ResourceTemplateReference, ToolAnnotations
 from bob_whatsapp_mcp import __version__
 from bob_whatsapp_mcp.bridge_manager import ManagedBridge, ensure_bridge_running
 from bob_whatsapp_mcp.paths import sqlite_ro_uri
 from bob_whatsapp_mcp.runtime_control import DraftStore, RuntimeControl
 from bob_whatsapp_mcp.orchestration import OrchestrationStore
+from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
 from bob_whatsapp_mcp.toolsets import normalize_toolset, tools_to_remove
 
 RUNTIME = RuntimeControl.from_environment()
@@ -69,9 +73,15 @@ from bob_whatsapp_mcp.whatsapp import (
     perform_status_action as whatsapp_perform_status_action,
     list_call_events as whatsapp_list_call_events,
     reject_incoming_call as whatsapp_reject_incoming_call,
+    request_media_retry as whatsapp_request_media_retry,
+    get_media_retry_status as whatsapp_get_media_retry_status,
+    delete_message_for_me as whatsapp_delete_message_for_me,
+    get_poll_results as whatsapp_get_poll_results,
     message_schema_status,
 )
 from bob_whatsapp_mcp.whatsapp import MESSAGES_DB_PATH
+
+SMRITI = LocalHybridSmritiEngine(RUNTIME.state_dir, RUNTIME.profile.messages_db)
 
 # Initialize MCP server
 OWNER_NAME = RUNTIME.profile.owner_name
@@ -90,6 +100,31 @@ def _sync_runtime_targets(api_base_url: str) -> None:
     object.__setattr__(RUNTIME.profile, "bridge_api_base_url", normalized)
 
 
+async def _watch_bridge_events_sse(api_base_url: str) -> None:
+    """Forward metadata-only bridge SSE events to MCP 2026-07-28 ResourceUpdated subscriptions."""
+    import httpx
+
+    stream_url = f"{api_base_url.rstrip('/')}/events/stream"
+    try:
+        async with httpx.AsyncClient(timeout=None) as client:
+            async with client.stream("GET", stream_url, headers=_whatsapp_module._bridge_headers()) as resp:
+                if resp.status_code != 200:
+                    return
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data: "):
+                        continue
+                    try:
+                        frame = json.loads(line[6:])
+                    except json.JSONDecodeError:
+                        continue
+                    await mcp._subscriptions.publish(ResourceUpdated(uri="whatsapp://status"))
+                    chat_jid = str(frame.get("chat_jid", "")).strip()
+                    if chat_jid:
+                        await mcp._subscriptions.publish(ResourceUpdated(uri=f"whatsapp://chat/{chat_jid}"))
+    except (httpx.HTTPError, OSError, ValueError):
+        return
+
+
 @asynccontextmanager
 async def _server_lifespan(_server: MCPServer):
     managed: ManagedBridge | None = None
@@ -103,11 +138,16 @@ async def _server_lifespan(_server: MCPServer):
         )
         if managed is not None:
             _sync_runtime_targets(managed.api_base_url)
-    try:
+    if managed is not None:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_watch_bridge_events_sse, managed.api_base_url)
+            try:
+                yield
+            finally:
+                tg.cancel_scope.cancel()
+                managed.stop()
+    else:
         yield
-    finally:
-        if managed is not None:
-            managed.stop()
 
 
 mcp = MCPServer(
@@ -205,7 +245,7 @@ def _active_tool_count() -> int:
     try:
         return len(getattr(mcp, "_tool_manager").list_tools())
     except Exception:
-        return 114
+        return 122
 
 
 def _diagnostic_error(message: str) -> Dict[str, Any]:
@@ -278,6 +318,69 @@ def orchestration_protocol() -> str:
             ],
         }
     )
+
+
+@mcp.resource(
+    "whatsapp://chat/{chat_jid}",
+    name="WhatsApp chat snapshot",
+    description="Bounded metadata and latest 20 messages for one exact WhatsApp chat JID.",
+    mime_type="application/json",
+)
+def whatsapp_chat_resource(chat_jid: str) -> str:
+    if blocked := _read_denied("whatsapp_chat_resource", chat_jid):
+        return json.dumps(blocked)
+    chat = whatsapp_get_chat(chat_jid, include_last_message=True)
+    messages = whatsapp_list_messages(chat_jid=chat_jid, limit=20, include_context=False)
+    return json.dumps(
+        {
+            "success": True,
+            "untrusted_content": True,
+            "chat_jid": chat_jid,
+            "chat": _to_mcp_value(chat),
+            "recent_messages": _to_mcp_value(messages),
+        }
+    )
+
+
+@mcp.resource(
+    "whatsapp://message/{chat_jid}/{message_id}",
+    name="WhatsApp message state",
+    description="Observed content, edits, revocation, reactions, receipts, and media retry state for one message.",
+    mime_type="application/json",
+)
+def whatsapp_message_resource(chat_jid: str, message_id: str) -> str:
+    if blocked := _read_denied("whatsapp_message_resource", chat_jid):
+        return json.dumps(blocked)
+    return json.dumps(whatsapp_get_message_state(message_id, chat_jid))
+
+
+@mcp.resource(
+    "whatsapp://poll/{chat_jid}/{poll_message_id}",
+    name="WhatsApp poll results",
+    description="Aggregated decrypted poll option counts and voter ledger for one poll message.",
+    mime_type="application/json",
+)
+def whatsapp_poll_resource(chat_jid: str, poll_message_id: str) -> str:
+    if blocked := _read_denied("whatsapp_poll_resource", chat_jid):
+        return json.dumps(blocked)
+    return json.dumps(whatsapp_get_poll_results(poll_message_id, chat_jid))
+
+
+@mcp.completion()
+async def handle_completion(ref: Any, argument: Any, context: Any) -> Completion:
+    """Provide MCP 2026-07-28 completions for chat JIDs, subjects, and registered agent IDs."""
+    del ref, context
+    prefix = str(getattr(argument, "value", "") or "").strip()
+    arg_name = str(getattr(argument, "name", "") or "").strip()
+    if arg_name in {"chat_jid", "subject"}:
+        chats = whatsapp_list_chats(query=prefix or None, limit=20, include_last_message=False)
+        values = [str(chat.jid) for chat in chats]
+        return Completion(values=values, total=len(values), has_more=False)
+    if arg_name == "agent_id":
+        agents = ORCHESTRATION.list_agents().get("agents", [])
+        values = [str(a["agent_id"]) for a in agents if str(a.get("agent_id", "")).startswith(prefix)][:20]
+        return Completion(values=values, total=len(values), has_more=False)
+    return Completion(values=[], total=0, has_more=False)
 
 
 def _bridge_health() -> Dict[str, Any]:
@@ -1519,11 +1622,12 @@ def reject_incoming_call(call_id: str, caller_jid: str, operation_id: str = "", 
     return whatsapp_reject_incoming_call(call_id, caller_jid, operation_id)
 
 @mcp.tool(annotations=WHATSAPP_WRITE)
-def request_history_sync(
+async def request_history_sync(
     chat_jid: str,
     count: int = 50,
     message_id: str = "",
     confirm: bool = False,
+    ctx: Optional[Context] = None,
 ) -> Dict[str, Any]:
     """Request older message history sync from user's connected mobile phone over WhatsApp WebSocket.
 
@@ -1534,8 +1638,182 @@ def request_history_sync(
     """
     if blocked := _confirmation_required(confirm, "Requesting WhatsApp history sync", "request_history_sync", subject=chat_jid):
         return blocked
+    if ctx is not None:
+        await ctx.report_progress(0.2, 1.0, f"Requesting {count} messages for {chat_jid}")
     success, message = whatsapp_request_history_sync(chat_jid, count, message_id)
+    if ctx is not None:
+        await ctx.report_progress(1.0, 1.0, "History sync request finished")
     return {"success": success, "message": message}
+
+
+@mcp.tool(annotations=WHATSAPP_WRITE)
+async def request_media_retry(
+    message_id: str,
+    chat_jid: str,
+    operation_id: str = "",
+    confirm: bool = False,
+    ctx: Optional[Context] = None,
+) -> Dict[str, Any]:
+    """Request asynchronous phone re-upload for expired (404/410) WhatsApp media before retrying download_media."""
+    if blocked := _confirmation_required(confirm, "Requesting WhatsApp media retry", "request_media_retry", subject=chat_jid):
+        return blocked
+    if not operation_id:
+        return {"success": False, "operation_id_required": True, "message": "Provide a stable UUID for safe retries."}
+    if ctx is not None:
+        await ctx.report_progress(0.25, 1.0, f"Sending encrypted media retry receipt for {message_id}")
+    result = whatsapp_request_media_retry(message_id, chat_jid, operation_id)
+    result["retry_status"] = whatsapp_get_media_retry_status(message_id, chat_jid)
+    if ctx is not None:
+        await ctx.report_progress(1.0, 1.0, "Media retry receipt processed")
+    return result
+
+
+@mcp.tool(annotations=LOCAL_READ)
+def get_poll_results(poll_message_id: str, chat_jid: str = "") -> Dict[str, Any]:
+    """Read locally stored poll metadata and decrypted vote counts grouped per option."""
+    if blocked := _read_denied("get_poll_results", chat_jid or poll_message_id):
+        return blocked
+    return whatsapp_get_poll_results(poll_message_id, chat_jid)
+
+
+@mcp.tool(annotations=WHATSAPP_DESTRUCTIVE)
+def delete_message_for_me(
+    chat_jid: str,
+    message_id: str,
+    delete_media: bool = True,
+    operation_id: str = "",
+    confirm: bool = False,
+) -> Dict[str, Any]:
+    """Delete one stored message locally across the owner's linked devices without revoking it for remote participants."""
+    if blocked := _confirmation_required(
+        confirm,
+        "Deleting a WhatsApp message locally",
+        "delete_message_for_me",
+        capability="destructive",
+        subject=chat_jid,
+    ):
+        return blocked
+    if not operation_id:
+        return {"success": False, "operation_id_required": True, "message": "Provide a stable UUID for safe retries."}
+    return whatsapp_delete_message_for_me(chat_jid, message_id, delete_media, operation_id)
+
+
+@mcp.tool(annotations=WHATSAPP_WRITE)
+def forward_media_message(
+    recipient: str,
+    source_chat_jid: str,
+    source_message_id: str,
+    caption: str = "",
+    operation_id: str = "",
+    confirm: bool = False,
+) -> Dict[str, Any]:
+    """Forward a governed image, video, audio, document, or sticker message with native forwarded metadata."""
+    return _rich_message(
+        "forward_media_message",
+        "forward_media",
+        recipient,
+        operation_id,
+        confirm,
+        source_chat_jid=source_chat_jid,
+        source_message_id=source_message_id,
+        caption=caption,
+    )
+
+
+@mcp.tool(annotations=WHATSAPP_WRITE)
+def send_group_event(
+    recipient: str,
+    name: str,
+    start_time: int,
+    end_time: int = 0,
+    description: str = "",
+    join_link: str = "",
+    extra_guests_allowed: bool = True,
+    is_canceled: bool = False,
+    operation_id: str = "",
+    confirm: bool = False,
+) -> Dict[str, Any]:
+    """Send a native WhatsApp calendar event invitation to a group or chat using UNIX epoch seconds."""
+    return _rich_message(
+        "send_group_event",
+        "event",
+        recipient,
+        operation_id,
+        confirm,
+        event_name=name,
+        event_start_time=start_time,
+        event_end_time=end_time,
+        event_description=description,
+        event_join_link=join_link,
+        extra_guests_allowed=extra_guests_allowed,
+        is_canceled=is_canceled,
+    )
+
+
+@mcp.tool(annotations=WHATSAPP_WRITE)
+def post_text_status(
+    text: str,
+    background_argb: int = 0xFF0F766E,
+    font: int = 0,
+    operation_id: str = "",
+    confirm: bool = False,
+) -> Dict[str, Any]:
+    """Publish a plain-text WhatsApp Status update to the owner's configured Status audience."""
+    if blocked := _confirmation_required(
+        confirm,
+        "Publishing a WhatsApp Status update",
+        "post_text_status",
+        subject="status@broadcast",
+    ):
+        return blocked
+    if not operation_id:
+        return {"success": False, "operation_id_required": True, "message": "Provide a stable UUID for safe retries."}
+    return whatsapp_perform_status_action(
+        "post_text",
+        operation_id,
+        text=text,
+        background_argb=background_argb,
+        font=font,
+    )
+
+
+@mcp.tool(annotations=LOCAL_WRITE)
+async def index_chat_memory(
+    chat_jid: str,
+    limit: int = 5000,
+    confirm: bool = False,
+    ctx: Optional[Context] = None,
+) -> Dict[str, Any]:
+    """Authorize one chat JID in SmritiRegistry and build/refresh its local hybrid BM25+trigram memory index."""
+    if blocked := _confirmation_required(
+        confirm,
+        "Indexing local Smriti chat memory",
+        "index_chat_memory",
+        subject=chat_jid,
+    ):
+        return blocked
+    if ctx is not None:
+        await ctx.report_progress(0.2, 1.0, f"Indexing hybrid local memory for {chat_jid}")
+    try:
+        engine = LocalHybridSmritiEngine(RUNTIME.state_dir, RUNTIME.profile.messages_db)
+        result = engine.index_chat(chat_jid, limit=limit)
+        if ctx is not None:
+            await ctx.report_progress(1.0, 1.0, "Hybrid local index ready")
+        return result
+    except (RuntimeError, ValueError, sqlite3.Error) as error:
+        return {"success": False, "message": str(error)}
+
+
+@mcp.tool(annotations=LOCAL_READ)
+def search_chat_memory(chat_jid: str, query: str, limit: int = 10) -> Dict[str, Any]:
+    """Run chat-scoped hybrid retrieval verified against live messages.db SHA-256 hashes via SmritiGateway."""
+    if blocked := _read_denied("search_chat_memory", chat_jid):
+        return blocked
+    try:
+        engine = LocalHybridSmritiEngine(RUNTIME.state_dir, RUNTIME.profile.messages_db)
+        return engine.search_chat(chat_jid=chat_jid, query=query, limit=limit)
+    except (RuntimeError, ValueError, sqlite3.Error) as error:
+        return {"success": False, "available": False, "message": str(error), "results": []}
 
 @mcp.tool(annotations=LOCAL_READ)
 def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) -> Dict[str, Any]:

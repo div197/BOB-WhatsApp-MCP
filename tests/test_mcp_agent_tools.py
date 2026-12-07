@@ -12,6 +12,7 @@ import tempfile
 import anyio
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.types import ResourceTemplateReference
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -26,7 +27,9 @@ MUTATING_TOOLS = {
     "set_presence",
     "mark_as_read",
     "revoke_message",
+    "delete_message_for_me",
     "request_history_sync",
+    "request_media_retry",
     "reply_to_message",
     "edit_message",
     "star_message",
@@ -55,7 +58,9 @@ MUTATING_TOOLS = {
     "send_contact_card",
     "send_location",
     "send_sticker",
+    "send_group_event",
     "forward_text_message",
+    "forward_media_message",
     "follow_channel",
     "unfollow_channel",
     "set_channel_mute",
@@ -64,6 +69,7 @@ MUTATING_TOOLS = {
     "subscribe_channel_updates",
     "mark_status_viewed",
     "react_to_status",
+    "post_text_status",
     "reject_incoming_call",
 }
 READ_ONLY_TOOLS = {
@@ -99,6 +105,8 @@ READ_ONLY_TOOLS = {
     "get_status_audience",
     "list_call_events",
     "search_historical_messages",
+    "get_poll_results",
+    "search_chat_memory",
     "list_message_drafts",
     "get_runtime_health",
     "get_conversation_memory",
@@ -134,6 +142,7 @@ ORCHESTRATION_WRITE_TOOLS = {
     "configure_conversation_agent",
     "configure_conversation",
     "record_work_evaluation",
+    "index_chat_memory",
 }
 
 
@@ -216,11 +225,15 @@ async def verify_mcp_contract() -> None:
             resources = await session.list_resources()
             assert any(str(resource.uri) == "whatsapp://status" for resource in resources.resources)
             assert any(str(resource.uri) == "orchestration://protocol" for resource in resources.resources)
+            templates = await session.list_resource_templates()
+            tmpl_list = model_field(templates, "resource_templates", "resourceTemplates")
+            tmpl_uris = {str(model_field(t, "uri_template", "uriTemplate")) for t in tmpl_list}
+            assert {"whatsapp://chat/{chat_jid}", "whatsapp://message/{chat_jid}/{message_id}", "whatsapp://poll/{chat_jid}/{poll_message_id}"} <= tmpl_uris
             prompts = await session.list_prompts()
             assert any(prompt.name == "review_whatsapp_context" for prompt in prompts.prompts)
             assert any(prompt.name == "operate_conversation_agent" for prompt in prompts.prompts)
 
-            assert len(tools) == 114, f"Expected 114 MCP tools, found {len(tools)}"
+            assert len(tools) == 122, f"Expected 122 MCP tools, found {len(tools)}"
             assert MUTATING_TOOLS <= tools.keys()
             assert ORCHESTRATION_WRITE_TOOLS <= tools.keys()
 
@@ -248,7 +261,9 @@ async def verify_mcp_contract() -> None:
                 "set_presence": {"recipient": "0000000000"},
                 "mark_as_read": {"chat_jid": "no-chat", "message_ids": ["no-message"]},
                 "revoke_message": {"chat_jid": "no-chat", "message_id": "no-message"},
+                "delete_message_for_me": {"chat_jid": "no-chat", "message_id": "no-message"},
                 "request_history_sync": {"chat_jid": "no-chat"},
+                "request_media_retry": {"message_id": "no-message", "chat_jid": "no-chat"},
                 "reply_to_message": {"chat_jid": "no-chat", "message": "reply", "quoted_message_id": "no-message", "quoted_sender_jid": "no-sender"},
                 "edit_message": {"chat_jid": "no-chat", "message_id": "no-message", "message": "edit"},
                 "star_message": {"chat_jid": "no-chat", "message_id": "no-message", "sender_jid": "no-sender", "from_me": False},
@@ -277,7 +292,9 @@ async def verify_mcp_contract() -> None:
                 "send_contact_card": {"recipient": "no-chat", "display_name": "Synthetic", "vcard": "BEGIN:VCARD\nVERSION:3.0\nFN:Synthetic\nEND:VCARD"},
                 "send_location": {"recipient": "no-chat", "latitude": 0.0, "longitude": 0.0},
                 "send_sticker": {"recipient": "no-chat", "sticker_path": "/tmp/synthetic.webp"},
+                "send_group_event": {"recipient": "no-chat", "name": "Sync", "start_time": 1790000000},
                 "forward_text_message": {"recipient": "no-chat", "source_chat_jid": "source-chat", "source_message_id": "no-message"},
+                "forward_media_message": {"recipient": "no-chat", "source_chat_jid": "source-chat", "source_message_id": "no-message"},
                 "follow_channel": {"channel_jid": "123@newsletter"},
                 "unfollow_channel": {"channel_jid": "123@newsletter"},
                 "set_channel_mute": {"channel_jid": "123@newsletter", "muted": True},
@@ -286,6 +303,7 @@ async def verify_mcp_contract() -> None:
                 "subscribe_channel_updates": {"channel_jid": "123@newsletter"},
                 "mark_status_viewed": {"message_id": "no-status", "sender_jid": "no-user"},
                 "react_to_status": {"message_id": "no-status", "sender_jid": "no-user", "reaction": "ok"},
+                "post_text_status": {"text": "Synthetic Status"},
                 "reject_incoming_call": {"call_id": "no-call", "caller_jid": "no-user"},
                 "approve_message_draft": {"draft_id": "no-draft"},
                 "decide_human_approval": {"approval_id": "no-approval", "approve": False},
@@ -352,8 +370,34 @@ async def verify_mcp_contract() -> None:
             status_payload = json.loads(" ".join(item.text for item in status_resource.contents if hasattr(item, "text")))
             assert status_payload["message_schema_version"] == 2
             assert status_payload["typed_message_ingestion_ready"] is True
-            assert status_payload["tool_count"] == 114
+            assert status_payload["tool_count"] == 122
             assert status_payload["toolset"] == "full"
+
+            chat_snap = await session.read_resource("whatsapp://chat/15555550123@s.whatsapp.net")
+            chat_snap_payload = json.loads(" ".join(item.text for item in chat_snap.contents if hasattr(item, "text")))
+            assert chat_snap_payload["success"] is True and len(chat_snap_payload["recent_messages"]) >= 1
+
+            msg_snap = await session.read_resource("whatsapp://message/15555550123@s.whatsapp.net/synthetic-message-1")
+            msg_snap_payload = json.loads(" ".join(item.text for item in msg_snap.contents if hasattr(item, "text")))
+            assert msg_snap_payload["success"] is True and msg_snap_payload["states"][0]["message"]["id"] == "synthetic-message-1"
+
+            comp = await session.complete(
+                ref=ResourceTemplateReference(type="ref/resource", uri="whatsapp://chat/{chat_jid}"),
+                argument={"name": "chat_jid", "value": "1555"},
+            )
+            assert "15555550123@s.whatsapp.net" in comp.completion.values
+
+            idx_res = await session.call_tool(
+                "index_chat_memory", {"chat_jid": "15555550123@s.whatsapp.net", "confirm": True}
+            )
+            idx_payload = json.loads(" ".join(item.text for item in idx_res.content if hasattr(item, "text")))
+            assert idx_payload["success"] is True
+
+            search_res = await session.call_tool(
+                "search_chat_memory", {"chat_jid": "15555550123@s.whatsapp.net", "query": "fixture"}
+            )
+            search_payload = json.loads(" ".join(item.text for item in search_res.content if hasattr(item, "text")))
+            assert search_payload["available"] is True and search_payload["results"][0]["source_message_id"] == "synthetic-message-1"
 
             ordered_context = await session.call_tool(
                 "get_message_context", {"message_id": "synthetic-message-1", "before": 1, "after": 1}
@@ -369,7 +413,7 @@ async def verify_mcp_contract() -> None:
             equivalent_payload = json.loads(" ".join(item.text for item in equivalent_offset.content if hasattr(item, "text")))
             assert [m["id"] for m in equivalent_payload["messages"]] == ["synthetic-message-after"]
 
-    print("PASS: cross-platform stdio, 114 tools, annotations, resources, prompts, gates, reconciliation, and typed reads")
+    print("PASS: cross-platform stdio, 122 tools, annotations, resources, completions, Smriti, and typed reads")
     state_dir.cleanup()
 
 

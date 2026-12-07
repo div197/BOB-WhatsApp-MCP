@@ -23,6 +23,7 @@ from bob_whatsapp_mcp.paths import (
     is_macos,
     is_windows,
 )
+from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
 
 MACOS_LABEL = "com.bob.whatsapp-mcp.bridge"
@@ -151,17 +152,30 @@ def ensure_bridge_running(
     ensure_private_file(stdout_path)
     ensure_private_file(stderr_path)
 
+    sidecar_env = {
+        **os.environ,
+        "BOB_WHATSAPP_HOME": str(state_dir),
+        "BOB_WHATSAPP_STORE_DIR": str(store_dir),
+        "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": str(token_file),
+    }
+    if (
+        not token_file.is_file()
+        and not sidecar_env.get("BOB_WHATSAPP_BRIDGE_TOKEN", "").strip()
+        and detect_secret_backend() != "private_file"
+    ):
+        try:
+            native_token = load_native_secret(state_dir, "bridge.token")
+            if native_token:
+                sidecar_env["BOB_WHATSAPP_BRIDGE_TOKEN"] = native_token
+        except Exception:
+            pass
+
     popen_kwargs: dict[str, Any] = {
         "cwd": str(store_dir.parent),
         "stdin": subprocess.DEVNULL,
         "stdout": stdout_stream,
         "stderr": stderr_stream,
-        "env": {
-            **os.environ,
-            "BOB_WHATSAPP_HOME": str(state_dir),
-            "BOB_WHATSAPP_STORE_DIR": str(store_dir),
-            "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": str(token_file),
-        },
+        "env": sidecar_env,
     }
     if is_windows():
         popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)

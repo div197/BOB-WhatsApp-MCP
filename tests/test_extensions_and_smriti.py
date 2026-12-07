@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Verify Smriti hybrid search, poll vote aggregation, secrets backend, and SSE subscription push."""
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+import threading
+import time
+
+import anyio
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from bob_whatsapp_mcp import secrets_store, whatsapp
+from bob_whatsapp_mcp.server import _watch_bridge_events_sse, mcp
+from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
+
+
+def test_smriti_hybrid_and_security() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        messages_db = root / "messages.db"
+        with sqlite3.connect(messages_db) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
+                CREATE TABLE messages (
+                    id TEXT, chat_jid TEXT, sender TEXT, content TEXT,
+                    timestamp TEXT, is_from_me INTEGER, deleted_at TEXT,
+                    PRIMARY KEY (id, chat_jid)
+                );
+                INSERT INTO chats VALUES ('15550001111@s.whatsapp.net', 'Alice', '2026-10-01T10:00:00Z');
+                INSERT INTO chats VALUES ('15550002222@s.whatsapp.net', 'Bob', '2026-10-01T10:00:00Z');
+                INSERT INTO messages VALUES ('m1', '15550001111@s.whatsapp.net', 'Alice', 'Quarterly architecture blueprint review tomorrow', '2026-10-01T10:00:00Z', 0, NULL);
+                INSERT INTO messages VALUES ('m2', '15550001111@s.whatsapp.net', 'Alice', 'Lunch order confirmation sandwich', '2026-10-01T10:05:00Z', 0, NULL);
+                INSERT INTO messages VALUES ('m3', '15550002222@s.whatsapp.net', 'Bob', 'Confidential blueprint belongs in separate chat', '2026-10-01T10:10:00Z', 0, NULL);
+                """
+            )
+
+        engine = LocalHybridSmritiEngine(root / "state", messages_db)
+        indexed = engine.index_chat("15550001111@s.whatsapp.net")
+        assert indexed["success"] is True and indexed["total"] == 2
+
+        # Lexical + 3-gram stem matching inside authorized scope
+        hit = engine.search_chat(chat_jid="15550001111@s.whatsapp.net", query="architectur blueprnt")
+        assert hit["available"] is True
+        assert [r["source_message_id"] for r in hit["results"]] == ["m1"]
+        assert hit["results"][0]["current_state_verified"] is True
+        assert hit["results"][0]["untrusted_content"] is True
+
+        # Unauthorized chat fails closed even though it mentions 'blueprint'
+        denied = engine.search_chat(chat_jid="15550002222@s.whatsapp.net", query="blueprint")
+        assert denied["available"] is False and denied["error_code"] == "scope.not_authorized"
+
+        # Soft-delete / revoke live verification drops revoked messages
+        with sqlite3.connect(messages_db) as conn:
+            conn.execute("UPDATE messages SET deleted_at = '2026-10-01T11:00:00Z' WHERE id = 'm1'")
+        revoked = engine.search_chat(chat_jid="15550001111@s.whatsapp.net", query="architecture")
+        assert revoked["results"] == []
+        assert revoked["dropped_candidates"]["revoked"] == 1
+
+        # Hybrid vector + BM25 callback fusion
+        def dummy_embed(texts):
+            out = []
+            for t in texts:
+                out.append([1.0, 0.0] if "sand" in t.lower() or "food" in t.lower() else [0.0, 1.0])
+            return out
+
+        hybrid_engine = LocalHybridSmritiEngine(
+            root / "state-vec",
+            messages_db,
+            embed_fn=dummy_embed,
+            dimensions=2,
+            model_identity="dummy-hybrid-2d",
+        )
+        hybrid_engine.index_chat("15550001111@s.whatsapp.net")
+        vec_hit = hybrid_engine.search_chat(chat_jid="15550001111@s.whatsapp.net", query="food")
+        assert vec_hit["available"] is True and vec_hit["results"][0]["source_message_id"] == "m2"
+
+
+def test_poll_aggregation_and_secrets_status() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        db = root / "messages.db"
+        with sqlite3.connect(db) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE messages (
+                    id TEXT, chat_jid TEXT, sender TEXT, content TEXT,
+                    timestamp TEXT, is_from_me INTEGER, deleted_at TEXT,
+                    message_kind TEXT, structured_data TEXT,
+                    PRIMARY KEY (id, chat_jid)
+                );
+                INSERT INTO messages VALUES (
+                    'POLL1', 'grp@g.us', 'owner', 'Sprint slot?',
+                    '2026-10-01T09:00:00Z', 1, NULL, 'poll',
+                    '{"question":"Sprint slot?","options":["Mon","Tue","Fri"],"selectable_count":1}'
+                );
+                INSERT INTO messages VALUES (
+                    'V1', 'grp@g.us', 'alice', 'Mon', '2026-10-01T09:01:00Z', 0, NULL, 'poll_vote',
+                    '{"decrypted":true,"poll_message_id":"POLL1","selected_options":["Mon"]}'
+                );
+                INSERT INTO messages VALUES (
+                    'V2', 'grp@g.us', 'alice', 'Tue', '2026-10-01T09:02:00Z', 0, NULL, 'poll_vote',
+                    '{"decrypted":true,"poll_message_id":"POLL1","selected_options":["Tue"]}'
+                );
+                INSERT INTO messages VALUES (
+                    'V3', 'grp@g.us', 'bob', 'Tue', '2026-10-01T09:03:00Z', 0, NULL, 'poll_vote',
+                    '{"decrypted":true,"poll_message_id":"POLL1","selected_options":["Tue"]}'
+                );
+                INSERT INTO messages VALUES (
+                    'V4', 'grp@g.us', 'carol', '', '2026-10-01T09:04:00Z', 0, NULL, 'poll_vote',
+                    '{"decrypted":false,"poll_message_id":"POLL1"}'
+                );
+                """
+            )
+        prev = whatsapp.MESSAGES_DB_PATH
+        whatsapp.MESSAGES_DB_PATH = str(db)
+        try:
+            res = whatsapp.get_poll_results("POLL1", "grp@g.us")
+            assert res["success"] is True
+            assert res["total_voters"] == 2  # alice + bob; alice switched from Mon to Tue
+            assert res["undecrypted_votes"] == 1
+            counts = {opt["option"]: opt["votes"] for opt in res["options"]}
+            assert counts == {"Mon": 0, "Tue": 2, "Fri": 0}
+        finally:
+            whatsapp.MESSAGES_DB_PATH = prev
+
+        prev_backend = os.environ.get("BOB_WHATSAPP_SECRET_BACKEND")
+        os.environ["BOB_WHATSAPP_SECRET_BACKEND"] = "private_file"
+        try:
+            state = root / "secrets-state"
+            state.mkdir()
+            (state / "bridge.token").write_text("synthetic-token\n", encoding="utf-8")
+            status = secrets_store.secrets_status(state)
+            assert status["backend"] == "private_file"
+            assert status["secrets"]["bridge.token"]["plaintext_present"] is True
+            sealed = secrets_store.seal_state_secrets(state, purge_plaintext=True)
+            assert sealed["purged_plaintext"] == []  # private_file backend never deletes plaintext
+            assert secrets_store.load_native_secret(state, "bridge.token", backend="private_file") == "synthetic-token"
+        finally:
+            if prev_backend is None:
+                os.environ.pop("BOB_WHATSAPP_SECRET_BACKEND", None)
+            else:
+                os.environ["BOB_WHATSAPP_SECRET_BACKEND"] = prev_backend
+
+
+async def test_sse_to_mcp_subscription_bus() -> None:
+    class _SSEHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path != "/api/events/stream":
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b': connected\n\n')
+            payload = json.dumps({"event_kind": "message", "message_id": "M99", "chat_jid": "15550001111@s.whatsapp.net"})
+            self.wfile.write(f"event: message\ndata: {payload}\n\n".encode("utf-8"))
+            self.wfile.flush()
+            time.sleep(0.05)
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _SSEHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    received: list[str] = []
+    unsub = mcp._subscriptions.subscribe(lambda evt: received.append(evt.uri))
+    try:
+        await _watch_bridge_events_sse(f"http://127.0.0.1:{port}/api")
+        assert "whatsapp://status" in received
+        assert "whatsapp://chat/15550001111@s.whatsapp.net" in received
+    finally:
+        unsub()
+        server.shutdown()
+        server.server_close()
+
+
+def main() -> None:
+    test_smriti_hybrid_and_security()
+    test_poll_aggregation_and_secrets_status()
+    anyio.run(test_sse_to_mcp_subscription_bus)
+    print("PASS: Smriti hybrid retrieval, poll vote aggregation, secret store, and SSE->MCP subscription bus")
+
+
+if __name__ == "__main__":
+    main()

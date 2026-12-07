@@ -73,10 +73,10 @@ verified during this audit.
 | 36 | Compose a reply using conversation context | HOST | host reads context and drafts | composition |
 | 37 | Translate a message before sending | HOST | host intelligence | composition |
 | 38 | Quote/reply to a specific message | IMPLEMENTED | `reply_to_message`; exact approved draft | yes |
-| 39 | Forward a message | PARTIAL | `forward_text_message` for governed text; media forwarding absent | yes |
+| 39 | Forward a message | IMPLEMENTED | `forward_text_message` and `forward_media_message` | yes |
 | 40 | Edit a sent message | IMPLEMENTED | `edit_message`; exact approved draft | yes |
 | 41 | Delete own sent message for everyone | IMPLEMENTED | retry-safe `revoke_message`; destructive gate | yes |
-| 42 | Delete a message only from local view | ABSENT | no app-state tool | yes |
+| 42 | Delete a message only from local view | IMPLEMENTED | `delete_message_for_me` app-state sync; destructive gate | yes |
 | 43 | Star or unstar a message | IMPLEMENTED | `star_message`; synchronized app state | yes |
 | 44 | Copy message text | HOST | read result can be reused by host | composition |
 | 45 | Inspect edit/revoke/reaction/receipt state | PROVEN | `get_message_state` | local DB |
@@ -116,8 +116,8 @@ verified during this audit.
 | 69 | Observe another user's online/typing state | PARTIAL | events may arrive; no dedicated query tool | yes |
 | 70 | Create a poll | IMPLEMENTED | validated `send_poll` | yes |
 | 71 | Vote in a poll | IMPLEMENTED | encrypted `vote_in_poll`; requires stored poll secret | yes |
-| 72 | Read poll results/vote updates | PARTIAL | typed live vote updates resolve when decryptable; aggregate results and unavailable historical secrets remain absent | yes |
-| 73 | Create an event in a group | ABSENT | no tool | UI |
+| 72 | Read poll results/vote updates | IMPLEMENTED | `get_poll_results` aggregates latest decrypted votes per voter when poll secret is retained | yes |
+| 73 | Create an event in a group | IMPLEMENTED | `send_group_event` (`EventMessage`) | yes |
 | 74 | Respond to a group event | ABSENT | no tool | UI |
 | 75 | Add a calendar/reminder from a message | HOST | external connector + approval | composition |
 
@@ -149,7 +149,7 @@ verified during this audit.
 | 92 | Read Status text/captions and metadata | PROVEN | message reads | local DB |
 | 93 | Download Status image/video | PROVEN | live `download_media` proof | yes |
 | 94 | Summarize Status activity | HOST | host composes reads | composition |
-| 95 | Post a text Status | ABSENT | no tool | experimental |
+| 95 | Post a text Status | IMPLEMENTED | `post_text_status` to `status@broadcast` | yes |
 | 96 | Post an image/video Status | ABSENT | no tool | experimental |
 | 97 | Reply privately to a Status | ABSENT | no reply tool | yes |
 | 98 | React to a Status | IMPLEMENTED | exact stored-item `react_to_status` | yes |

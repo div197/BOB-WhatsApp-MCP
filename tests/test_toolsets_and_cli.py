@@ -63,10 +63,10 @@ async def verify_core_stdio_toolset() -> None:
 def main() -> None:
     assert normalize_toolset("whatsapp") == "social"
     assert normalize_toolset("minimal") == "core"
-    assert len(CORE_TOOLS) == 26
-    assert len(SOCIAL_TOOLS) == 83
-    assert len(ORCHESTRATOR_TOOLS) == 57
-    assert len(FULL_TOOLS) == 114
+    assert len(CORE_TOOLS) == 27
+    assert len(SOCIAL_TOOLS) == 89
+    assert len(ORCHESTRATOR_TOOLS) == 60
+    assert len(FULL_TOOLS) == 122
     assert CORE_TOOLS < SOCIAL_TOOLS < FULL_TOOLS
     assert tools_for_toolset("full") == FULL_TOOLS
 
@@ -102,6 +102,24 @@ def main() -> None:
             check=True,
         )
         assert json.loads(tools_res.stdout)["count"] == len(CORE_TOOLS)
+
+        sec_res = subprocess.run(
+            [sys.executable, "-m", "bob_whatsapp_mcp.cli", "--state-dir", directory, "secrets", "status"],
+            env={**env, "BOB_WHATSAPP_SECRET_BACKEND": "private_file"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(sec_res.stdout)["backend"] == "private_file"
+
+        audit_res = subprocess.run(
+            [sys.executable, "-m", "bob_whatsapp_mcp.cli", "--state-dir", directory, "audit", "verify"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert json.loads(audit_res.stdout)["audit_valid"] is True
 
     anyio.run(verify_core_stdio_toolset)
     print("PASS: modular toolsets (core/social/orchestrator/full) and CLI lifecycle")

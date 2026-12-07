@@ -30,6 +30,8 @@ from bob_whatsapp_mcp.paths import (
     platform_summary,
 )
 from bob_whatsapp_mcp.runtime_control import OwnerProfile, RuntimeControl
+from bob_whatsapp_mcp.secrets_store import detect_secret_backend, seal_state_secrets, secrets_status
+from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
 from bob_whatsapp_mcp.toolsets import TOOLSET_MAP, normalize_toolset, tools_for_toolset
 
 
@@ -153,6 +155,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "bridge_status": live,
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "gpg_available": shutil.which("gpg") is not None,
+        "secret_backend": detect_secret_backend(),
         "audit_valid": runtime.verify_audit()[0] if (state_dir / "control.db").is_file() else None,
     }
     print(json.dumps(report, indent=2))
@@ -235,6 +238,40 @@ def _cmd_tools(args: argparse.Namespace) -> int:
     tools = sorted(tools_for_toolset(selected))
     print(json.dumps({"toolset": selected, "count": len(tools), "tools": tools}, indent=2))
     return 0
+
+
+def _cmd_secrets(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    if args.secrets_action == "status":
+        print(json.dumps(secrets_status(state_dir), indent=2))
+        return 0
+    if args.secrets_action == "seal":
+        print(json.dumps(seal_state_secrets(state_dir, purge_plaintext=args.purge_plaintext), indent=2))
+        return 0
+    return 2
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    os.environ["BOB_WHATSAPP_HOME"] = str(state_dir)
+    runtime = RuntimeControl.from_environment()
+    valid, count, head = runtime.verify_audit()
+    print(json.dumps({"audit_valid": valid, "events": count, "head": head}, indent=2))
+    return 0 if valid else 1
+
+
+def _cmd_smriti(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    os.environ["BOB_WHATSAPP_HOME"] = str(state_dir)
+    runtime = RuntimeControl.from_environment()
+    engine = LocalHybridSmritiEngine(state_dir, runtime.profile.messages_db)
+    if args.smriti_action == "index":
+        print(json.dumps(engine.index_chat(args.chat_jid, limit=args.limit), indent=2))
+        return 0
+    if args.smriti_action == "search":
+        print(json.dumps(engine.search_chat(chat_jid=args.chat_jid, query=args.query, limit=args.limit), indent=2))
+        return 0
+    return 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -324,6 +361,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_tools.add_argument("--toolset", default="core")
     p_tools.set_defaults(func=_cmd_tools)
 
+    p_sec = sub.add_parser("secrets", help="Inspect or seal local secrets via OS Keychain / DPAPI / Secret Service")
+    p_sec.add_argument("secrets_action", choices=("status", "seal"))
+    p_sec.add_argument("--purge-plaintext", action="store_true", help="Remove plaintext files after sealing to OS keychain/DPAPI")
+    p_sec.set_defaults(func=_cmd_secrets)
+
+    p_aud = sub.add_parser("audit", help="Verify HMAC tamper-evident control audit ledger")
+    p_aud.add_argument("audit_action", choices=("verify",))
+    p_aud.set_defaults(func=_cmd_audit)
+
+    p_smr = sub.add_parser("smriti", help="Build or query local hybrid BM25+trigram memory under SmritiGateway")
+    p_smr.add_argument("smriti_action", choices=("index", "search"))
+    p_smr.add_argument("--chat-jid", required=True)
+    p_smr.add_argument("--query", default="")
+    p_smr.add_argument("--limit", type=int, default=20)
+    p_smr.set_defaults(func=_cmd_smriti)
+
     return parser
 
 
@@ -339,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
 def mcp_main(argv: list[str] | None = None) -> int:
     """Direct entrypoint for `bob-whatsapp-mcp` (defaults to `serve` when run by MCP hosts)."""
     raw = list(sys.argv[1:] if argv is None else argv)
-    known = {"init", "pair", "up", "serve", "setup", "doctor", "service", "backup", "restore", "import-export", "unify-lid", "tools", "-h", "--help", "--version"}
+    known = {"init", "pair", "up", "serve", "setup", "doctor", "service", "backup", "restore", "import-export", "unify-lid", "tools", "secrets", "audit", "smriti", "-h", "--help", "--version"}
     if not raw or raw[0] not in known:
         raw = ["serve", *raw]
     return main(raw)

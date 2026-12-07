@@ -11,6 +11,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,6 +26,42 @@ TARGETS = {
     "windows-amd64": ("windows", "amd64", "win_amd64"),
     "windows-arm64": ("windows", "arm64", "win_arm64"),
 }
+
+
+def verify_wheel(wheel_path: Path, expected_bin_name: str, expected_tag: str) -> None:
+    """Validate that a built wheel bundles its platform bridge binary and PEP 425 tag."""
+    with zipfile.ZipFile(wheel_path) as zf:
+        names = zf.namelist()
+        expected_member = f"bob_whatsapp_mcp/bin/{expected_bin_name}"
+        if expected_member not in names:
+            raise RuntimeError(f"{wheel_path.name} missing bridge binary {expected_member}")
+        if zf.getinfo(expected_member).file_size < 1_000_000:
+            raise RuntimeError(f"{wheel_path.name} binary {expected_member} looks unexpectedly small")
+        wheel_meta_names = [n for n in names if n.endswith(".dist-info/WHEEL")]
+        if not wheel_meta_names:
+            raise RuntimeError(f"{wheel_path.name} missing dist-info/WHEEL metadata")
+        wheel_meta = zf.read(wheel_meta_names[0]).decode("utf-8", errors="replace")
+        for sub_tag in expected_tag.split("."):
+            if f"Tag: py3-none-{sub_tag}" not in wheel_meta:
+                raise RuntimeError(f"{wheel_path.name} missing expected PEP 425 tag {sub_tag}")
+
+
+def verify_checksums(dist_dir: Path) -> None:
+    """Verify every SHA-256 entry in CHECKSUMS.txt matches its artifact on disk."""
+    checksum_file = dist_dir / "CHECKSUMS.txt"
+    if not checksum_file.is_file():
+        raise RuntimeError(f"Missing {checksum_file}")
+    for line in checksum_file.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        expected_hash, rel_path = line.split("  ", 1)
+        artifact = dist_dir / rel_path
+        if not artifact.is_file():
+            raise RuntimeError(f"Checksum artifact missing: {artifact}")
+        actual_hash = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        if actual_hash != expected_hash:
+            raise RuntimeError(f"Checksum mismatch for {rel_path}")
 
 
 def clean_bin_dir() -> None:
@@ -85,6 +122,7 @@ def main() -> int:
     parser.add_argument("--target", action="append", choices=sorted(TARGETS), help="Specific target(s) to build (default: all)")
     parser.add_argument("--out", default=str(ROOT / "dist"), help="Output directory for binaries and wheels")
     parser.add_argument("--sdist", action="store_true", help="Also build source distribution")
+    parser.add_argument("--verify", action="store_true", help="Verify bundled binary, PEP 425 tags, and SHA-256 checksums")
     args = parser.parse_args()
 
     selected = args.target or sorted(TARGETS)
@@ -92,10 +130,12 @@ def main() -> int:
     dist_dir.mkdir(parents=True, exist_ok=True)
 
     artifacts: list[Path] = []
+    built_wheels: list[tuple[str, Path]] = []
     try:
         for name in selected:
             binary, wheel = build_target(name, dist_dir)
             artifacts.extend([binary, wheel])
+            built_wheels.append((name, wheel))
         if args.sdist:
             subprocess.run(["uv", "build", "--sdist", "--out-dir", str(dist_dir)], cwd=ROOT, check=True)
     finally:
@@ -107,7 +147,15 @@ def main() -> int:
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
             checksums.append(f"{digest}  {path.relative_to(dist_dir).as_posix()}")
     (dist_dir / "CHECKSUMS.txt").write_text("\n".join(checksums) + "\n", encoding="utf-8")
-    print(json.dumps({"built": [str(p) for p in artifacts], "checksums": str(dist_dir / "CHECKSUMS.txt")}, indent=2))
+
+    if args.verify:
+        for name, wheel in built_wheels:
+            goos, _, wheel_tag = TARGETS[name]
+            expected_bin = "bob-whatsapp-bridge.exe" if goos == "windows" else "bob-whatsapp-bridge"
+            verify_wheel(wheel, expected_bin, wheel_tag)
+        verify_checksums(dist_dir)
+
+    print(json.dumps({"built": [str(p) for p in artifacts], "verified": args.verify, "checksums": str(dist_dir / "CHECKSUMS.txt")}, indent=2))
     return 0
 
 
