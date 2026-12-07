@@ -189,6 +189,7 @@ func sqliteFileDSN(dbPath string, wal bool, busyTimeoutMS int) (string, error) {
 	}
 	if wal {
 		query.Add("_pragma", "journal_mode(WAL)")
+		query.Add("_pragma", "synchronous(NORMAL)")
 	}
 	uri.RawQuery = query.Encode()
 	return uri.String(), nil
@@ -306,7 +307,13 @@ func writeRuntimeFile(path, addr, storeDir string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := os.Rename(tmpPath, path); err == nil || attempt == 4 {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	return nil
 }
 
 func removeRuntimeFile(path string) {

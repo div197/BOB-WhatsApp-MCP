@@ -40,7 +40,7 @@ async def verify_bearer_asgi_gate() -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok"})
 
-    gated = _BearerAuthASGI(ok_app, "synthetic-http-secret")
+    gated = _BearerAuthASGI(ok_app, "synthetic-http-secret", allowed_origins=("https://trusted.local",))
 
     async def call_with_headers(headers: list[tuple[bytes, bytes]]) -> tuple[int, bytes]:
         captured: dict[str, object] = {}
@@ -51,11 +51,15 @@ async def verify_bearer_asgi_gate() -> None:
         async def send(message: dict[str, object]) -> None:
             if message["type"] == "http.response.start":
                 captured["status"] = message["status"]
+                captured["headers"] = dict(message.get("headers") or ())
             elif message["type"] == "http.response.body":
                 captured["body"] = message.get("body", b"")
 
         await gated({"type": "http", "headers": headers}, receive, send)
         return int(captured["status"]), bytes(captured["body"])
+
+    status, body = await call_with_headers([(b"origin", b"https://evil.example"), (b"authorization", b"Bearer synthetic-http-secret")])
+    assert status == 403 and body == b"Forbidden Origin"
 
     status, body = await call_with_headers([])
     assert status == 401 and body == b"Unauthorized"
@@ -63,7 +67,7 @@ async def verify_bearer_asgi_gate() -> None:
     status, body = await call_with_headers([(b"authorization", b"Bearer wrong")])
     assert status == 401
 
-    status, body = await call_with_headers([(b"authorization", b"Bearer synthetic-http-secret")])
+    status, body = await call_with_headers([(b"origin", b"https://trusted.local"), (b"authorization", b"Bearer synthetic-http-secret")])
     assert status == 200 and body == b"ok"
 
 

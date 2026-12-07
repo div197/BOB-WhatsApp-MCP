@@ -14,6 +14,7 @@ import struct
 import subprocess
 import tarfile
 import tempfile
+import time
 from typing import Any
 
 from cryptography.hazmat.primitives import hashes
@@ -252,6 +253,18 @@ def bridge_is_running(state_dir: Path) -> bool:
     return False
 
 
+def _safe_replace(src: Path, dst: Path, retries: int = 6, delay: float = 0.05) -> None:
+    """Replace destination with short Windows file-lock/AV sharing backoff."""
+    for attempt in range(retries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(delay)
+
+
 def activate_restore(staging: Path, state_dir: Path, messages_db: Path, session_db: Path) -> Path:
     if bridge_is_running(state_dir):
         raise RuntimeError("bridge is running; stop supervision before activation")
@@ -276,8 +289,14 @@ def activate_restore(staging: Path, state_dir: Path, messages_db: Path, session_
             saved = recovery / name
             ensure_private_dir(saved.parent)
             shutil.copy2(target, saved)
+        if target.suffix == ".db":
+            for sidecar_suffix in ("-wal", "-shm"):
+                sidecar = Path(f"{target}{sidecar_suffix}")
+                if sidecar.exists():
+                    shutil.copy2(sidecar, recovery / sidecar.name)
+                    sidecar.unlink()
         temporary = target.with_name(f".{target.name}.restore-{os.getpid()}")
         shutil.copy2(source, temporary)
         ensure_private_file(temporary)
-        os.replace(temporary, target)
+        _safe_replace(temporary, target)
     return recovery

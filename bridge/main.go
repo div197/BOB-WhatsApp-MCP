@@ -241,7 +241,7 @@ func NewMessageStoreAt(storeDir string) (*MessageStore, error) {
 		return nil, fmt.Errorf("failed to create store directory: %v", err)
 	}
 
-	dsn, err := sqliteFileDSN(filepath.Join(storeDir, "messages.db"), true, 5000)
+	dsn, err := sqliteFileDSN(filepath.Join(storeDir, "messages.db"), true, 10000)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build message database DSN: %v", err)
 	}
@@ -749,7 +749,11 @@ func migrateMessageClassificationForeignKey(db *sql.DB) error {
 
 // Close the database connection
 func (store *MessageStore) Close() error {
-	return store.db.Close()
+	if store != nil && store.db != nil {
+		_, _ = store.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		return store.db.Close()
+	}
+	return nil
 }
 
 // Store a chat in the database
@@ -4199,18 +4203,28 @@ func runBridge() int {
 		return 1
 	}
 
-	sessionDSN, err := sqliteFileDSN(filepath.Join(cfg.storeDir, "whatsapp.db"), false, 5000)
+	sessionDSN, err := sqliteFileDSN(filepath.Join(cfg.storeDir, "whatsapp.db"), true, 10000)
 	if err != nil {
 		logger.Errorf("Failed to build session database DSN: %v", err)
 		return 1
 	}
 
-	container, err := sqlstore.New(context.Background(), sqliteDriverName, sessionDSN, dbLog)
+	sessionDB, err := sql.Open(sqliteDriverName, sessionDSN)
 	if err != nil {
 		logger.Errorf("Failed to connect to database: %v", err)
 		return 1
 	}
-	defer container.Close()
+	sessionDB.SetMaxOpenConns(1)
+	container := sqlstore.NewWithDB(sessionDB, sqliteDriverName, dbLog)
+	if err := container.Upgrade(context.Background()); err != nil {
+		_ = sessionDB.Close()
+		logger.Errorf("Failed to upgrade session database: %v", err)
+		return 1
+	}
+	defer func() {
+		_, _ = sessionDB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		_ = container.Close()
+	}()
 
 	// Get device store - This contains session information
 	deviceStore, err := container.GetFirstDevice(context.Background())
@@ -4236,6 +4250,8 @@ func runBridge() int {
 		logger.Errorf("Failed to create WhatsApp client")
 		return 1
 	}
+	client.EnableAutoReconnect = true
+	client.UseRetryMessageStore = true
 	if cfg.proxyURL != "" {
 		if err := client.SetProxyAddress(cfg.proxyURL); err != nil {
 			logger.Errorf("Failed to configure bridge proxy: %v", err)
@@ -4334,10 +4350,18 @@ func runBridge() int {
 		case *events.StreamReplaced:
 			logger.Warnf("WhatsApp session replaced by another process")
 			_ = messageStore.recordBridgeEvent("stream_replaced", "duplicate session detected")
+			select {
+			case fatalExit <- "stream replaced by another session":
+			default:
+			}
 
 		case *events.ClientOutdated:
-			logger.Errorf("WhatsApp rejected this outdated client")
+			logger.Errorf("WhatsApp rejected this outdated client; update go.mau.fi/whatsmeow and rebuild")
 			_ = messageStore.recordBridgeEvent("client_outdated", "upgrade whatsmeow before reconnecting")
+			select {
+			case fatalExit <- "client outdated":
+			default:
+			}
 
 		case *events.TemporaryBan:
 			logger.Errorf("WhatsApp temporary ban: %s", v.String())

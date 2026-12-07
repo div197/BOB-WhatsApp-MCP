@@ -107,6 +107,22 @@ def main() -> None:
         valid, _, detail = runtime.verify_audit()
         assert not valid and "invalid event_hmac" in detail
 
+        # Anti-ban burst pacing guard blocks immediate back-to-back external sends
+        paced_profile = OwnerProfile(
+            profile_id="paced",
+            owner_name="Owner",
+            messages_db=str(root / "messages.db"),
+            bridge_api_base_url="http://127.0.0.1:0/api",
+            capabilities={"read": True, "write": True, "destructive": False},
+            min_seconds_between_external_sends=60,
+        )
+        paced_runtime = RuntimeControl(paced_profile, root / "paced-state")
+        paced_runtime.initialize()
+        first_ok, _ = paced_runtime.authorize(tool="send_message", capability="write", confirmed=True, subject="alice", external=True)
+        assert first_ok
+        burst_ok, burst_reason = paced_runtime.authorize(tool="send_message", capability="write", confirmed=True, subject="bob", external=True)
+        assert not burst_ok and "Anti-ban rate guard" in burst_reason
+
     print("PASS: owner profile, outbox, concurrent HMAC audit, policy, and tamper detection")
 
 

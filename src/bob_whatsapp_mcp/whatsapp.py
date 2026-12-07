@@ -415,8 +415,9 @@ def list_messages(
             params.append(before.isoformat())
 
         if sender_phone_number:
-            where_clauses.append("messages.sender = ?")
-            params.append(sender_phone_number)
+            bare_sender = sender_phone_number.split("@", 1)[0]
+            where_clauses.append("messages.sender IN (?, ?)")
+            params.extend([sender_phone_number, bare_sender])
             
         if chat_jid:
             where_clauses.append("messages.chat_jid = ?")
@@ -897,11 +898,12 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 
 
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
-    """Get chat metadata by sender phone number."""
+    """Get chat metadata by sender phone number, LID, or JID."""
     try:
         conn = _connect_db()
         cursor = conn.cursor()
-        
+        bare = sender_phone_number.split("@", 1)[0]
+
         cursor.execute("""
             SELECT 
                 c.jid,
@@ -918,9 +920,9 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
                     ORDER BY candidate.timestamp DESC, candidate.rowid DESC
                     LIMIT 1
                 )
-            WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us'
+            WHERE (c.jid = ? OR c.jid LIKE ?) AND c.jid NOT LIKE '%@g.us'
             LIMIT 1
-        """, (f"{sender_phone_number}@%",))
+        """, (sender_phone_number, f"{bare}@%"))
         
         chat_data = cursor.fetchone()
         

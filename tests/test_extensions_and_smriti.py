@@ -92,28 +92,28 @@ def test_poll_aggregation_and_secrets_status() -> None:
                 CREATE TABLE messages (
                     id TEXT, chat_jid TEXT, sender TEXT, content TEXT,
                     timestamp TEXT, is_from_me INTEGER, deleted_at TEXT,
-                    message_kind TEXT, structured_data TEXT,
+                    media_type TEXT DEFAULT '', message_kind TEXT, structured_data TEXT,
                     PRIMARY KEY (id, chat_jid)
                 );
                 INSERT INTO messages VALUES (
                     'POLL1', 'grp@g.us', 'owner', 'Sprint slot?',
-                    '2026-10-01T09:00:00Z', 1, NULL, 'poll',
+                    '2026-10-01T09:00:00Z', 1, NULL, '', 'poll',
                     '{"question":"Sprint slot?","options":["Mon","Tue","Fri"],"selectable_count":1}'
                 );
                 INSERT INTO messages VALUES (
-                    'V1', 'grp@g.us', 'alice', 'Mon', '2026-10-01T09:01:00Z', 0, NULL, 'poll_vote',
+                    'V1', 'grp@g.us', 'alice', 'Mon', '2026-10-01T09:01:00Z', 0, NULL, '', 'poll_vote',
                     '{"decrypted":true,"poll_message_id":"POLL1","selected_options":["Mon"]}'
                 );
                 INSERT INTO messages VALUES (
-                    'V2', 'grp@g.us', 'alice', 'Tue', '2026-10-01T09:02:00Z', 0, NULL, 'poll_vote',
+                    'V2', 'grp@g.us', 'alice', 'Tue', '2026-10-01T09:02:00Z', 0, NULL, '', 'poll_vote',
                     '{"decrypted":true,"poll_message_id":"POLL1","selected_options":["Tue"]}'
                 );
                 INSERT INTO messages VALUES (
-                    'V3', 'grp@g.us', 'bob', 'Tue', '2026-10-01T09:03:00Z', 0, NULL, 'poll_vote',
+                    'V3', 'grp@g.us', 'bob', 'Tue', '2026-10-01T09:03:00Z', 0, NULL, '', 'poll_vote',
                     '{"decrypted":true,"poll_message_id":"POLL1","selected_options":["Tue"]}'
                 );
                 INSERT INTO messages VALUES (
-                    'V4', 'grp@g.us', 'carol', '', '2026-10-01T09:04:00Z', 0, NULL, 'poll_vote',
+                    'V4', 'grp@g.us', 'carol', '', '2026-10-01T09:04:00Z', 0, NULL, '', 'poll_vote',
                     '{"decrypted":false,"poll_message_id":"POLL1"}'
                 );
                 """
@@ -127,6 +127,23 @@ def test_poll_aggregation_and_secrets_status() -> None:
             assert res["undecrypted_votes"] == 1
             counts = {opt["option"]: opt["votes"] for opt in res["options"]}
             assert counts == {"Mon": 0, "Tue": 2, "Fri": 0}
+
+            # Verify @lid / BSUID sender and direct chat lookup parity
+            with sqlite3.connect(db) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
+                    INSERT INTO chats VALUES ('987654321@lid', 'Username Handle', '2026-10-01T09:05:00Z');
+                    INSERT INTO messages VALUES (
+                        'LID1', '987654321@lid', '987654321@lid', 'Hello via username handle',
+                        '2026-10-01T09:05:00Z', 0, NULL, '', 'text', '{}'
+                    );
+                    """
+                )
+            direct_lid = whatsapp.get_direct_chat_by_contact("987654321@lid")
+            assert direct_lid is not None and direct_lid.jid == "987654321@lid"
+            lid_msgs = whatsapp.list_messages(sender_phone_number="987654321@lid", include_context=False)
+            assert [m.id for m in lid_msgs] == ["LID1"]
         finally:
             whatsapp.MESSAGES_DB_PATH = prev
 

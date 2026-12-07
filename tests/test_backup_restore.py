@@ -50,9 +50,15 @@ def main() -> None:
         manifest = decrypt_and_stage(backup_path, staged, passphrase="synthetic-strong-passphrase")
         assert len(manifest["files"]) == 5
 
-        # Mutate live files then activate restore and ensure pre-restore recovery is preserved
+        # Mutate live files including stale -wal/-shm sidecars, then activate restore safely
         (state / "bridge.token").write_text("replaced-token\n", encoding="utf-8")
+        stale_wal = Path(f"{messages_db}-wal")
+        stale_shm = Path(f"{messages_db}-shm")
+        stale_wal.write_bytes(b"stale-wal-frames")
+        stale_shm.write_bytes(b"stale-shm")
         recovery = activate_restore(staged / "runtime", state, messages_db, session_db)
+        assert not stale_wal.exists() and not stale_shm.exists()
+        assert (recovery / stale_wal.name).read_bytes() == b"stale-wal-frames"
         assert (recovery / "bridge.token").read_text(encoding="utf-8") == "replaced-token\n"
         assert (state / "bridge.token").read_text(encoding="utf-8") == "synthetic-token\n"
         assert CONFIRMATION == "RESTORE_VERIFIED_RUNTIME_BACKUP"

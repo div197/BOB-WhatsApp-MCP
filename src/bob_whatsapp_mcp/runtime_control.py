@@ -74,6 +74,7 @@ class OwnerProfile:
     blocked_recipients: tuple[str, ...] = ()
     quiet_hours: tuple[str, str] | None = None
     max_external_mutations_per_day: int = 50
+    min_seconds_between_external_sends: int = 0
 
     @classmethod
     def defaults(cls) -> "OwnerProfile":
@@ -91,6 +92,7 @@ class OwnerProfile:
             or str(state_dir / "bridge" / "store" / "messages.db")
         )
         toolset = os.environ.get("BOB_WHATSAPP_TOOLSET", "core").strip() or "core"
+        raw_interval = os.environ.get("BOB_WHATSAPP_MIN_SEND_INTERVAL", "0").strip() or "0"
         return cls(
             profile_id=os.environ.get("BOB_WHATSAPP_PROFILE_ID") or os.environ.get("WHATSAPP_PROFILE_ID", "default"),
             owner_name=os.environ.get("BOB_WHATSAPP_OWNER_NAME") or os.environ.get("WHATSAPP_OWNER_NAME", "the local user"),
@@ -98,6 +100,7 @@ class OwnerProfile:
             bridge_api_base_url=api_base_url,
             capabilities={"read": True, "write": True, "destructive": False},
             toolset=toolset,
+            min_seconds_between_external_sends=max(0, int(raw_interval)),
         )
 
 
@@ -142,6 +145,10 @@ class RuntimeControl:
                 blocked_recipients=tuple(str(value) for value in raw.get("blocked_recipients", [])),
                 quiet_hours=tuple(raw["quiet_hours"]) if raw.get("quiet_hours") else None,
                 max_external_mutations_per_day=int(raw.get("max_external_mutations_per_day", 50)),
+                min_seconds_between_external_sends=max(
+                    0,
+                    int(os.environ.get("BOB_WHATSAPP_MIN_SEND_INTERVAL") or raw.get("min_seconds_between_external_sends", 0)),
+                ),
             )
         else:
             defaults = OwnerProfile.defaults()
@@ -152,6 +159,7 @@ class RuntimeControl:
                 bridge_api_base_url=resolve_runtime_api_base_url(state_dir, defaults.bridge_api_base_url),
                 capabilities=defaults.capabilities,
                 toolset=defaults.toolset,
+                min_seconds_between_external_sends=defaults.min_seconds_between_external_sends,
             )
         return cls(profile, state_dir)
 
@@ -205,6 +213,11 @@ class RuntimeControl:
                 return False, reason
             if self._external_mutations_today() >= self.profile.max_external_mutations_per_day:
                 reason = "Daily external mutation limit reached"
+                self.record(tool, capability, "denied", reason, subject)
+                return False, reason
+            cooldown = self._seconds_until_next_external_send()
+            if cooldown > 0:
+                reason = f"Anti-ban rate guard: wait {cooldown}s before the next outbound WhatsApp mutation"
                 self.record(tool, capability, "denied", reason, subject)
                 return False, reason
         self.record(tool, capability, "authorized", "Policy allowed the operation", subject)
@@ -283,8 +296,8 @@ class RuntimeControl:
         }
 
     def _audit_connection(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.control_path, timeout=5)
-        connection.execute("PRAGMA busy_timeout = 5000")
+        connection = sqlite3.connect(self.control_path, timeout=10)
+        connection.execute("PRAGMA busy_timeout = 10000")
         connection.execute("PRAGMA journal_mode = WAL")
         return connection
 
@@ -354,15 +367,45 @@ class RuntimeControl:
                     count += 1
         return count
 
+    def _seconds_until_next_external_send(self) -> int:
+        min_gap = self.profile.min_seconds_between_external_sends
+        if min_gap <= 0:
+            return 0
+        self._ensure_audit_schema()
+        now = datetime.now(timezone.utc)
+        with self._audit_connection() as connection:
+            rows = connection.execute(
+                "SELECT event_json FROM audit_events ORDER BY sequence DESC LIMIT 20"
+            ).fetchall()
+        for (event_json,) in rows:
+            event = json.loads(event_json)
+            if (
+                event.get("decision") == "authorized"
+                and event.get("capability") in {"write", "destructive"}
+                and event.get("tool") not in {"approve_message_draft", "create_message_draft", "download_media"}
+            ):
+                last_at = datetime.fromisoformat(event["timestamp"]).astimezone(timezone.utc)
+                elapsed = (now - last_at).total_seconds()
+                if elapsed < min_gap:
+                    return max(1, int(min_gap - elapsed + 0.999))
+                return 0
+        return 0
+
 
 class DraftStore:
     """Local review queue plus durable at-most-once outbound state machine."""
 
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(self.path, timeout=10)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 10000")
+        connection.execute("PRAGMA journal_mode = WAL")
+        return connection
+
     def __init__(self, state_dir: Path):
         ensure_private_dir(state_dir)
         self.path = state_dir / "control.db"
-        with sqlite3.connect(self.path) as connection:
-            connection.execute("PRAGMA busy_timeout = 5000")
+        with self._connect() as connection:
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS message_drafts (
                     id TEXT PRIMARY KEY,
@@ -399,7 +442,7 @@ class DraftStore:
             raise ValueError("recipient and message must be non-empty")
         draft_id = str(uuid.uuid4())
         created_at = _utc_now()
-        with sqlite3.connect(self.path) as connection:
+        with self._connect() as connection:
             connection.execute(
                 "INSERT INTO message_drafts(id, recipient, message, status, created_at) VALUES (?, ?, ?, 'draft', ?)",
                 (draft_id, recipient.strip(), message, created_at),
@@ -407,8 +450,7 @@ class DraftStore:
         return self.get(draft_id)
 
     def get(self, draft_id: str) -> dict[str, Any]:
-        with sqlite3.connect(self.path) as connection:
-            connection.row_factory = sqlite3.Row
+        with self._connect() as connection:
             row = connection.execute(
                 "SELECT * FROM message_drafts WHERE id = ?", (draft_id,)
             ).fetchone()
@@ -417,8 +459,7 @@ class DraftStore:
         return dict(row)
 
     def list(self, status: str = "") -> list[dict[str, Any]]:
-        with sqlite3.connect(self.path) as connection:
-            connection.row_factory = sqlite3.Row
+        with self._connect() as connection:
             if status:
                 rows = connection.execute(
                     "SELECT * FROM message_drafts WHERE status = ? ORDER BY created_at DESC", (status,)
@@ -430,7 +471,7 @@ class DraftStore:
         return [dict(row) for row in rows]
 
     def approve(self, draft_id: str) -> dict[str, Any]:
-        with sqlite3.connect(self.path) as connection:
+        with self._connect() as connection:
             changed = connection.execute(
                 "UPDATE message_drafts SET status = 'approved', approved_at = ? WHERE id = ? AND status = 'draft'",
                 (_utc_now(), draft_id),
@@ -443,9 +484,7 @@ class DraftStore:
         """Atomically consume one exact approved draft and create its durable outbox row."""
         now = _utc_now()
         digest = hashlib.sha256(message.encode()).hexdigest()
-        with sqlite3.connect(self.path) as connection:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA busy_timeout = 5000")
+        with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute(
                 "SELECT * FROM outbound_messages WHERE draft_id = ?", (draft_id,)
@@ -481,9 +520,7 @@ class DraftStore:
             return dict(row)
 
     def begin_delivery(self, idempotency_key: str) -> dict[str, Any]:
-        with sqlite3.connect(self.path) as connection:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA busy_timeout = 5000")
+        with self._connect() as connection:
             changed = connection.execute(
                 """UPDATE outbound_messages
                 SET status = 'sending', attempts = attempts + 1, updated_at = ?, last_error = NULL
@@ -506,8 +543,7 @@ class DraftStore:
     ) -> dict[str, Any]:
         if status not in {"sent", "failed", "ambiguous"}:
             raise ValueError("invalid terminal delivery status")
-        with sqlite3.connect(self.path) as connection:
-            connection.row_factory = sqlite3.Row
+        with self._connect() as connection:
             changed = connection.execute(
                 """UPDATE outbound_messages
                 SET status = ?, last_error = ?, whatsapp_message_id = ?, updated_at = ?
@@ -525,9 +561,7 @@ class DraftStore:
         """Promote an ambiguous in-flight delivery using independently observed bridge evidence."""
         if not idempotency_key or not whatsapp_message_id:
             raise ValueError("idempotency key and WhatsApp message ID are required")
-        with sqlite3.connect(self.path) as connection:
-            connection.row_factory = sqlite3.Row
-            connection.execute("PRAGMA busy_timeout = 5000")
+        with self._connect() as connection:
             changed = connection.execute(
                 """UPDATE outbound_messages
                 SET status = 'sent', last_error = '', whatsapp_message_id = ?, updated_at = ?

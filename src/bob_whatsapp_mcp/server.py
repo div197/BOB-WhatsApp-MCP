@@ -2303,17 +2303,33 @@ def apply_toolset(toolset: str | None) -> str:
 
 
 class _BearerAuthASGI:
-    """Lightweight ASGI bearer-token gate for remote/Docker Streamable HTTP."""
+    """Lightweight ASGI bearer-token + Origin DNS-rebinding gate for remote/Docker Streamable HTTP."""
 
-    def __init__(self, app: Any, token: str):
+    def __init__(self, app: Any, token: str, allowed_origins: tuple[str, ...] = ()):
         self.app = app
         self.expected = token.encode("utf-8")
+        self.allowed_origins = allowed_origins or tuple(
+            o.strip().rstrip("/")
+            for o in os.environ.get("BOB_WHATSAPP_ALLOWED_ORIGINS", "").split(",")
+            if o.strip()
+        )
 
     async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             import hmac
 
             headers = dict(scope.get("headers") or ())
+            origin = headers.get(b"origin", b"").decode("utf-8", errors="ignore").strip().rstrip("/")
+            if origin and self.allowed_origins and origin not in self.allowed_origins:
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 403,
+                        "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": b"Forbidden Origin"})
+                return
             auth_header = headers.get(b"authorization", b"").decode("utf-8", errors="ignore").strip()
             provided = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
             if not provided or not hmac.compare_digest(provided.encode("utf-8"), self.expected):
@@ -2321,7 +2337,10 @@ class _BearerAuthASGI:
                     {
                         "type": "http.response.start",
                         "status": 401,
-                        "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                        "headers": [
+                            (b"content-type", b"text/plain; charset=utf-8"),
+                            (b"www-authenticate", b'Bearer realm="bob-whatsapp-mcp"'),
+                        ],
                     }
                 )
                 await send({"type": "http.response.body", "body": b"Unauthorized"})

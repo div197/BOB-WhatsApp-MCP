@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import getpass
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 from urllib.error import URLError
 from urllib.request import urlopen
 
@@ -90,6 +92,59 @@ def is_session_paired(state_dir: Path) -> bool:
     return (state_dir / "bridge" / "store" / "whatsapp.db").is_file()
 
 
+@contextmanager
+def _interprocess_lock(lock_path: Path) -> Iterator[None]:
+    """Serialize sidecar attach/spawn across concurrent MCP clients on macOS, Linux, and Windows."""
+    ensure_private_dir(lock_path.parent)
+    handle = open(lock_path, "a+", encoding="utf-8")
+    try:
+        if is_windows():
+            import msvcrt
+
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.05)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if is_windows():
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        handle.close()
+
+
+def _linux_linger_enabled() -> bool | None:
+    if is_windows() or is_macos():
+        return None
+    user = os.environ.get("USER") or getpass.getuser()
+    if (Path("/var/lib/systemd/linger") / user).is_file():
+        return True
+    if shutil.which("loginctl"):
+        res = subprocess.run(["loginctl", "show-user", user, "-p", "Linger", "--value"], check=False, capture_output=True, text=True)
+        val = res.stdout.strip().lower()
+        if val in {"yes", "no"}:
+            return val == "yes"
+    return False
+
+
 def ensure_bridge_running(
     state_dir: Path,
     *,
@@ -100,112 +155,115 @@ def ensure_bridge_running(
     wait_seconds: float = 15.0,
 ) -> ManagedBridge | None:
     """Attach to an existing bridge or spawn a managed loopback sidecar if already paired."""
-    metadata = read_runtime_metadata(state_dir)
-    if metadata:
-        live_url = str(metadata["api_base_url"]).rstrip("/")
-        if probe_bridge_status(live_url) is not None:
+    with _interprocess_lock(state_dir / "bridge.launch.lock"):
+        metadata = read_runtime_metadata(state_dir)
+        if metadata:
+            live_url = str(metadata["api_base_url"]).rstrip("/")
+            if probe_bridge_status(live_url) is not None:
+                return ManagedBridge(
+                    api_base_url=live_url,
+                    port=int(metadata.get("port", 0)),
+                    pid=int(metadata["pid"]) if metadata.get("pid") else None,
+                    started_by_us=False,
+                )
+
+        if configured_url and probe_bridge_status(configured_url) is not None:
             return ManagedBridge(
-                api_base_url=live_url,
-                port=int(metadata.get("port", 0)),
-                pid=int(metadata["pid"]) if metadata.get("pid") else None,
+                api_base_url=configured_url.rstrip("/"),
+                port=0,
+                pid=None,
                 started_by_us=False,
             )
 
-    if configured_url and probe_bridge_status(configured_url) is not None:
-        return ManagedBridge(
-            api_base_url=configured_url.rstrip("/"),
-            port=0,
-            pid=None,
-            started_by_us=False,
-        )
-
-    if not auto_start or not is_session_paired(state_dir):
-        return None
-
-    bridge_bin = find_bridge_binary(state_dir)
-    if bridge_bin is None:
-        return None
-
-    store_dir = ensure_private_dir(state_dir / "bridge" / "store")
-    log_dir = ensure_private_dir(state_dir / "logs")
-    runtime_file = state_dir / "bridge.runtime.json"
-    token_file = state_dir / "bridge.token"
-
-    cmd = [
-        str(bridge_bin),
-        "--store-dir",
-        str(store_dir),
-        "--port",
-        str(preferred_port),
-        "--runtime-file",
-        str(runtime_file),
-        "--token-file",
-        str(token_file),
-    ]
-    if proxy_url.strip():
-        cmd.extend(["--proxy", proxy_url.strip()])
-
-    stdout_path = log_dir / "bridge.sidecar.stdout.log"
-    stderr_path = log_dir / "bridge.sidecar.stderr.log"
-    stdout_stream = open(stdout_path, "ab")
-    stderr_stream = open(stderr_path, "ab")
-    ensure_private_file(stdout_path)
-    ensure_private_file(stderr_path)
-
-    sidecar_env = {
-        **os.environ,
-        "BOB_WHATSAPP_HOME": str(state_dir),
-        "BOB_WHATSAPP_STORE_DIR": str(store_dir),
-        "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": str(token_file),
-    }
-    if (
-        not token_file.is_file()
-        and not sidecar_env.get("BOB_WHATSAPP_BRIDGE_TOKEN", "").strip()
-        and detect_secret_backend() != "private_file"
-    ):
-        try:
-            native_token = load_native_secret(state_dir, "bridge.token")
-            if native_token:
-                sidecar_env["BOB_WHATSAPP_BRIDGE_TOKEN"] = native_token
-        except Exception:
-            pass
-
-    popen_kwargs: dict[str, Any] = {
-        "cwd": str(store_dir.parent),
-        "stdin": subprocess.DEVNULL,
-        "stdout": stdout_stream,
-        "stderr": stderr_stream,
-        "env": sidecar_env,
-    }
-    if is_windows():
-        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-    try:
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-    finally:
-        stdout_stream.close()
-        stderr_stream.close()
-
-    deadline = time.monotonic() + wait_seconds
-    while time.monotonic() < deadline:
-        if proc.poll() is not None:
+        if not auto_start or not is_session_paired(state_dir):
             return None
-        meta = read_runtime_metadata(state_dir)
-        if meta and int(meta.get("pid", -1)) == proc.pid:
-            live_url = str(meta["api_base_url"]).rstrip("/")
-            if probe_bridge_status(live_url, timeout=1.0) is not None:
-                return ManagedBridge(
-                    api_base_url=live_url,
-                    port=int(meta.get("port", 0)),
-                    pid=proc.pid,
-                    started_by_us=True,
-                    process=proc,
-                    runtime_file=runtime_file,
-                )
-        time.sleep(0.25)
 
-    ManagedBridge(api_base_url="", port=0, pid=proc.pid, started_by_us=True, process=proc, runtime_file=runtime_file).stop()
-    return None
+        bridge_bin = find_bridge_binary(state_dir)
+        if bridge_bin is None:
+            return None
+        if not is_windows() and (not os.access(bridge_bin, os.X_OK) or (is_macos() and bridge_bin.parent.name == "bin")):
+            bridge_bin = _ensure_installed_bridge_binary(state_dir)
+
+        store_dir = ensure_private_dir(state_dir / "bridge" / "store")
+        log_dir = ensure_private_dir(state_dir / "logs")
+        runtime_file = state_dir / "bridge.runtime.json"
+        token_file = state_dir / "bridge.token"
+
+        cmd = [
+            str(bridge_bin),
+            "--store-dir",
+            str(store_dir),
+            "--port",
+            str(preferred_port),
+            "--runtime-file",
+            str(runtime_file),
+            "--token-file",
+            str(token_file),
+        ]
+        if proxy_url.strip():
+            cmd.extend(["--proxy", proxy_url.strip()])
+
+        stdout_path = log_dir / "bridge.sidecar.stdout.log"
+        stderr_path = log_dir / "bridge.sidecar.stderr.log"
+        stdout_stream = open(stdout_path, "ab")
+        stderr_stream = open(stderr_path, "ab")
+        ensure_private_file(stdout_path)
+        ensure_private_file(stderr_path)
+
+        sidecar_env = {
+            **os.environ,
+            "BOB_WHATSAPP_HOME": str(state_dir),
+            "BOB_WHATSAPP_STORE_DIR": str(store_dir),
+            "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": str(token_file),
+        }
+        if (
+            not token_file.is_file()
+            and not sidecar_env.get("BOB_WHATSAPP_BRIDGE_TOKEN", "").strip()
+            and detect_secret_backend() != "private_file"
+        ):
+            try:
+                native_token = load_native_secret(state_dir, "bridge.token")
+                if native_token:
+                    sidecar_env["BOB_WHATSAPP_BRIDGE_TOKEN"] = native_token
+            except Exception:
+                pass
+
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(store_dir.parent),
+            "stdin": subprocess.DEVNULL,
+            "stdout": stdout_stream,
+            "stderr": stderr_stream,
+            "env": sidecar_env,
+        }
+        if is_windows():
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+        try:
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+        finally:
+            stdout_stream.close()
+            stderr_stream.close()
+
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return None
+            meta = read_runtime_metadata(state_dir)
+            if meta and int(meta.get("pid", -1)) == proc.pid:
+                live_url = str(meta["api_base_url"]).rstrip("/")
+                if probe_bridge_status(live_url, timeout=1.0) is not None:
+                    return ManagedBridge(
+                        api_base_url=live_url,
+                        port=int(meta.get("port", 0)),
+                        pid=proc.pid,
+                        started_by_us=True,
+                        process=proc,
+                        runtime_file=runtime_file,
+                    )
+            time.sleep(0.25)
+
+        ManagedBridge(api_base_url="", port=0, pid=proc.pid, started_by_us=True, process=proc, runtime_file=runtime_file).stop()
+        return None
 
 
 def _ensure_installed_bridge_binary(state_dir: Path) -> Path:
@@ -284,26 +342,41 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
             f'{quoted} >> "{log_dir / "bridge.stdout.log"}" 2>> "{log_dir / "bridge.stderr.log"}"\r\n',
             encoding="utf-8",
         )
-        subprocess.run(
-            [
-                "schtasks",
-                "/Create",
-                "/TN",
-                WINDOWS_TASK_NAME,
-                "/TR",
-                f'cmd.exe /c "{cmd_script}"',
-                "/SC",
-                "ONLOGON",
-                "/RL",
-                "LIMITED",
-                "/F",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-        subprocess.run(["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME], check=False, capture_output=True)
-        return {"platform": "windows", "service": WINDOWS_TASK_NAME, "path": str(cmd_script), "installed": True}
+        ps_bin = shutil.which("powershell") or shutil.which("pwsh")
+        ps_registered = False
+        if ps_bin:
+            escaped_cmd = str(cmd_script).replace("'", "''")
+            ps_script = (
+                f"$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c \"{escaped_cmd}\"'; "
+                "$trigger = New-ScheduledTaskTrigger -AtLogOn; "
+                "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+                "-ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); "
+                f"Register-ScheduledTask -TaskName '{WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null; "
+                f"Start-ScheduledTask -TaskName '{WINDOWS_TASK_NAME}'"
+            )
+            ps_res = subprocess.run([ps_bin, "-NoProfile", "-Command", ps_script], check=False, capture_output=True, text=True)
+            ps_registered = ps_res.returncode == 0
+        if not ps_registered:
+            subprocess.run(
+                [
+                    "schtasks",
+                    "/Create",
+                    "/TN",
+                    WINDOWS_TASK_NAME,
+                    "/TR",
+                    f'cmd.exe /c "{cmd_script}"',
+                    "/SC",
+                    "ONLOGON",
+                    "/RL",
+                    "LIMITED",
+                    "/F",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            subprocess.run(["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME], check=False, capture_output=True)
+        return {"platform": "windows", "service": WINDOWS_TASK_NAME, "path": str(cmd_script), "installed": True, "battery_safe": ps_registered}
 
     unit_dir = Path.home() / ".config" / "systemd" / "user"
     unit_dir.mkdir(parents=True, exist_ok=True)
@@ -326,7 +399,12 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
     )
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     subprocess.run(["systemctl", "--user", "enable", "--now", LINUX_UNIT], check=True)
-    return {"platform": "linux", "service": LINUX_UNIT, "path": str(unit_path), "installed": True}
+    linger = _linux_linger_enabled()
+    user = os.environ.get("USER") or getpass.getuser()
+    res: dict[str, Any] = {"platform": "linux", "service": LINUX_UNIT, "path": str(unit_path), "installed": True, "linger_enabled": linger}
+    if not linger:
+        res["hint"] = f"Run `sudo loginctl enable-linger {user}` to keep the bridge running across SSH logouts."
+    return res
 
 
 def uninstall_service(state_dir: Path) -> dict[str, Any]:
@@ -381,4 +459,5 @@ def service_status(state_dir: Path) -> dict[str, Any]:
         unit_path = Path.home() / ".config" / "systemd" / "user" / LINUX_UNIT
         result["service_installed"] = unit_path.is_file()
         result["service_name"] = LINUX_UNIT
+        result["linger_enabled"] = _linux_linger_enabled()
     return result

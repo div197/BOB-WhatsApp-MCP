@@ -116,6 +116,11 @@ def find_bridge_binary(state_dir: Path | None = None) -> Path | None:
 
     for candidate in candidates:
         if candidate.is_file():
+            if not is_windows() and not os.access(candidate, os.X_OK):
+                try:
+                    candidate.chmod(0o755)
+                except OSError:
+                    pass
             return candidate
     return None
 
