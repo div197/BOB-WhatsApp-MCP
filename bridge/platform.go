@@ -9,6 +9,7 @@ import (
 	"net/http"
 	urlpkg "net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -412,12 +413,80 @@ func listenUDS(udsPath string) (net.Listener, error) {
 	return listener, nil
 }
 
+func normalizePairingPhone(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	var digits strings.Builder
+	for _, r := range trimmed {
+		switch {
+		case r >= '0' && r <= '9':
+			digits.WriteRune(r)
+		case r == '+' || r == ' ' || r == '-' || r == '(' || r == ')' || r == '.':
+			continue
+		default:
+			return "", fmt.Errorf("invalid pairing phone number %q: expected international digits (e.g. 15551234567 or +91 98765 43210)", raw)
+		}
+	}
+	cleaned := digits.String()
+	if len(cleaned) < 7 || len(cleaned) > 15 {
+		return "", fmt.Errorf("invalid pairing phone number %q: expected 7 to 15 international digits", raw)
+	}
+	return cleaned, nil
+}
+
+func openBrowserURL(targetURL string) bool {
+	if strings.TrimSpace(targetURL) == "" {
+		return false
+	}
+	if os.Getenv("BOB_WHATSAPP_NO_BROWSER") == "1" || os.Getenv("CI") != "" || os.Getenv("SSH_CONNECTION") != "" || os.Getenv("SSH_TTY") != "" {
+		return false
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+	default:
+		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+			return false
+		}
+		cmd = exec.Command("xdg-open", targetURL)
+	}
+	return cmd.Start() == nil
+}
+
 type qrWebServer struct {
-	mu     sync.RWMutex
-	png    []byte
-	paired bool
-	url    string
-	server *http.Server
+	mu         sync.RWMutex
+	png        []byte
+	paired     bool
+	seq        int
+	updatedAt  time.Time
+	pairedSeen chan struct{}
+	seenOnce   sync.Once
+	url        string
+	server     *http.Server
+}
+
+func (q *qrWebServer) markPairedServed() {
+	if q != nil && q.pairedSeen != nil {
+		q.seenOnce.Do(func() {
+			close(q.pairedSeen)
+		})
+	}
+}
+
+func (q *qrWebServer) WaitPairedScreenServed(timeout time.Duration) {
+	if q == nil || q.pairedSeen == nil || timeout <= 0 {
+		return
+	}
+	select {
+	case <-q.pairedSeen:
+		time.Sleep(150 * time.Millisecond)
+	case <-time.After(timeout):
+	}
 }
 
 func startQRWebServer() (*qrWebServer, error) {
@@ -426,24 +495,50 @@ func startQRWebServer() (*qrWebServer, error) {
 		return nil, err
 	}
 	state := &qrWebServer{
-		url: fmt.Sprintf("http://%s/", listener.Addr().String()),
+		url:        fmt.Sprintf("http://%s/", listener.Addr().String()),
+		pairedSeen: make(chan struct{}),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		state.mu.RLock()
 		paired := state.paired
 		hasQR := len(state.png) > 0
+		seq := state.seq
 		state.mu.RUnlock()
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
 		if paired {
-			_, _ = w.Write([]byte(`<!doctype html><html><body style="font-family:system-ui;max-width:480px;margin:48px auto;text-align:center"><h2>BOB WhatsApp MCP Paired</h2><p>Your linked device is connected. You may close this browser tab.</p></body></html>`))
+			state.markPairedServed()
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>BOB WhatsApp MCP Paired</title></head><body style="font-family:system-ui,-apple-system,sans-serif;max-width:480px;margin:48px auto;text-align:center;color:#0f172a"><div style="border:1px solid #d1fae5;background:#ecfdf5;border-radius:16px;padding:32px"><h2 style="margin-top:0;color:#065f46">WhatsApp Linked Successfully</h2><p>Your linked device is connected to BOB WhatsApp MCP. You may close this browser tab.</p></div></body></html>`))
 			return
 		}
-		img := `<p>Waiting for WhatsApp pairing QR code...</p>`
+		imgHTML := `<p id="qr-status" style="color:#475569">Generating WhatsApp pairing QR code...</p><img id="qr-img" src="" alt="WhatsApp QR Code" style="display:none;width:320px;height:320px;image-rendering:pixelated;border:16px solid #fff;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.12);margin:12px auto"/>`
 		if hasQR {
-			img = `<img src="/qr.png" alt="WhatsApp QR Code" style="width:320px;height:320px;image-rendering:pixelated;border:12px solid #fff;box-shadow:0 4px 20px rgba(0,0,0,0.12)"/>`
+			imgHTML = fmt.Sprintf(`<p id="qr-status" style="color:#0f766e;font-weight:500">QR ready — scan with your phone camera (auto-refreshes smoothly)</p><img id="qr-img" src="/qr.png?v=%d" alt="WhatsApp QR Code" style="display:block;width:320px;height:320px;image-rendering:pixelated;border:16px solid #fff;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.12);margin:12px auto"/>`, seq)
 		}
-		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta http-equiv="refresh" content="2"><title>BOB WhatsApp MCP Pairing</title></head><body style="font-family:system-ui;max-width:520px;margin:40px auto;text-align:center"><h2>BOB WhatsApp MCP — Link Device</h2><p>Open WhatsApp on your phone → <strong>Settings → Linked Devices → Link a Device</strong> and scan:</p>%s</body></html>`, img)
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><title>BOB WhatsApp MCP Pairing</title><noscript><meta http-equiv="refresh" content="2"></noscript></head><body style="font-family:system-ui,-apple-system,sans-serif;max-width:540px;margin:36px auto;text-align:center;color:#0f172a;padding:0 16px"><div id="card" style="border:1px solid #e2e8f0;border-radius:16px;padding:28px;background:#fff;box-shadow:0 8px 30px rgba(15,23,42,0.06)"><h2 style="margin-top:0">BOB WhatsApp MCP — Link Device</h2><p style="color:#334155">On your phone, open <strong>WhatsApp → Settings → Linked Devices → Link a Device</strong> and scan:</p><div id="qr-stage">%s</div><p style="font-size:13px;color:#64748b;margin-bottom:0">Local-only server on <code>127.0.0.1</code>. Closes automatically once linked.</p></div><script>(function(){var seq=%d;async function poll(){try{var r=await fetch('/qr/status',{cache:'no-store'});if(!r.ok)return;var d=await r.json();if(d.paired){document.getElementById('card').innerHTML='<div style="background:#ecfdf5;border-radius:12px;padding:24px"><h2 style="margin-top:0;color:#065f46">WhatsApp Linked Successfully</h2><p>Your linked device is connected to BOB WhatsApp MCP. You may close this browser tab.</p></div>';return;}if(d.has_qr&&d.seq!==seq){seq=d.seq;var img=document.getElementById('qr-img');var st=document.getElementById('qr-status');if(img){img.src='/qr.png?v='+seq;img.style.display='block';}if(st){st.textContent='QR ready — scan with your phone camera (refresh #'+seq+')';st.style.color='#0f766e';st.style.fontWeight='500';}}}catch(_e){}setTimeout(poll,500);}setTimeout(poll,500);})();</script></body></html>`, imgHTML, seq)
+	})
+	mux.HandleFunc("/qr/status", func(w http.ResponseWriter, r *http.Request) {
+		state.mu.RLock()
+		paired := state.paired
+		hasQR := len(state.png) > 0
+		seq := state.seq
+		updatedAt := ""
+		if !state.updatedAt.IsZero() {
+			updatedAt = state.updatedAt.UTC().Format(time.RFC3339)
+		}
+		state.mu.RUnlock()
+		if paired {
+			state.markPairedServed()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"paired":     paired,
+			"has_qr":     hasQR,
+			"seq":        seq,
+			"updated_at": updatedAt,
+		})
 	})
 	mux.HandleFunc("/qr.png", func(w http.ResponseWriter, r *http.Request) {
 		state.mu.RLock()
@@ -478,6 +573,8 @@ func (q *qrWebServer) UpdateCode(code string) error {
 	png := encoded.PNG()
 	q.mu.Lock()
 	q.png = png
+	q.seq++
+	q.updatedAt = time.Now().UTC()
 	q.mu.Unlock()
 	return nil
 }
@@ -486,6 +583,7 @@ func (q *qrWebServer) MarkPaired() {
 	q.mu.Lock()
 	q.paired = true
 	q.png = nil
+	q.updatedAt = time.Now().UTC()
 	q.mu.Unlock()
 }
 

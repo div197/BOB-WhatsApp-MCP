@@ -20,6 +20,7 @@ if ! command -v uv >/dev/null 2>&1; then
   curl -LsSf https://astral.sh/uv/install.sh | sh
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
+uv tool update-shell >/dev/null 2>&1 || true
 
 if [[ -n "$ROOT_DIR" ]] && command -v go >/dev/null 2>&1; then
   echo "==> Building pure-Go WhatsApp bridge (CGO_ENABLED=0)..."
@@ -69,7 +70,14 @@ fi
 
 echo
 echo "Installation complete!"
+BOB_CMD="bob-whatsapp"
+if ! command -v bob-whatsapp >/dev/null 2>&1 && [[ -x "$HOME/.local/bin/bob-whatsapp" ]]; then
+  BOB_CMD="$HOME/.local/bin/bob-whatsapp"
+  echo "Note: Open a new terminal (or run \`export PATH=\"\$HOME/.local/bin:\$PATH\"\`) before calling \`bob-whatsapp\` directly."
+fi
 echo "Next steps:"
-echo "  1. bob-whatsapp pair            # Scan QR code or pass --phone <E164> / --web"
-echo "  2. bob-whatsapp setup --client claude-code   # or antigravity, codex, cursor, vscode, claude-desktop"
-echo "  3. bob-whatsapp doctor          # Verify installation and bridge health"
+echo "  1. $BOB_CMD onboard            # 1-command guided WhatsApp QR/browser/phone linking + client setup"
+echo "  Or run individual steps:"
+echo "     $BOB_CMD pair               # Terminal + browser QR, or --phone <E164> / --no-web"
+echo "     $BOB_CMD setup --client claude-code   # or antigravity, codex, cursor, vscode, claude-desktop, gemini, windsurf"
+echo "     $BOB_CMD doctor             # Verify binary, pairing, bridge, and client health"

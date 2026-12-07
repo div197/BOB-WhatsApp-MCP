@@ -64,6 +64,24 @@ def main() -> None:
             assert "existing-tool" in ag_after["mcpServers"]
             assert clients.SERVER_NAME not in ag_after["mcpServers"]
 
+            # Verify client detection picks up configured clients cleanly
+            detected = clients.detect_installed_clients()
+            assert "antigravity" in detected and "cursor" in detected
+
+        # Verify sibling binary resolution when PATH lacks bob-whatsapp-mcp
+        fake_bin_dir = root / "bin-sibling"
+        fake_bin_dir.mkdir()
+        sibling_mcp = fake_bin_dir / ("bob-whatsapp-mcp.exe" if sys.platform == "win32" else "bob-whatsapp-mcp")
+        sibling_mcp.write_text("#!/bin/sh\n", encoding="utf-8")
+        if sys.platform != "win32":
+            sibling_mcp.chmod(0o755)
+        fake_py = fake_bin_dir / ("python.exe" if sys.platform == "win32" else "python")
+        fake_py.write_text("#!/bin/sh\n", encoding="utf-8")
+        with patch.object(shutil, "which", return_value=None), patch.object(sys, "executable", str(fake_py)):
+            resolved_cmd, resolved_args = clients._mcp_server_command("progressive", auto_bridge=True)
+            assert Path(resolved_cmd).resolve() == sibling_mcp.resolve()
+            assert resolved_args == ["--toolset", "progressive", "--auto-bridge"]
+
         # Verify read-only SQLite access never creates a spurious empty messages.db
         missing_db = root / "missing-store" / "messages.db"
         missing_db.parent.mkdir(parents=True)

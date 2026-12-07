@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 from getpass import getpass
 import json
 import os
@@ -14,6 +15,7 @@ import sys
 from bob_whatsapp_mcp import __version__
 from bob_whatsapp_mcp.backup import CONFIRMATION, activate_restore, create_backup, decrypt_and_stage
 from bob_whatsapp_mcp.bridge_manager import (
+    ensure_installed_bridge_binary,
     install_service,
     is_session_paired,
     probe_bridge_status,
@@ -22,12 +24,19 @@ from bob_whatsapp_mcp.bridge_manager import (
     service_status,
     uninstall_service,
 )
-from bob_whatsapp_mcp.clients import SUPPORTED_CLIENTS, setup_client, uninstall_client
+from bob_whatsapp_mcp.clients import (
+    SUPPORTED_CLIENTS,
+    detect_installed_clients,
+    setup_client,
+    uninstall_client,
+)
 from bob_whatsapp_mcp.importers import import_whatsapp_export, unify_lid_chats
 from bob_whatsapp_mcp.paths import (
+    default_recovery_dir,
     default_state_dir,
     ensure_private_dir,
     find_bridge_binary,
+    is_windows,
     platform_summary,
 )
 from bob_whatsapp_mcp.runtime_control import OwnerProfile, RuntimeControl
@@ -55,18 +64,77 @@ def _ensure_initialized(state_dir: Path) -> RuntimeControl:
     return runtime
 
 
+def _resolve_pair_binary(state_dir: Path) -> Path:
+    try:
+        return ensure_installed_bridge_binary(state_dir)
+    except FileNotFoundError:
+        found = find_bridge_binary(state_dir)
+        if found is None:
+            raise SystemExit("bob-whatsapp-bridge binary not found. Install platform wheels or build bridge/ first.")
+        return found
+
+
+def _should_enable_web_qr(args: argparse.Namespace) -> bool:
+    if getattr(args, "phone", "").strip():
+        return False
+    if getattr(args, "no_web", False):
+        return False
+    if getattr(args, "web", False):
+        return True
+    if not sys.stdout.isatty():
+        return False
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY") or os.environ.get("CI"):
+        return False
+    return bool(is_windows() or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
 def _cmd_pair(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
     _ensure_initialized(state_dir)
-    bridge_bin = find_bridge_binary(state_dir)
-    if bridge_bin is None:
-        raise SystemExit("bob-whatsapp-bridge binary not found. Install platform wheels or build bridge/ first.")
+    bridge_bin = _resolve_pair_binary(state_dir)
+
+    meta = read_runtime_metadata(state_dir)
+    live = probe_bridge_status(str(meta["api_base_url"])) if meta and meta.get("api_base_url") else None
+    if is_session_paired(state_dir):
+        if not getattr(args, "relink", False):
+            print(
+                json.dumps(
+                    {
+                        "paired": True,
+                        "already_paired": True,
+                        "bridge_live": live is not None,
+                        "message": "WhatsApp session is already linked. Pass --relink to unlink and pair a new device, or run `bob-whatsapp doctor`.",
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        if live is not None:
+            print(
+                json.dumps(
+                    {
+                        "paired": True,
+                        "relinked": False,
+                        "bridge_live": True,
+                        "error": f"Bridge PID {meta.get('pid')} is currently running. Stop the bridge/service before running `bob-whatsapp pair --relink`.",
+                    },
+                    indent=2,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        store_dir = state_dir / "bridge" / "store"
+        recovery_dir = ensure_private_dir(default_recovery_dir(state_dir) / f"relink-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}")
+        for suffix in ("", "-wal", "-shm"):
+            candidate = store_dir / f"whatsapp.db{suffix}"
+            if candidate.is_file():
+                shutil.move(str(candidate), str(recovery_dir / candidate.name))
 
     store_dir = ensure_private_dir(state_dir / "bridge" / "store")
     cmd = [str(bridge_bin), "--store-dir", str(store_dir), "--pair-only"]
     if args.phone:
         cmd.extend(["--phone", args.phone.strip()])
-    if args.web:
+    if _should_enable_web_qr(args):
         cmd.append("--qr-web")
     if args.proxy:
         cmd.extend(["--proxy", args.proxy.strip()])
@@ -78,9 +146,7 @@ def _cmd_pair(args: argparse.Namespace) -> int:
 def _cmd_up(args: argparse.Namespace) -> int:
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
     _ensure_initialized(state_dir)
-    bridge_bin = find_bridge_binary(state_dir)
-    if bridge_bin is None:
-        raise SystemExit("bob-whatsapp-bridge binary not found. Install platform wheels or build bridge/ first.")
+    bridge_bin = _resolve_pair_binary(state_dir)
 
     store_dir = ensure_private_dir(state_dir / "bridge" / "store")
     cmd = [
@@ -148,23 +214,122 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     meta = read_runtime_metadata(state_dir)
     live = probe_bridge_status(str(meta["api_base_url"])) if meta and meta.get("api_base_url") else None
     runtime = RuntimeControl.from_environment()
+    paired = is_session_paired(state_dir)
+    initialized = (state_dir / "profile.json").is_file() and (state_dir / "bridge.token").is_file()
+    detected_clients = detect_installed_clients()
+    next_steps: list[str] = []
+    if bridge_bin is None:
+        next_steps.append("Install platform wheels or run: CGO_ENABLED=0 go build -ldflags='-s -w' -o src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge ./bridge")
+    if not initialized:
+        next_steps.append("Run `bob-whatsapp init` to initialize owner controls and security tokens.")
+    if not paired:
+        next_steps.append("Run `bob-whatsapp pair` (or `bob-whatsapp pair --web` / `--phone <E164>`) to link WhatsApp.")
+    elif live is None:
+        next_steps.append("Paired session ready: MCP hosts with `--auto-bridge` launch the bridge automatically, or run `bob-whatsapp up` / `bob-whatsapp service install`.")
+    if not detected_clients:
+        next_steps.append("Register an MCP client: `bob-whatsapp setup --client antigravity` (or claude-code, claude-desktop, codex, cursor, gemini, windsurf, vscode).")
+    if shutil.which("ffmpeg") is None:
+        next_steps.append("Optional: install `ffmpeg` to enable .mp3/.wav/.m4a -> Opus voice-note transcoding.")
     report = {
         "version": __version__,
         "platform": platform_summary(),
         "state_dir": str(state_dir),
-        "initialized": (state_dir / "profile.json").is_file() and (state_dir / "bridge.token").is_file(),
-        "paired": is_session_paired(state_dir),
+        "initialized": initialized,
+        "paired": paired,
         "bridge_binary": str(bridge_bin) if bridge_bin else None,
         "bridge_live": live is not None,
         "bridge_uds_path": (meta or {}).get("uds_path"),
         "bridge_status": live,
         "protocol_warnings": (live or {}).get("protocol", {}).get("warnings", []),
+        "detected_clients": detected_clients,
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "gpg_available": shutil.which("gpg") is not None,
         "secret_backend": detect_secret_backend(),
         "audit_valid": runtime.verify_audit()[0] if (state_dir / "control.db").is_file() else None,
+        "next_steps": next_steps,
     }
     print(json.dumps(report, indent=2))
+    return 0
+
+
+def _cmd_onboard(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    os.environ["BOB_WHATSAPP_HOME"] = str(state_dir)
+    selected_toolset = normalize_toolset(args.toolset)
+    os.environ["BOB_WHATSAPP_TOOLSET"] = selected_toolset
+    _ensure_initialized(state_dir)
+
+    bridge_bin = ensure_installed_bridge_binary(state_dir) if find_bridge_binary(state_dir) else None
+    if bridge_bin is None:
+        print(
+            json.dumps(
+                {
+                    "onboarded": False,
+                    "error": "bob-whatsapp-bridge binary not found. Install platform wheels or build ./bridge cleanly first.",
+                },
+                indent=2,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+    paired = is_session_paired(state_dir)
+    pair_attempted = False
+    if (not paired or args.relink) and not args.non_interactive:
+        pair_attempted = True
+        pair_exit = _cmd_pair(args)
+        if pair_exit != 0:
+            return pair_exit
+        paired = is_session_paired(state_dir)
+
+    requested_client = (args.client or "auto").strip().lower()
+    if requested_client == "none":
+        targets: list[str] = []
+    elif requested_client == "auto":
+        targets = detect_installed_clients()
+    elif requested_client == "all":
+        targets = list(SUPPORTED_CLIENTS)
+    else:
+        targets = [c.strip() for c in requested_client.split(",") if c.strip()]
+
+    client_results = []
+    for target in targets:
+        try:
+            client_results.append(
+                setup_client(
+                    target,
+                    toolset=selected_toolset,
+                    auto_bridge=not args.no_auto_bridge,
+                    workspace_dir=Path(args.workspace) if args.workspace else None,
+                    dry_run=args.dry_run,
+                )
+            )
+        except Exception as exc:
+            client_results.append({"client": target, "error": str(exc)})
+
+    service_res = None
+    if args.service and paired and not args.dry_run:
+        service_res = install_service(state_dir, port=args.port, proxy_url=args.proxy or "")
+
+    summary = {
+        "onboarded": True,
+        "state_dir": str(state_dir),
+        "bridge_binary": str(bridge_bin),
+        "paired": paired,
+        "pair_attempted": pair_attempted,
+        "toolset": selected_toolset,
+        "configured_clients": client_results,
+        "service": service_res,
+        "next_steps": (
+            ["Run `bob-whatsapp pair` to complete WhatsApp device linking, then restart your AI client."]
+            if not paired
+            else [
+                "Restart your configured AI client(s) so they reload MCP servers.",
+                "Ask your agent to call `get_runtime_health` or inspect `whatsapp://status`.",
+            ]
+        ),
+    }
+    print(json.dumps(summary, indent=2))
     return 0
 
 
@@ -296,10 +461,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.set_defaults(func=_cmd_init)
 
     p_pair = sub.add_parser("pair", help="Pair WhatsApp via terminal QR, localhost web QR, or 8-digit phone code")
-    p_pair.add_argument("--phone", default="", help="International phone number without + for 8-digit pairing code")
-    p_pair.add_argument("--web", action="store_true", help="Also serve QR code on a local 127.0.0.1 browser page")
+    p_pair.add_argument("--phone", default="", help="International phone number (+ and spaces allowed) for 8-digit pairing code")
+    p_pair.add_argument("--web", action="store_true", help="Serve QR code on a local 127.0.0.1 browser page (auto-enabled on interactive desktop)")
+    p_pair.add_argument("--no-web", action="store_true", help="Render terminal QR only without opening localhost web page")
+    p_pair.add_argument("--relink", action="store_true", help="Back up existing session DB and link a fresh WhatsApp device")
     p_pair.add_argument("--proxy", default="", help="Optional HTTP/SOCKS5 proxy URL")
     p_pair.set_defaults(func=_cmd_pair)
+
+    p_onboard = sub.add_parser("onboard", help="Guided 1-command onboarding: initialize, pair WhatsApp, register AI clients, and verify health")
+    p_onboard.add_argument("--client", default="auto", help="Target client: auto (detected), all, none, or client name(s)")
+    p_onboard.add_argument("--toolset", default="core", help="core (default), progressive, social, orchestrator, or full")
+    p_onboard.add_argument("--phone", default="", help="International phone number for 8-digit pairing code")
+    p_onboard.add_argument("--web", action="store_true", help="Force localhost web QR page during pairing")
+    p_onboard.add_argument("--no-web", action="store_true", help="Terminal QR only without opening browser")
+    p_onboard.add_argument("--relink", action="store_true", help="Unlink/backup previous session and re-pair")
+    p_onboard.add_argument("--no-auto-bridge", action="store_true")
+    p_onboard.add_argument("--service", action="store_true", help="Also install 24/7 native OS background service when paired")
+    p_onboard.add_argument("--port", type=int, default=8080)
+    p_onboard.add_argument("--proxy", default="")
+    p_onboard.add_argument("--workspace", default="", help="Workspace folder for VS Code .vscode/mcp.json")
+    p_onboard.add_argument("--non-interactive", action="store_true", help="Configure state & AI clients without prompting to scan QR")
+    p_onboard.add_argument("--dry-run", action="store_true")
+    p_onboard.set_defaults(func=_cmd_onboard)
 
     p_up = sub.add_parser("up", help="Run the WhatsApp bridge in the foreground")
     p_up.add_argument("--port", type=int, default=8080)
@@ -307,7 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.set_defaults(func=_cmd_up)
 
     p_serve = sub.add_parser("serve", help="Run the MCP server (stdio or streamable-http)")
-    p_serve.add_argument("--toolset", default=None, help="core (default), social, orchestrator, or full")
+    p_serve.add_argument("--toolset", default=None, help="core (default), progressive, social, orchestrator, or full")
     p_serve.add_argument("--transport", default="stdio", choices=("stdio", "streamable-http"))
     p_serve.add_argument("--host", default="127.0.0.1")
     p_serve.add_argument("--port", type=int, default=8765)
@@ -398,7 +581,7 @@ def main(argv: list[str] | None = None) -> int:
 def mcp_main(argv: list[str] | None = None) -> int:
     """Direct entrypoint for `bob-whatsapp-mcp` (defaults to `serve` when run by MCP hosts)."""
     raw = list(sys.argv[1:] if argv is None else argv)
-    known = {"init", "pair", "up", "serve", "setup", "doctor", "service", "backup", "restore", "import-export", "unify-lid", "tools", "secrets", "audit", "smriti", "-h", "--help", "--version"}
+    known = {"init", "pair", "onboard", "up", "serve", "setup", "doctor", "service", "backup", "restore", "import-export", "unify-lid", "tools", "secrets", "audit", "smriti", "-h", "--help", "--version"}
     if not raw or raw[0] not in known:
         raw = ["serve", *raw]
     return main(raw)

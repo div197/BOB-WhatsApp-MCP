@@ -1,15 +1,17 @@
 # Architecture and data flow
 
+## Architecture & Data Paths (`0.1.x`)
+
 ```text
 MCP-capable agent host
-      │ stdio
+      │ stdio or bearer streamable-http
       ▼
 Python MCP policy server
-      ├── local SQLite reads
+      ├── bridge-owned /api/reads/* (over UDS / loopback) or read-only SQLite fallback
       ├── owner policy, drafts, outbox, HMAC audit
       ├── durable orchestration queue, leases, memory, approvals
       ├── connector registry, tool policies, usage, evaluations
-      └── authenticated loopback HTTP
+      └── authenticated Unix socket (`0600`) or loopback HTTP
                          │
                          ▼
                  Go companion bridge

@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -24,6 +25,7 @@ from bob_whatsapp_mcp.paths import (
     find_bridge_binary,
     is_macos,
     is_windows,
+    sqlite_ro_uri,
 )
 from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
@@ -101,7 +103,26 @@ def probe_bridge_status(api_base_url: str, timeout: float = 1.5) -> dict[str, An
 
 
 def is_session_paired(state_dir: Path) -> bool:
-    return (state_dir / "bridge" / "store" / "whatsapp.db").is_file()
+    session_db = state_dir / "bridge" / "store" / "whatsapp.db"
+    if not session_db.is_file():
+        return False
+    try:
+        with sqlite3.connect(sqlite_ro_uri(session_db), uri=True, timeout=2) as conn:
+            conn.execute("PRAGMA busy_timeout = 2000")
+            has_device_table = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='whatsmeow_device'"
+                ).fetchone()
+                is not None
+            )
+            if not has_device_table:
+                return True
+            row = conn.execute(
+                "SELECT 1 FROM whatsmeow_device WHERE jid IS NOT NULL AND TRIM(jid) <> '' LIMIT 1"
+            ).fetchone()
+            return row is not None
+    except sqlite3.Error:
+        return True
 
 
 @contextmanager
@@ -283,7 +304,7 @@ def ensure_bridge_running(
         return None
 
 
-def _ensure_installed_bridge_binary(state_dir: Path) -> Path:
+def ensure_installed_bridge_binary(state_dir: Path) -> Path:
     found = find_bridge_binary(state_dir)
     if found is None:
         raise FileNotFoundError(
@@ -292,11 +313,16 @@ def _ensure_installed_bridge_binary(state_dir: Path) -> Path:
     target = ensure_private_dir(state_dir / "bridge") / found.name
     if found.resolve() != target.resolve():
         shutil.copy2(found, target)
-        if not is_windows():
+    if not is_windows():
+        if not os.access(target, os.X_OK):
             target.chmod(0o700)
-            if is_macos() and shutil.which("codesign"):
-                subprocess.run(["codesign", "--force", "--sign", "-", str(target)], check=False, capture_output=True)
+        if is_macos() and shutil.which("codesign"):
+            subprocess.run(["codesign", "--force", "--sign", "-", str(target)], check=False, capture_output=True)
     return target
+
+
+def _ensure_installed_bridge_binary(state_dir: Path) -> Path:
+    return ensure_installed_bridge_binary(state_dir)
 
 
 def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -> dict[str, Any]:

@@ -20,7 +20,7 @@
         {
           "type": "named",
           "name": "--toolset",
-          "description": "Tool profile: core, social, orchestrator, or full",
+          "description": "Tool profile: core (default), progressive, social, orchestrator, or full",
           "default": "core"
         },
         {

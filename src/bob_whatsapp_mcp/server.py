@@ -300,7 +300,9 @@ def whatsapp_status() -> str:
             status["database_available"] = True
     except sqlite3.Error as error:
         status["database_error"] = str(error)
-    status["bridge"] = _bridge_health()
+    bridge_health = _bridge_health()
+    status["bridge"] = bridge_health
+    status["onboarding"] = _onboarding_summary(bridge_health)
     status["orchestration"] = ORCHESTRATION.dashboard()
     return json.dumps(status)
 
@@ -406,12 +408,61 @@ async def handle_completion(ref: Any, argument: Any, context: Any) -> Completion
 
 
 def _bridge_health() -> Dict[str, Any]:
-    url = f"{RUNTIME.profile.bridge_api_base_url}/status"
+    uds_path = _whatsapp_module._active_uds_socket()
+    if uds_path:
+        try:
+            import httpx
+
+            with httpx.Client(
+                transport=httpx.HTTPTransport(uds=uds_path),
+                base_url="http://bob-bridge.local",
+                timeout=2.0,
+            ) as client:
+                resp = client.get("/api/status", headers=_whatsapp_module._bridge_headers())
+                return resp.json()
+        except Exception as error:
+            return {"success": False, "reachable": False, "error": str(error)}
+    base_url = _whatsapp_module.WHATSAPP_API_BASE_URL or RUNTIME.profile.bridge_api_base_url
+    url = f"{base_url.rstrip('/')}/status"
     try:
         with urlopen(url, timeout=2) as response:
             return json.loads(response.read().decode("utf-8"))
     except (OSError, URLError, ValueError, json.JSONDecodeError) as error:
         return {"success": False, "reachable": False, "error": str(error)}
+
+
+def _onboarding_summary(bridge: Dict[str, Any]) -> Dict[str, Any]:
+    from bob_whatsapp_mcp.bridge_manager import is_session_paired
+    from bob_whatsapp_mcp.paths import find_bridge_binary
+
+    paired = is_session_paired(RUNTIME.state_dir)
+    binary = find_bridge_binary(RUNTIME.state_dir)
+    bridge_ok = bool(bridge.get("success"))
+    connected = bool(bridge.get("connected", False))
+    logged_in = bool(bridge.get("logged_in", False))
+    action = "ready"
+    next_cmd: Optional[str] = None
+    if binary is None:
+        action = "missing_bridge_binary"
+        next_cmd = "Install platform wheel or build ./bridge cleanly, then run `bob-whatsapp onboard`."
+    elif not paired:
+        action = "pair_required"
+        next_cmd = "Run `bob-whatsapp pair` (or `bob-whatsapp pair --web` / `--phone <E164>`) in a terminal to link WhatsApp."
+    elif not bridge_ok:
+        action = "start_bridge"
+        next_cmd = "Enable `--auto-bridge` in your MCP client config or run `bob-whatsapp up` / `bob-whatsapp service install`."
+    elif not logged_in:
+        action = "relink_required"
+        next_cmd = "WhatsApp session logged out; run `bob-whatsapp pair --relink`."
+    elif not connected:
+        action = "bridge_connecting"
+        next_cmd = "Bridge is connecting to WhatsApp Web; re-run `get_runtime_health` shortly."
+    return {
+        "bridge_binary_found": binary is not None,
+        "paired": paired,
+        "action_required": action,
+        "next_step": next_cmd,
+    }
 
 
 @mcp.prompt(
@@ -459,10 +510,12 @@ def get_runtime_health() -> Dict[str, Any]:
             database = {"available": True, "messages": row[0], "latest_message": row[1]}
     except sqlite3.Error as error:
         database["error"] = str(error)
+    bridge_health = _bridge_health()
     return {
         "runtime": RUNTIME.public_status(),
         "database": database,
-        "bridge": _bridge_health(),
+        "bridge": bridge_health,
+        "onboarding": _onboarding_summary(bridge_health),
         "orchestration": ORCHESTRATION.dashboard(),
     }
 

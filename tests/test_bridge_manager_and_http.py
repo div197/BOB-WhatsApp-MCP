@@ -5,6 +5,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -13,7 +14,12 @@ import anyio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from bob_whatsapp_mcp.bridge_manager import ensure_bridge_running, probe_bridge_status, service_status
+from bob_whatsapp_mcp.bridge_manager import (
+    ensure_bridge_running,
+    is_session_paired,
+    probe_bridge_status,
+    service_status,
+)
 from bob_whatsapp_mcp.server import _BearerAuthASGI, run_server
 
 
@@ -81,6 +87,17 @@ def main() -> None:
             state_dir = Path(directory)
             # Unpaired dir returns None cleanly when no metadata matches
             assert ensure_bridge_running(state_dir, configured_url="http://127.0.0.1:0/api", auto_start=True) is None
+
+            # Interrupted pairing leaves empty whatsmeow_device table -> must report unpaired
+            incomplete_state = Path(directory) / "incomplete-pair"
+            incomplete_store = incomplete_state / "bridge" / "store"
+            incomplete_store.mkdir(parents=True)
+            with sqlite3.connect(incomplete_store / "whatsapp.db") as wa_conn:
+                wa_conn.execute("CREATE TABLE whatsmeow_device (jid TEXT)")
+            assert is_session_paired(incomplete_state) is False
+            with sqlite3.connect(incomplete_store / "whatsapp.db") as wa_conn:
+                wa_conn.execute("INSERT INTO whatsmeow_device VALUES ('15550001111:1@s.whatsapp.net')")
+            assert is_session_paired(incomplete_state) is True
 
             # Runtime metadata pointing to healthy loopback bridge attaches without spawning
             runtime_file = state_dir / "bridge.runtime.json"

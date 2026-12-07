@@ -52,31 +52,39 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o src/bob_whatsapp_mcp/bin/bob-whatsapp
 uv tool install --editable .
 ```
 
-### 2. Pair Your WhatsApp Account (Once)
+### 2. One-Command Guided Onboarding (Pair + Setup + Health Check)
 
-Scan QR in terminal, open a crisp local browser QR (`--web`, great on Windows), or link by phone number:
+Run the onboarding wizard to initialize private keys, stage the signed bridge binary, link your WhatsApp account, register detected AI coding agents, and run diagnostics:
+
 ```sh
-bob-whatsapp pair                 # Terminal QR
-bob-whatsapp pair --web           # Localhost browser PNG QR
-bob-whatsapp pair --phone 15551234567
+bob-whatsapp onboard
 ```
-On your phone: **WhatsApp → Settings → Linked Devices → Link a device**.
 
-### 3. Register Your AI Agent (One Command)
+Or run each step individually:
 
 ```sh
+# A. Link your WhatsApp phone once (Settings -> Linked Devices -> Link a device)
+bob-whatsapp pair                 # Opens crisp localhost browser PNG QR + terminal QR
+bob-whatsapp pair --no-web        # Terminal QR only
+bob-whatsapp pair --phone "+1 555 123 4567"   # 8-digit code (best for SSH / Docker)
+
+# B. Register in one or more AI agents (uses --toolset core + --auto-bridge by default)
 bob-whatsapp setup --client antigravity      # or: claude-code, claude-desktop, codex, gemini, cursor, windsurf, vscode, all
+
+# C. Verify end-to-end readiness
+bob-whatsapp doctor
 ```
 By default this registers the **`core` toolset (28 tools)** with **`--auto-bridge`**, so your agent automatically starts and attaches to your paired bridge over loopback (or Unix socket via `BOB_WHATSAPP_USE_UDS=1`) without manual background daemon setup.
 
 Pass `--toolset progressive` (12 tools with lazy `discover_whatsapp_tools` / `invoke_governed_tool` for ultra-low context overhead), `--toolset social` (90 WhatsApp tools), or `--toolset full` (all 125 tools) when you want groups, polls, events, media forwarding, Status publishing, Channels, privacy controls, or durable worker orchestration & hybrid Smriti search.
 
-### 4. Verify Health
+### 3. How QR Scanning & Client Loading Work
 
-```sh
-bob-whatsapp doctor
-```
-Restart your AI agent and ask it to run `get_runtime_health` or inspect `whatsapp://status`.
+1. **Zero-flicker Local Pairing**: On desktop terminals, `bob-whatsapp pair` prints a crisp QR in stdout *and* launches an ephemeral loopback server (`127.0.0.1`) serving a clean browser PNG QR (`/qr.png` polled smoothly via `/qr/status` without full-page flicker) that displays **"WhatsApp Linked Successfully"** before shutting itself down.
+2. **Sidecar & Binary Auto-Loading**: Whenever Antigravity, Claude, Codex, Cursor, or VS Code launches `bob-whatsapp-mcp --auto-bridge`, it ensures an executable (and macOS ad-hoc codesigned) bridge binary in your OS state dir, verifies an active linked identity in `whatsapp.db`, spawns or attaches cleanly via an interprocess lock, and guides you immediately via `get_runtime_health` / `whatsapp://status` if linking is still pending.
+3. **Restart Your AI Client**: Restart or reload MCP servers in your IDE/desktop app and ask your agent to run `get_runtime_health` or inspect `whatsapp://status`.
+
+> See [docs/INSTALLATION.md](docs/INSTALLATION.md) for Windows PowerShell tips, Docker pairing, `--relink`, and onboarding troubleshooting.
 
 ---
 

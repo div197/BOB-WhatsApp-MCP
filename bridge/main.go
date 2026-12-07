@@ -4520,8 +4520,13 @@ func runBridge() int {
 }
 
 func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) error {
+	normalizedPhone, phoneErr := normalizePairingPhone(phone)
+	if phoneErr != nil {
+		return phoneErr
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
+	fmt.Println("Connecting to WhatsApp Web for device pairing (timeout: 3m)...")
 	updates, err := client.GetQRChannel(ctx)
 	if err != nil {
 		return errors.New("could not initialize the pairing channel")
@@ -4530,35 +4535,47 @@ func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) error {
 		return errors.New("could not connect to WhatsApp for pairing")
 	}
 	var webQR *qrWebServer
-	if qrWeb && phone == "" {
+	if qrWeb && normalizedPhone == "" {
 		var webErr error
 		webQR, webErr = startQRWebServer()
 		if webErr == nil {
 			defer webQR.Close()
-			fmt.Printf("\nBrowser QR pairing URL: %s\n", webQR.url)
+			if openBrowserURL(webQR.url) {
+				fmt.Printf("\nBrowser QR pairing page opened: %s\n", webQR.url)
+			} else {
+				fmt.Printf("\nBrowser QR pairing URL (open in browser): %s\n", webQR.url)
+			}
 		}
 	}
 	phoneCodeShown := false
+	qrAttempt := 0
 	err = waitForPairing(ctx, updates, func(code string) error {
-		if phone == "" {
+		if normalizedPhone == "" {
+			qrAttempt++
 			if webQR != nil {
 				_ = webQR.UpdateCode(code)
 			}
-			fmt.Println("\nScan this QR with WhatsApp → Settings → Linked Devices → Link a device:")
+			fmt.Printf("\n[Attempt %d] Scan this QR with WhatsApp → Settings → Linked Devices → Link a device:\n", qrAttempt)
 			qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
+			if webQR != nil {
+				fmt.Printf("Prefer browser QR? Open: %s\n", webQR.url)
+			} else {
+				fmt.Println("Tip: if terminal blocks look misaligned, re-run with `--web` or `--phone <E164>`.")
+			}
 		} else if !phoneCodeShown {
-			pairingCode, err := client.PairPhone(ctx, phone, true, whatsmeow.PairClientChrome, defaultCompanionDisplayName())
+			pairingCode, err := client.PairPhone(ctx, normalizedPhone, true, whatsmeow.PairClientChrome, defaultCompanionDisplayName())
 			if err != nil {
 				return errors.New("could not generate a phone pairing code")
 			}
-			fmt.Println("\nWhatsApp → Linked Devices → Link a device → Link with phone number instead")
-			fmt.Printf("Pairing code: %s\n", pairingCode)
+			fmt.Println("\nWhatsApp → Settings → Linked Devices → Link a device → Link with phone number instead")
+			fmt.Printf("Enter pairing code: %s\n", pairingCode)
 			phoneCodeShown = true
 		}
 		return nil
 	})
 	if err == nil && webQR != nil {
 		webQR.MarkPaired()
+		webQR.WaitPairedScreenServed(1500 * time.Millisecond)
 	}
 	return err
 }

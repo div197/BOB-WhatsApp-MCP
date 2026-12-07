@@ -179,6 +179,46 @@ def main() -> None:
         )
         doc = json.loads(doctor_res.stdout)
         assert doc["initialized"] is True and doc["paired"] is False
+        assert isinstance(doc["next_steps"], list) and any("pair" in step for step in doc["next_steps"])
+
+        # Guided onboard --non-interactive --client auto detects clients in fake HOME
+        fake_home = Path(directory) / "fake-home"
+        (fake_home / ".cursor").mkdir(parents=True)
+        (fake_home / ".gemini" / "config").mkdir(parents=True)
+        (fake_home / ".gemini" / "config" / "mcp_config.json").write_text('{"mcpServers":{}}\n', encoding="utf-8")
+        fake_bin = Path(directory) / "fake-bridge-bin"
+        fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        onboard_res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "bob_whatsapp_mcp.cli",
+                "--state-dir",
+                directory,
+                "onboard",
+                "--non-interactive",
+                "--client",
+                "auto",
+                "--toolset",
+                "progressive",
+            ],
+            env={
+                **env,
+                "PATH": os.defpath,
+                "HOME": str(fake_home),
+                "USERPROFILE": str(fake_home),
+                "BOB_WHATSAPP_BRIDGE_BIN": str(fake_bin),
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        onboard_payload = json.loads(onboard_res.stdout)
+        assert onboard_payload["onboarded"] is True
+        assert onboard_payload["toolset"] == "progressive"
+        configured_names = {item["client"] for item in onboard_payload["configured_clients"]}
+        assert {"antigravity", "cursor"} <= configured_names
 
         tools_res = subprocess.run(
             [sys.executable, "-m", "bob_whatsapp_mcp.cli", "tools", "--toolset", "core"],

@@ -83,6 +83,17 @@ func TestQRWebServerLifecycle(t *testing.T) {
 	if err := srv.UpdateCode("synthetic-qr-payload"); err != nil {
 		t.Fatalf("UpdateCode failed: %v", err)
 	}
+	statusResp, err := http.Get(srv.url + "qr/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st map[string]interface{}
+	_ = json.NewDecoder(statusResp.Body).Decode(&st)
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK || st["has_qr"] != true || int(st["seq"].(float64)) != 1 {
+		t.Fatalf("unexpected /qr/status before pair: %#v", st)
+	}
+
 	resp, err := http.Get(srv.url + "qr.png")
 	if err != nil {
 		t.Fatal(err)
@@ -101,5 +112,25 @@ func TestQRWebServerLifecycle(t *testing.T) {
 	pageResp.Body.Close()
 	if pageResp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 OK after pairing, got %d", pageResp.StatusCode)
+	}
+	srv.WaitPairedScreenServed(500_000_000)
+}
+
+func TestNormalizePairingPhone(t *testing.T) {
+	for input, want := range map[string]string{
+		"":                "",
+		"15551234567":     "15551234567",
+		"+91 98765-43210": "919876543210",
+		"+1 (555) 123-45": "155512345",
+	} {
+		got, err := normalizePairingPhone(input)
+		if err != nil || got != want {
+			t.Fatalf("normalizePairingPhone(%q) = (%q, %v), want %q", input, got, err, want)
+		}
+	}
+	for _, bad := range []string{"123", "abc1234567", "+1234567890123456"} {
+		if _, err := normalizePairingPhone(bad); err == nil {
+			t.Fatalf("expected normalizePairingPhone(%q) to fail", bad)
+		}
 	}
 }

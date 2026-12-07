@@ -18,6 +18,7 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
     $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
 }
+try { uv tool update-shell 2>$null | Out-Null } catch {}
 
 if ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
     Write-Host "==> Building pure-Go WhatsApp bridge (CGO_ENABLED=0)..."
@@ -84,7 +85,17 @@ if ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
 
 Write-Host ""
 Write-Host "Installation complete!"
+$BobCmd = "bob-whatsapp"
+if (-not (Get-Command bob-whatsapp -ErrorAction SilentlyContinue)) {
+    $LocalExe = Join-Path $env:USERPROFILE ".local\bin\bob-whatsapp.exe"
+    if (Test-Path $LocalExe) {
+        $BobCmd = $LocalExe
+        Write-Host "Note: Restart your PowerShell/Terminal window so PATH reloads, or run `$LocalExe` directly."
+    }
+}
 Write-Host "Next steps:"
-Write-Host "  1. bob-whatsapp pair --web      # Scan QR in browser/terminal, or pass --phone <E164>"
-Write-Host "  2. bob-whatsapp setup --client claude-desktop   # or antigravity, codex, cursor, vscode"
-Write-Host "  3. bob-whatsapp doctor"
+Write-Host "  1. $BobCmd onboard            # 1-command guided WhatsApp QR/browser/phone linking + client setup"
+Write-Host "  Or run individual steps:"
+Write-Host "     $BobCmd pair               # Browser PNG QR + terminal QR, or pass --phone <E164>"
+Write-Host "     $BobCmd setup --client claude-desktop   # or antigravity, codex, cursor, vscode, gemini, windsurf"
+Write-Host "     $BobCmd doctor             # Verify binary, pairing, bridge, and health"

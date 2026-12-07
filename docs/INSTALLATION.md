@@ -1,16 +1,16 @@
-# Installation Guide
+# Installation & Onboarding Guide
 
 ## Supported Platforms
 
 **BOB WhatsApp MCP** runs natively on:
-- **macOS** (Apple Silicon `arm64` & Intel `x86_64`) — `launchd` optional service
+- **macOS** (Apple Silicon `arm64` & Intel `x86_64`) — `launchd` optional service + automatic ad-hoc binary staging
 - **Windows** (`amd64` & `arm64`) — Task Scheduler optional service + pure-Go SQLite (`CGO_ENABLED=0`, zero C compiler required)
 - **Linux** (`amd64` & `arm64`) — `systemd --user` optional service
 - **Docker** (`linux/amd64` & `linux/arm64`) — `stdio` or `streamable-http`
 
 ## Prerequisites
 
-- **From prebuilt release / wheel**: Python 3.11+ or `uv` only (Go bridge binary is bundled in platform wheels).
+- **From prebuilt release / wheel**: Python 3.11+ or `uv` only (the Go bridge binary is bundled inside each platform wheel).
 - **From source checkout**: Python 3.11+, `uv`, and Go 1.26+.
 - **Optional**: `ffmpeg` if transcoding `.mp3`/`.wav`/`.m4a` to WhatsApp voice notes (`.ogg`/Opus files pass through directly without `ffmpeg`).
 
@@ -25,6 +25,8 @@ curl -fsSL https://raw.githubusercontent.com/div197/BOB-WhatsApp-MCP/main/script
 ```powershell
 irm https://raw.githubusercontent.com/div197/BOB-WhatsApp-MCP/main/scripts/install.ps1 | iex
 ```
+
+Both installers automatically install `uv` if missing, call `uv tool update-shell`, build/install `bob-whatsapp-mcp`, and tell you the exact executable path if your current shell needs a restart to pick up `~/.local/bin`.
 
 ### Local Source Build
 ```sh
@@ -41,25 +43,43 @@ uv tool install --editable .
 
 ## Runtime State Locations
 
-Runtime databases (`whatsapp.db`, `messages.db`), tokens (`bridge.token`), audit keys (`audit.key`), and backups stay separated from source checkouts under your OS-native app data folder (overridable via `BOB_WHATSAPP_HOME`):
+Runtime databases (`whatsapp.db`, `messages.db`, `control.db`), tokens (`bridge.token`), audit keys (`audit.key`), and backups stay separated from source checkouts under your OS-native app data folder (overridable via `BOB_WHATSAPP_HOME`):
 
 - **macOS**: `~/Library/Application Support/bob-whatsapp-mcp`
 - **Windows**: `%LOCALAPPDATA%\bob-whatsapp-mcp`
-- **Linux**: `$XDG_STATE_HOME/bob-whatsapp-mcp` (or `~/.local/share/...` / `~/.local/state/bob-whatsapp-mcp`)
+- **Linux**: `$XDG_STATE_HOME/bob-whatsapp-mcp` (or `~/.local/state/bob-whatsapp-mcp`)
 
-## First-Time WhatsApp Pairing
+## One-Command Guided Onboarding
 
-Link once using terminal QR, localhost browser PNG QR (`--web`), or 8-digit phone-number pairing code:
-
+After installation, run:
 ```sh
-bob-whatsapp pair                  # Terminal QR
-bob-whatsapp pair --web            # Localhost 127.0.0.1 QR webpage
-bob-whatsapp pair --phone 15551234567
+bob-whatsapp onboard
 ```
 
-On your phone, open **WhatsApp → Settings → Linked Devices → Link a device** and scan or enter the pairing code.
+This guided flow:
+1. Initializes owner policy, HMAC audit chain, and private tokens.
+2. Stages and verifies the platform bridge binary under `<state_dir>/bridge/`.
+3. Checks whether `whatsapp.db` holds a valid linked device and launches pairing if needed.
+4. Auto-detects installed AI hosts (`antigravity`, `claude-code`, `claude-desktop`, `codex`, `gemini`, `cursor`, `windsurf`) and registers `bob-whatsapp-mcp` (use `--client claude-desktop` or `--toolset progressive` to customize).
+5. Reports next actions cleanly (`--non-interactive` skips QR prompts when automating).
 
-## Register Your AI Client
+## How QR Scanning & Phone Pairing Work
+
+On your phone, open **WhatsApp → Settings → Linked Devices → Link a device**:
+
+```sh
+bob-whatsapp pair                          # Opens localhost PNG QR + terminal QR (desktop)
+bob-whatsapp pair --no-web                 # Terminal QR only
+bob-whatsapp pair --phone "+1 555 123 4567" # 8-digit numeric code (SSH / Docker / headless)
+bob-whatsapp pair --relink                 # Safely archive old session and link a new device
+```
+
+What happens under the hood:
+- **Browser PNG QR Server (`--web`, automatic on desktop terminals)**: Starts an ephemeral HTTP listener on `127.0.0.1:0` and opens it in your default browser (disable with `--no-web` or `BOB_WHATSAPP_NO_BROWSER=1`). Inline JS polls `/qr/status` every `500ms`, swaps `/qr.png` only when WhatsApp rotates the QR token (so mobile cameras never lose focus from full-page reloads), and displays **"WhatsApp Linked Successfully"** before shutting down.
+- **Phone Pairing Code (`--phone`)**: Accepts `+`, spaces, dashes, and parentheses cleanly (`+91 98765-43210` normalizes automatically) and prints the 8-digit pairing code to enter inside WhatsApp → *Link with phone number instead*.
+- **Safe Session Detection**: `bob-whatsapp` verifies an actual linked device row in `whatsmeow_device`, not merely file existence. If a previous scan timed out or was interrupted with Ctrl-C, re-running `bob-whatsapp pair` cleanly resumes pairing instead of thinking an empty database is paired.
+
+## How AI Clients Load BOB WhatsApp MCP
 
 ```sh
 bob-whatsapp setup --client antigravity
@@ -68,10 +88,21 @@ bob-whatsapp setup --client antigravity
 
 Pass `--toolset core` (default, 28 tools), `--toolset progressive` (12 tools with lazy catalog discovery), `--toolset social` (90 tools), `--toolset orchestrator` (61 tools), or `--toolset full` (125 tools).
 
-## Sidecar Mode vs. 24/7 Background Service
+- **Default Sidecar Mode (`--auto-bridge`)**: `setup` resolves the full binary path to `bob-whatsapp-mcp` (critical for macOS/Windows GUI apps whose Finder/Desktop `PATH` omits `~/.local/bin`). On startup, `bob-whatsapp-mcp` acquires an interprocess launch lock (`bridge.launch.lock`), ensures the staged bridge binary has execute + macOS ad-hoc signature intact, attaches to an already-running bridge or starts a loopback sidecar, and forwards live SSE events into MCP `subscriptions/listen`. Set `BOB_WHATSAPP_USE_UDS=1` on macOS/Linux to additionally enable `0600` Unix domain socket IPC + bridge-owned `/api/reads/*`.
+- **24/7 Background Service**: Run `bob-whatsapp service install` to install a native `launchd` agent (macOS), `systemd --user` service (Linux), or Task Scheduler job (Windows, battery-safe).
+- **Docker Streamable HTTP**: Pair once inside the named `/data` volume before starting the compose stack:
+  ```sh
+  docker compose run --rm -it bob-whatsapp-mcp pair --no-web   # or --phone "+1 555 123 4567"
+  BOB_WHATSAPP_HTTP_TOKEN="replace-with-strong-secret" docker compose up -d
+  ```
+- **Pre-Pairing Protection**: If you open your AI client before pairing, the MCP server still loads cleanly and `get_runtime_health` / `whatsapp://status` returns `"action_required": "pair_required"` with exact steps to finish linking.
 
-- **Default Sidecar Mode (`--auto-bridge`)**: Configured automatically by `bob-whatsapp setup`. Whenever your AI agent connects, `bob-whatsapp-mcp` attaches to a running bridge or starts a paired bridge sidecar automatically on a free loopback port.
-- **24/7 Background Service**: Run `bob-whatsapp service install` to install a native `launchd` agent (macOS), `systemd --user` service (Linux), or Task Scheduler job (Windows).
+## Troubleshooting Onboarding
+
+- **`bob-whatsapp: command not found` right after install**: Restart your terminal (or run `export PATH="$HOME/.local/bin:$PATH"` on macOS/Linux, `$env:Path += ";$env:USERPROFILE\.local\bin"` in PowerShell) so `uv tool update-shell` takes effect.
+- **Terminal QR looks garbled or skewed**: Terminal half-block characters (`▀▄█`) require UTF-8/monospace support. Run `bob-whatsapp pair --web` for the crisp browser PNG QR or `bob-whatsapp pair --phone <number>` for an 8-digit code.
+- **Multiple bridge windows / `stream_replaced` warning**: WhatsApp only permits one active daemon per `whatsapp.db` store. Use a single background `bob-whatsapp service install` OR let `--auto-bridge` share one daemon cleanly across multiple IDE windows via `bridge.runtime.json`.
+- **Linux headless server stops syncing after SSH logout**: Enable systemd lingering once: `sudo loginctl enable-linger "$USER"`.
 
 ## Verify
 
