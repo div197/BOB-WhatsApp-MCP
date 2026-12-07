@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+dist/
+build/
+.pytest_cache/
+
+# Go binaries (built per platform during packaging/CI)
+bridge/bob-whatsapp-bridge
+bridge/bob-whatsapp-bridge.exe
+bridge/store/
+src/bob_whatsapp_mcp/bin/*
+!src/bob_whatsapp_mcp/bin/.gitkeep
+
+# Local runtime & private state (never commit WhatsApp history, keys, or tokens)
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.key
+*.token
+*.bobenc
+*.tar.gpg
+bridge.runtime.json
+.env
+logs/
+store/
+backups/
+recovery/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+.vscode/mcp.json

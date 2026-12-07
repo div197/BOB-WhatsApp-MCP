@@ -1,0 +1,221 @@
+"""Cross-platform MCP host auto-registration adapters for popular AI agents."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Any
+
+from bob_whatsapp_mcp.paths import is_macos, is_windows
+from bob_whatsapp_mcp.toolsets import normalize_toolset
+
+
+SERVER_NAME = "bob-whatsapp-mcp"
+SUPPORTED_CLIENTS = (
+    "antigravity",
+    "claude-code",
+    "claude-desktop",
+    "codex",
+    "gemini",
+    "cursor",
+    "windsurf",
+    "vscode",
+)
+
+
+def _mcp_server_command(toolset: str, *, auto_bridge: bool = True) -> tuple[str, list[str]]:
+    """Determine the cleanest cross-OS command & args to run bob-whatsapp-mcp stdio server."""
+    exe = shutil.which("bob-whatsapp-mcp")
+    args: list[str] = ["--toolset", toolset]
+    if auto_bridge:
+        args.append("--auto-bridge")
+    if exe:
+        return exe, args
+    return sys.executable, ["-m", "bob_whatsapp_mcp.cli", "serve", *args]
+
+
+def _json_config_upsert(config_path: Path, root_key: str, server_key: str, entry: dict[str, Any], *, dry_run: bool = False) -> dict[str, Any]:
+    existing: dict[str, Any] = {}
+    if config_path.is_file():
+        raw = config_path.read_text(encoding="utf-8").strip()
+        if raw:
+            existing = json.loads(raw)
+    if not isinstance(existing, dict):
+        raise ValueError(f"Expected JSON object in {config_path}")
+
+    bucket = existing.setdefault(root_key, {})
+    if not isinstance(bucket, dict):
+        raise ValueError(f"Expected JSON object under {root_key!r} in {config_path}")
+    bucket[server_key] = entry
+
+    if not dry_run:
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        config_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {"path": str(config_path), "root_key": root_key, "entry": entry, "dry_run": dry_run}
+
+
+def _json_config_remove(config_path: Path, root_key: str, server_key: str, *, dry_run: bool = False) -> dict[str, Any]:
+    if not config_path.is_file():
+        return {"path": str(config_path), "removed": False}
+    existing = json.loads(config_path.read_text(encoding="utf-8"))
+    bucket = existing.get(root_key, {}) if isinstance(existing, dict) else {}
+    removed = server_key in bucket if isinstance(bucket, dict) else False
+    if removed and not dry_run:
+        del bucket[server_key]
+        config_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return {"path": str(config_path), "removed": removed, "dry_run": dry_run}
+
+
+def _claude_desktop_path() -> Path:
+    if is_windows():
+        appdata = os.environ.get("APPDATA", "").strip()
+        base = Path(appdata) if appdata else (Path.home() / "AppData" / "Roaming")
+        return base / "Claude" / "claude_desktop_config.json"
+    if is_macos():
+        return Path.home() / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "Claude" / "claude_desktop_config.json"
+
+
+def _antigravity_config_path() -> Path:
+    preferred = Path.home() / ".gemini" / "config" / "mcp_config.json"
+    alt = Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
+    if preferred.exists() or not alt.exists():
+        return preferred
+    return alt
+
+
+def _install_codex_skill(dry_run: bool) -> str | None:
+    codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser()
+    pkg_dir = Path(__file__).resolve().parent
+    repo_skill = pkg_dir.parent.parent / "skills" / "bob-whatsapp-operator"
+    if not repo_skill.is_dir():
+        return None
+    dest = codex_home / "skills" / "bob-whatsapp-operator"
+    if not dry_run:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(repo_skill, dest, dirs_exist_ok=True)
+    return str(dest)
+
+
+def setup_client(
+    client: str,
+    *,
+    toolset: str = "core",
+    auto_bridge: bool = True,
+    workspace_dir: Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Register BOB WhatsApp MCP with a supported coding agent or desktop client."""
+    normalized_client = client.strip().lower()
+    if normalized_client == "claude":
+        normalized_client = "claude-code"
+    if normalized_client not in SUPPORTED_CLIENTS:
+        raise ValueError(f"Unsupported client {client!r}. Supported: {', '.join(SUPPORTED_CLIENTS)}")
+
+    selected_toolset = normalize_toolset(toolset)
+    command, args = _mcp_server_command(selected_toolset, auto_bridge=auto_bridge)
+    stdio_entry = {"command": command, "args": args}
+
+    if normalized_client == "antigravity":
+        res = _json_config_upsert(_antigravity_config_path(), "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
+        return {"client": normalized_client, **res}
+
+    if normalized_client == "claude-desktop":
+        res = _json_config_upsert(_claude_desktop_path(), "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
+        return {"client": normalized_client, **res}
+
+    if normalized_client == "cursor":
+        res = _json_config_upsert(Path.home() / ".cursor" / "mcp.json", "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
+        return {"client": normalized_client, **res}
+
+    if normalized_client == "windsurf":
+        res = _json_config_upsert(
+            Path.home() / ".codeium" / "windsurf" / "mcp_config.json",
+            "mcpServers",
+            SERVER_NAME,
+            stdio_entry,
+            dry_run=dry_run,
+        )
+        return {"client": normalized_client, **res}
+
+    if normalized_client == "vscode":
+        ws = (workspace_dir or Path.cwd()).resolve()
+        vscode_entry = {"type": "stdio", **stdio_entry}
+        res = _json_config_upsert(ws / ".vscode" / "mcp.json", "servers", SERVER_NAME, vscode_entry, dry_run=dry_run)
+        return {"client": normalized_client, **res}
+
+    if normalized_client == "gemini":
+        gemini_bin = shutil.which("gemini")
+        if gemini_bin and not dry_run:
+            subprocess.run([gemini_bin, "mcp", "add", "--scope", "user", SERVER_NAME, command, *args], check=True)
+            return {"client": normalized_client, "method": "cli", "command": [command, *args]}
+        res = _json_config_upsert(Path.home() / ".gemini" / "settings.json", "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
+        return {"client": normalized_client, "method": "json", **res}
+
+    if normalized_client == "claude-code":
+        claude_bin = shutil.which("claude")
+        if claude_bin and not dry_run:
+            exists = subprocess.run([claude_bin, "mcp", "get", SERVER_NAME], check=False, capture_output=True)
+            if exists.returncode != 0:
+                subprocess.run([claude_bin, "mcp", "add", "--scope", "user", SERVER_NAME, "--", command, *args], check=True)
+            return {"client": normalized_client, "method": "cli", "command": [command, *args]}
+        res = _json_config_upsert(Path.home() / ".claude.json", "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
+        return {"client": normalized_client, "method": "json", **res}
+
+    # codex
+    codex_bin = shutil.which("codex")
+    skill_path = _install_codex_skill(dry_run)
+    if codex_bin and not dry_run:
+        exists = subprocess.run([codex_bin, "mcp", "get", SERVER_NAME], check=False, capture_output=True)
+        if exists.returncode != 0:
+            subprocess.run([codex_bin, "mcp", "add", SERVER_NAME, "--", command, *args], check=True)
+        return {"client": normalized_client, "method": "cli", "skill_path": skill_path, "command": [command, *args]}
+    return {
+        "client": normalized_client,
+        "method": "manual_toml",
+        "path": str(Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser() / "config.toml"),
+        "toml_snippet": f'[mcp_servers.{SERVER_NAME}]\ncommand = {json.dumps(command)}\nargs = {json.dumps(args)}\n',
+        "skill_path": skill_path,
+        "dry_run": dry_run,
+    }
+
+
+def uninstall_client(client: str, *, workspace_dir: Path | None = None, dry_run: bool = False) -> dict[str, Any]:
+    normalized_client = client.strip().lower()
+    if normalized_client == "claude":
+        normalized_client = "claude-code"
+    if normalized_client == "antigravity":
+        return {"client": normalized_client, **_json_config_remove(_antigravity_config_path(), "mcpServers", SERVER_NAME, dry_run=dry_run)}
+    if normalized_client == "claude-desktop":
+        return {"client": normalized_client, **_json_config_remove(_claude_desktop_path(), "mcpServers", SERVER_NAME, dry_run=dry_run)}
+    if normalized_client == "cursor":
+        return {"client": normalized_client, **_json_config_remove(Path.home() / ".cursor" / "mcp.json", "mcpServers", SERVER_NAME, dry_run=dry_run)}
+    if normalized_client == "windsurf":
+        return {"client": normalized_client, **_json_config_remove(Path.home() / ".codeium" / "windsurf" / "mcp_config.json", "mcpServers", SERVER_NAME, dry_run=dry_run)}
+    if normalized_client == "vscode":
+        ws = (workspace_dir or Path.cwd()).resolve()
+        return {"client": normalized_client, **_json_config_remove(ws / ".vscode" / "mcp.json", "servers", SERVER_NAME, dry_run=dry_run)}
+    if normalized_client == "claude-code":
+        claude_bin = shutil.which("claude")
+        if claude_bin and not dry_run:
+            subprocess.run([claude_bin, "mcp", "remove", "--scope", "user", SERVER_NAME], check=False)
+            return {"client": normalized_client, "removed": True}
+        return {"client": normalized_client, **_json_config_remove(Path.home() / ".claude.json", "mcpServers", SERVER_NAME, dry_run=dry_run)}
+    if normalized_client == "codex":
+        codex_bin = shutil.which("codex")
+        if codex_bin and not dry_run:
+            subprocess.run([codex_bin, "mcp", "remove", SERVER_NAME], check=False)
+        return {"client": normalized_client, "removed": True}
+    if normalized_client == "gemini":
+        gemini_bin = shutil.which("gemini")
+        if gemini_bin and not dry_run:
+            subprocess.run([gemini_bin, "mcp", "remove", "--scope", "user", SERVER_NAME], check=False)
+            return {"client": normalized_client, "removed": True}
+        return {"client": normalized_client, **_json_config_remove(Path.home() / ".gemini" / "settings.json", "mcpServers", SERVER_NAME, dry_run=dry_run)}
+    raise ValueError(f"Unsupported client {client!r}")

@@ -1,0 +1,27 @@
+services:
+  bob-whatsapp-mcp:
+    build: .
+    image: ghcr.io/div197/bob-whatsapp-mcp:latest
+    container_name: bob-whatsapp-mcp
+    restart: unless-stopped
+    volumes:
+      - bob_whatsapp_data:/data
+    environment:
+      BOB_WHATSAPP_HOME: /data
+      BOB_WHATSAPP_TOOLSET: ${BOB_WHATSAPP_TOOLSET:-core}
+      BOB_WHATSAPP_HTTP_TOKEN: ${BOB_WHATSAPP_HTTP_TOKEN:-change-me-in-env}
+      BOB_WHATSAPP_PORT: "8080"
+    ports:
+      - "127.0.0.1:8765:8765"
+    command:
+      - serve
+      - --transport
+      - streamable-http
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8765"
+      - --auto-bridge
+
+volumes:
+  bob_whatsapp_data:

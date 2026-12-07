@@ -1,0 +1,105 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParseBridgeConfigFlagsAndEnv(t *testing.T) {
+	env := map[string]string{
+		"BOB_WHATSAPP_HOME": "/tmp/bob-home",
+		"BOB_WHATSAPP_PORT": "9091",
+		"PHONE_NUMBER":      "15550001111",
+	}
+	getenv := func(key string) string { return env[key] }
+
+	cfg, err := parseBridgeConfig([]string{"--pair-only", "--qr-web", "--proxy", "socks5://127.0.0.1:9050"}, getenv)
+	if err != nil {
+		t.Fatalf("parseBridgeConfig failed: %v", err)
+	}
+	wantStore := filepath.Join("/tmp/bob-home", "bridge", "store")
+	if cfg.storeDir != wantStore || cfg.port != 9091 || !cfg.pairOnly || !cfg.qrWeb || cfg.phone != "15550001111" || cfg.proxyURL != "socks5://127.0.0.1:9050" {
+		t.Fatalf("unexpected bridge config: %+v", cfg)
+	}
+
+	overrideCfg, err := parseBridgeConfig([]string{"--data-dir=/custom/data", "--port=0", "--phone=15559998888"}, getenv)
+	if err != nil {
+		t.Fatalf("override parse failed: %v", err)
+	}
+	if overrideCfg.storeDir != filepath.Join("/custom/data", "store") || overrideCfg.port != 0 || overrideCfg.phone != "15559998888" {
+		t.Fatalf("unexpected override config: %+v", overrideCfg)
+	}
+}
+
+func TestSQLiteFileDSNHandlesPathsAndPragmas(t *testing.T) {
+	tempFile := filepath.Join(t.TempDir(), "messages.db")
+	dsn, err := sqliteFileDSN(tempFile, true, 5000)
+	if err != nil {
+		t.Fatalf("sqliteFileDSN failed: %v", err)
+	}
+	if !strings.HasPrefix(dsn, "file:///") {
+		t.Fatalf("expected RFC 8089 file:/// URI, got %q", dsn)
+	}
+	if !strings.Contains(dsn, "foreign_keys") || !strings.Contains(dsn, "busy_timeout") || !strings.Contains(dsn, "WAL") {
+		t.Fatalf("missing required sqlite pragmas in DSN: %q", dsn)
+	}
+}
+
+func TestWriteRuntimeFileAndRemove(t *testing.T) {
+	dir := t.TempDir()
+	runtimePath := filepath.Join(dir, "bridge.runtime.json")
+	if err := writeRuntimeFile(runtimePath, "127.0.0.1:43210", filepath.Join(dir, "store")); err != nil {
+		t.Fatalf("writeRuntimeFile failed: %v", err)
+	}
+	raw, err := os.ReadFile(runtimePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["api_base_url"] != "http://127.0.0.1:43210/api" || int(payload["port"].(float64)) != 43210 {
+		t.Fatalf("unexpected runtime payload: %+v", payload)
+	}
+	removeRuntimeFile(runtimePath)
+	if _, err := os.Stat(runtimePath); !os.IsNotExist(err) {
+		t.Fatalf("expected runtime file to be removed")
+	}
+}
+
+func TestQRWebServerLifecycle(t *testing.T) {
+	srv, err := startQRWebServer()
+	if err != nil {
+		t.Fatalf("startQRWebServer failed: %v", err)
+	}
+	defer srv.Close()
+
+	if err := srv.UpdateCode("synthetic-qr-payload"); err != nil {
+		t.Fatalf("UpdateCode failed: %v", err)
+	}
+	resp, err := http.Get(srv.url + "qr.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var buf bytes.Buffer
+	_, _ = buf.ReadFrom(resp.Body)
+	if resp.StatusCode != http.StatusOK || !bytes.HasPrefix(buf.Bytes(), []byte("\x89PNG\r\n\x1a\n")) {
+		t.Fatalf("expected valid PNG response, got status=%d bytes=%d", resp.StatusCode, buf.Len())
+	}
+	srv.MarkPaired()
+	pageResp, err := http.Get(srv.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pageResp.Body.Close()
+	if pageResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK after pairing, got %d", pageResp.StatusCode)
+	}
+}

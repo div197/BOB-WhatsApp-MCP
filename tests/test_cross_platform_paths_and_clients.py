@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Verify cross-platform path URIs, audio passthrough, and MCP client adapters."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from bob_whatsapp_mcp import audio, clients, paths
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        db_path = root / "store" / "messages.db"
+        uri = paths.sqlite_ro_uri(db_path)
+        assert uri.startswith("file:///") and uri.endswith("?mode=ro")
+
+        # Verify audio passthrough for .ogg when ffmpeg is absent
+        ogg = root / "voice.ogg"
+        ogg.write_bytes(b"OggSsynthetic")
+        with patch.object(shutil, "which", return_value=None):
+            temp_out = audio.convert_to_opus_ogg_temp(str(ogg))
+            assert Path(temp_out).read_bytes() == b"OggSsynthetic"
+            Path(temp_out).unlink()
+
+        mp3 = root / "voice.mp3"
+        mp3.write_bytes(b"ID3")
+        with patch.object(shutil, "which", return_value=None):
+            try:
+                audio.convert_to_opus_ogg_temp(str(mp3))
+                raise AssertionError("mp3 transcoding succeeded without ffmpeg")
+            except RuntimeError as err:
+                assert "ffmpeg" in str(err).lower()
+
+        # Verify client JSON registration preserves unrelated servers across platforms
+        fake_home = root / "home"
+        fake_home.mkdir()
+        antigravity_cfg = fake_home / ".gemini" / "config" / "mcp_config.json"
+        antigravity_cfg.parent.mkdir(parents=True)
+        antigravity_cfg.write_text('{"mcpServers":{"existing-tool":{"command":"echo"}}}\n', encoding="utf-8")
+
+        with patch.object(Path, "home", return_value=fake_home):
+            clients.setup_client("antigravity", toolset="core")
+            clients.setup_client("cursor", toolset="social")
+            clients.setup_client("vscode", toolset="core", workspace_dir=root)
+
+            ag_data = json.loads(antigravity_cfg.read_text(encoding="utf-8"))
+            assert "existing-tool" in ag_data["mcpServers"]
+            assert clients.SERVER_NAME in ag_data["mcpServers"]
+            assert "--toolset" in ag_data["mcpServers"][clients.SERVER_NAME]["args"]
+
+            vs_data = json.loads((root / ".vscode" / "mcp.json").read_text(encoding="utf-8"))
+            assert vs_data["servers"][clients.SERVER_NAME]["type"] == "stdio"
+
+            clients.uninstall_client("antigravity")
+            ag_after = json.loads(antigravity_cfg.read_text(encoding="utf-8"))
+            assert "existing-tool" in ag_after["mcpServers"]
+            assert clients.SERVER_NAME not in ag_after["mcpServers"]
+
+    # Verify OS state directory helper honors override
+    with patch.dict(os.environ, {"BOB_WHATSAPP_HOME": "/custom/bob-home"}):
+        assert paths.default_state_dir() == Path("/custom/bob-home")
+
+    print("PASS: cross-platform URI paths, audio fallback, and multi-client MCP registration")
+
+
+if __name__ == "__main__":
+    main()

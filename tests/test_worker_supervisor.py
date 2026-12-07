@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Deterministic proof for the persistent worker supervisor."""
+
+from datetime import datetime, timezone
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+from bob_whatsapp_mcp.orchestration import OrchestrationStore
+from bob_whatsapp_mcp.worker_supervisor import WorkerSupervisor
+
+
+def main() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        messages = root / "messages.db"
+        with sqlite3.connect(messages) as connection:
+            connection.execute("CREATE TABLE agent_events(sequence INTEGER PRIMARY KEY, event_kind TEXT, message_id TEXT, chat_jid TEXT, actor_jid TEXT, occurred_at TEXT)")
+            connection.execute(
+                "INSERT INTO agent_events VALUES (1, 'message', 'm1', 'synthetic@s.whatsapp.net', 'actor@s.whatsapp.net', ?)",
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+        store = OrchestrationStore(root / "state", str(messages))
+        registration = store.register_agent("Supervisor Test", "test-worker", ["whatsapp.read"], 1)
+        store.configure_agent(registration["agent_id"], "active", 1, 10, 1000, 0, 0)
+        adapter = [
+            sys.executable,
+            "-c",
+            "import json,os,sys; json.load(sys.stdin); assert 'BOB_AGENT_TOKEN' not in os.environ; print(json.dumps({'outcome':'complete','checkpoint':{'safe':True},'usage':{}}))",
+        ]
+        worker = WorkerSupervisor(
+            store, registration["agent_id"], registration["agent_token"], adapter, lease_seconds=30, adapter_timeout=10
+        )
+        result = worker.run_once()
+        assert result["status"] == "complete"
+        assert store.dashboard()["work"]["completed"] == 1
+        assert worker.run_once()["status"] == "idle"
+
+        with sqlite3.connect(messages) as connection:
+            connection.execute(
+                "INSERT INTO agent_events VALUES (2, 'message', 'm2', 'failure@s.whatsapp.net', 'actor@s.whatsapp.net', ?)",
+                (datetime.now(timezone.utc).isoformat(),),
+            )
+        failing = WorkerSupervisor(
+            store,
+            registration["agent_id"],
+            registration["agent_token"],
+            [sys.executable, "-c", "raise SystemExit(7)"],
+            lease_seconds=30,
+            adapter_timeout=10,
+        )
+        failed = failing.run_once()
+        assert failed["adapter_failed"] is True and failed["status"] == "retry_wait", failed
+        assert store.dashboard()["work"]["retry_wait"] == 1
+        try:
+            WorkerSupervisor(store, "id", "token", adapter, lease_seconds=10, adapter_timeout=10)
+            raise AssertionError("unsafe lease/timeout relationship accepted")
+        except ValueError:
+            pass
+    print("PASS: persistent supervisor claim, secret isolation, checkpoint, completion, bounded retry, and idle contract")
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,349 @@
+"""Unified cross-platform CLI for BOB WhatsApp MCP (`bob-whatsapp` & `bob-whatsapp-mcp`)."""
+
+from __future__ import annotations
+
+import argparse
+from getpass import getpass
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+from bob_whatsapp_mcp import __version__
+from bob_whatsapp_mcp.backup import CONFIRMATION, activate_restore, create_backup, decrypt_and_stage
+from bob_whatsapp_mcp.bridge_manager import (
+    install_service,
+    is_session_paired,
+    probe_bridge_status,
+    read_runtime_metadata,
+    service_status,
+    uninstall_service,
+)
+from bob_whatsapp_mcp.clients import SUPPORTED_CLIENTS, setup_client, uninstall_client
+from bob_whatsapp_mcp.importers import import_whatsapp_export, unify_lid_chats
+from bob_whatsapp_mcp.paths import (
+    default_state_dir,
+    ensure_private_dir,
+    find_bridge_binary,
+    platform_summary,
+)
+from bob_whatsapp_mcp.runtime_control import OwnerProfile, RuntimeControl
+from bob_whatsapp_mcp.toolsets import TOOLSET_MAP, normalize_toolset, tools_for_toolset
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    os.environ["BOB_WHATSAPP_HOME"] = str(state_dir)
+    if args.toolset:
+        os.environ["BOB_WHATSAPP_TOOLSET"] = normalize_toolset(args.toolset)
+    profile = OwnerProfile.defaults()
+    runtime = RuntimeControl(profile, state_dir)
+    profile_path = runtime.initialize(overwrite=args.overwrite)
+    print(json.dumps({"initialized": True, "state_dir": str(state_dir), "profile": str(profile_path)}, indent=2))
+    return 0
+
+
+def _ensure_initialized(state_dir: Path) -> RuntimeControl:
+    os.environ["BOB_WHATSAPP_HOME"] = str(state_dir)
+    runtime = RuntimeControl.from_environment()
+    runtime.initialize(overwrite=False)
+    return runtime
+
+
+def _cmd_pair(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    _ensure_initialized(state_dir)
+    bridge_bin = find_bridge_binary(state_dir)
+    if bridge_bin is None:
+        raise SystemExit("bob-whatsapp-bridge binary not found. Install platform wheels or build bridge/ first.")
+
+    store_dir = ensure_private_dir(state_dir / "bridge" / "store")
+    cmd = [str(bridge_bin), "--store-dir", str(store_dir), "--pair-only"]
+    if args.phone:
+        cmd.extend(["--phone", args.phone.strip()])
+    if args.web:
+        cmd.append("--qr-web")
+    if args.proxy:
+        cmd.extend(["--proxy", args.proxy.strip()])
+
+    completed = subprocess.run(cmd, cwd=str(store_dir.parent), check=False)
+    return int(completed.returncode)
+
+
+def _cmd_up(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    _ensure_initialized(state_dir)
+    bridge_bin = find_bridge_binary(state_dir)
+    if bridge_bin is None:
+        raise SystemExit("bob-whatsapp-bridge binary not found. Install platform wheels or build bridge/ first.")
+
+    store_dir = ensure_private_dir(state_dir / "bridge" / "store")
+    cmd = [
+        str(bridge_bin),
+        "--store-dir",
+        str(store_dir),
+        "--port",
+        str(args.port),
+        "--runtime-file",
+        str(state_dir / "bridge.runtime.json"),
+        "--token-file",
+        str(state_dir / "bridge.token"),
+    ]
+    if args.proxy:
+        cmd.extend(["--proxy", args.proxy.strip()])
+    completed = subprocess.run(cmd, cwd=str(store_dir.parent), check=False)
+    return int(completed.returncode)
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    if args.state_dir:
+        os.environ["BOB_WHATSAPP_HOME"] = str(Path(args.state_dir).expanduser())
+    from bob_whatsapp_mcp.server import run_server
+
+    run_server(
+        toolset=args.toolset,
+        transport=args.transport,
+        host=args.host,
+        port=args.port,
+        bearer_token=args.bearer_token or "",
+        auto_bridge=args.auto_bridge,
+        bridge_port=args.bridge_port,
+        proxy_url=args.proxy or "",
+    )
+    return 0
+
+
+def _cmd_setup(args: argparse.Namespace) -> int:
+    targets = list(SUPPORTED_CLIENTS) if args.client == "all" else [args.client]
+    results = []
+    for target in targets:
+        if args.remove:
+            results.append(uninstall_client(target, workspace_dir=Path(args.workspace) if args.workspace else None, dry_run=args.dry_run))
+        else:
+            results.append(
+                setup_client(
+                    target,
+                    toolset=args.toolset,
+                    auto_bridge=not args.no_auto_bridge,
+                    workspace_dir=Path(args.workspace) if args.workspace else None,
+                    dry_run=args.dry_run,
+                )
+            )
+    print(json.dumps({"results": results}, indent=2))
+    return 0
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    os.environ["BOB_WHATSAPP_HOME"] = str(state_dir)
+    bridge_bin = find_bridge_binary(state_dir)
+    meta = read_runtime_metadata(state_dir)
+    live = probe_bridge_status(str(meta["api_base_url"])) if meta and meta.get("api_base_url") else None
+    runtime = RuntimeControl.from_environment()
+    report = {
+        "version": __version__,
+        "platform": platform_summary(),
+        "state_dir": str(state_dir),
+        "initialized": (state_dir / "profile.json").is_file() and (state_dir / "bridge.token").is_file(),
+        "paired": is_session_paired(state_dir),
+        "bridge_binary": str(bridge_bin) if bridge_bin else None,
+        "bridge_live": live is not None,
+        "bridge_status": live,
+        "ffmpeg_available": shutil.which("ffmpeg") is not None,
+        "gpg_available": shutil.which("gpg") is not None,
+        "audit_valid": runtime.verify_audit()[0] if (state_dir / "control.db").is_file() else None,
+    }
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def _cmd_service(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    if args.service_action == "status":
+        print(json.dumps(service_status(state_dir), indent=2))
+        return 0
+    if args.service_action == "install":
+        _ensure_initialized(state_dir)
+        print(json.dumps(install_service(state_dir, port=args.port, proxy_url=args.proxy or ""), indent=2))
+        return 0
+    if args.service_action == "uninstall":
+        print(json.dumps(uninstall_service(state_dir), indent=2))
+        return 0
+    return 2
+
+
+def _cmd_backup(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    passphrase = args.passphrase or os.environ.get("BOB_BACKUP_PASSPHRASE")
+    if not args.gpg_recipient and not passphrase:
+        passphrase = getpass("Backup passphrase (min 8 chars): ")
+    output = create_backup(
+        state_dir=state_dir,
+        output=Path(args.output) if args.output else None,
+        passphrase=passphrase,
+        gpg_recipient=args.gpg_recipient,
+    )
+    print(output)
+    return 0
+
+
+def _cmd_restore(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    passphrase = args.passphrase or os.environ.get("BOB_BACKUP_PASSPHRASE")
+    archive = Path(args.archive).expanduser().resolve()
+    if not passphrase and archive.suffix == ".bobenc":
+        passphrase = getpass("Backup passphrase: ")
+    dest = Path(args.destination).expanduser().resolve()
+    manifest = decrypt_and_stage(archive, dest, passphrase=passphrase)
+    result = {"verified": True, "files": len(manifest["files"]), "activated": False}
+    if args.activate:
+        if args.confirm != CONFIRMATION:
+            raise SystemExit(f"Activation requires --confirm {CONFIRMATION}")
+        messages_db = Path(args.messages_db) if args.messages_db else (state_dir / "bridge" / "store" / "messages.db")
+        session_db = Path(args.session_db) if args.session_db else (state_dir / "bridge" / "store" / "whatsapp.db")
+        recovery = activate_restore(dest / "runtime", state_dir, messages_db, session_db)
+        result.update({"activated": True, "previous_files_recoverable_at": str(recovery)})
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _cmd_import(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    self_names = tuple(s.strip() for s in (args.self_names or "").split(",") if s.strip())
+    result = import_whatsapp_export(
+        Path(args.path),
+        chat_jid=args.chat_jid,
+        chat_name=args.chat_name or "",
+        self_sender_names=self_names,
+        state_dir=state_dir,
+        dry_run=args.dry_run,
+    )
+    print(json.dumps(result, indent=2))
+    return 0
+
+
+def _cmd_unify_lid(args: argparse.Namespace) -> int:
+    state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir()
+    print(json.dumps(unify_lid_chats(state_dir, dry_run=args.dry_run), indent=2))
+    return 0
+
+
+def _cmd_tools(args: argparse.Namespace) -> int:
+    selected = normalize_toolset(args.toolset)
+    tools = sorted(tools_for_toolset(selected))
+    print(json.dumps({"toolset": selected, "count": len(tools), "tools": tools}, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="bob-whatsapp",
+        description="BOB WhatsApp MCP — universal local-first WhatsApp control plane for AI agents.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--state-dir", default="", help="Override state directory (default: OS-native app data dir)")
+
+    sub = parser.add_subparsers(dest="command")
+
+    p_init = sub.add_parser("init", help="Initialize owner policy, bridge token, and audit database")
+    p_init.add_argument("--toolset", default="core", choices=sorted(TOOLSET_MAP))
+    p_init.add_argument("--overwrite", action="store_true")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_pair = sub.add_parser("pair", help="Pair WhatsApp via terminal QR, localhost web QR, or 8-digit phone code")
+    p_pair.add_argument("--phone", default="", help="International phone number without + for 8-digit pairing code")
+    p_pair.add_argument("--web", action="store_true", help="Also serve QR code on a local 127.0.0.1 browser page")
+    p_pair.add_argument("--proxy", default="", help="Optional HTTP/SOCKS5 proxy URL")
+    p_pair.set_defaults(func=_cmd_pair)
+
+    p_up = sub.add_parser("up", help="Run the WhatsApp bridge in the foreground")
+    p_up.add_argument("--port", type=int, default=8080)
+    p_up.add_argument("--proxy", default="")
+    p_up.set_defaults(func=_cmd_up)
+
+    p_serve = sub.add_parser("serve", help="Run the MCP server (stdio or streamable-http)")
+    p_serve.add_argument("--toolset", default=None, help="core (default), social, orchestrator, or full")
+    p_serve.add_argument("--transport", default="stdio", choices=("stdio", "streamable-http"))
+    p_serve.add_argument("--host", default="127.0.0.1")
+    p_serve.add_argument("--port", type=int, default=8765)
+    p_serve.add_argument("--bearer-token", default="")
+    p_serve.add_argument("--auto-bridge", action="store_true", help="Auto-start paired bridge sidecar if not already running")
+    p_serve.add_argument("--bridge-port", type=int, default=0)
+    p_serve.add_argument("--proxy", default="")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    p_setup = sub.add_parser("setup", help="Register BOB WhatsApp MCP in an installed AI coding agent or app")
+    p_setup.add_argument("--client", required=True, choices=(*SUPPORTED_CLIENTS, "claude", "all"))
+    p_setup.add_argument("--toolset", default="core")
+    p_setup.add_argument("--no-auto-bridge", action="store_true")
+    p_setup.add_argument("--workspace", default="", help="Workspace folder for VS Code .vscode/mcp.json")
+    p_setup.add_argument("--remove", action="store_true")
+    p_setup.add_argument("--dry-run", action="store_true")
+    p_setup.set_defaults(func=_cmd_setup)
+
+    p_doc = sub.add_parser("doctor", help="Inspect binary, pairing, bridge health, and dependencies")
+    p_doc.set_defaults(func=_cmd_doctor)
+
+    p_svc = sub.add_parser("service", help="Manage native background service (launchd / systemd / Windows Task)")
+    p_svc.add_argument("service_action", choices=("install", "uninstall", "status"))
+    p_svc.add_argument("--port", type=int, default=8080)
+    p_svc.add_argument("--proxy", default="")
+    p_svc.set_defaults(func=_cmd_service)
+
+    p_bak = sub.add_parser("backup", help="Create an encrypted snapshot of databases, session, and keys")
+    p_bak.add_argument("--output", default="")
+    p_bak.add_argument("--passphrase", default="")
+    p_bak.add_argument("--gpg-recipient", default="")
+    p_bak.set_defaults(func=_cmd_backup)
+
+    p_res = sub.add_parser("restore", help="Verify and optionally activate an encrypted backup")
+    p_res.add_argument("--archive", required=True)
+    p_res.add_argument("--destination", required=True)
+    p_res.add_argument("--passphrase", default="")
+    p_res.add_argument("--activate", action="store_true")
+    p_res.add_argument("--confirm", default="")
+    p_res.add_argument("--messages-db", default="")
+    p_res.add_argument("--session-db", default="")
+    p_res.set_defaults(func=_cmd_restore)
+
+    p_imp = sub.add_parser("import-export", help="Import a standard WhatsApp .zip or .txt chat export")
+    p_imp.add_argument("path")
+    p_imp.add_argument("--chat-jid", required=True)
+    p_imp.add_argument("--chat-name", default="")
+    p_imp.add_argument("--self-names", default="")
+    p_imp.add_argument("--dry-run", action="store_true")
+    p_imp.set_defaults(func=_cmd_import)
+
+    p_lid = sub.add_parser("unify-lid", help="Merge duplicate LID chats into phone-number chats")
+    p_lid.add_argument("--dry-run", action="store_true")
+    p_lid.set_defaults(func=_cmd_unify_lid)
+
+    p_tools = sub.add_parser("tools", help="List tools included in a toolset")
+    p_tools.add_argument("--toolset", default="core")
+    p_tools.set_defaults(func=_cmd_tools)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command is None:
+        parser.print_help()
+        return 0
+    return int(args.func(args))
+
+
+def mcp_main(argv: list[str] | None = None) -> int:
+    """Direct entrypoint for `bob-whatsapp-mcp` (defaults to `serve` when run by MCP hosts)."""
+    raw = list(sys.argv[1:] if argv is None else argv)
+    known = {"init", "pair", "up", "serve", "setup", "doctor", "service", "backup", "restore", "import-export", "unify-lid", "tools", "-h", "--help", "--version"}
+    if not raw or raw[0] not in known:
+        raw = ["serve", *raw]
+    return main(raw)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

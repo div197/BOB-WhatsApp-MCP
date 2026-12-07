@@ -1,0 +1,4 @@
+interface:
+  display_name: "BOB WhatsApp MCP Operator"
+  short_description: "Operate BOB WhatsApp MCP safely with verified context and governed actions"
+  default_prompt: "Use $bob-whatsapp-operator to fulfill this WhatsApp request with verified context and governed actions."

@@ -1,0 +1,1417 @@
+import sqlite3
+from datetime import datetime, timezone
+from dataclasses import dataclass
+from typing import Optional, List, Tuple, Any, Dict
+import os
+import requests
+import json
+import sys
+
+from bob_whatsapp_mcp import audio
+from bob_whatsapp_mcp.paths import default_state_dir, sqlite_ro_uri
+
+_DEFAULT_STATE_DIR = default_state_dir()
+DEFAULT_MESSAGES_DB_PATH = str(_DEFAULT_STATE_DIR / "bridge" / "store" / "messages.db")
+MESSAGE_SCHEMA_VERSION = 2
+MESSAGE_SEMANTIC_COLUMNS = {
+    "message_kind", "structured_data", "quoted_message_id", "quoted_sender_jid",
+    "is_forwarded", "forwarding_score",
+}
+MESSAGES_DB_PATH = (
+    os.environ.get("BOB_WHATSAPP_MESSAGES_DB", "").strip()
+    or os.environ.get("WHATSAPP_MESSAGES_DB", "").strip()
+    or DEFAULT_MESSAGES_DB_PATH
+)
+WHATSAPP_API_BASE_URL = (
+    os.environ.get("BOB_WHATSAPP_API_BASE_URL", "").strip()
+    or os.environ.get("WHATSAPP_API_BASE_URL", "").strip()
+    or f"http://127.0.0.1:{os.environ.get('BOB_WHATSAPP_PORT', '8080').strip() or '8080'}/api"
+).rstrip("/")
+BRIDGE_TOKEN_FILE = (
+    os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
+    or os.environ.get("WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
+    or str(_DEFAULT_STATE_DIR / "bridge.token")
+)
+
+
+def _bridge_headers() -> Dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    token = (
+        os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN", "").strip()
+        or os.environ.get("WHATSAPP_BRIDGE_TOKEN", "").strip()
+    )
+    if not token:
+        try:
+            with open(BRIDGE_TOKEN_FILE, encoding="utf-8") as stream:
+                token = stream.read().strip()
+        except OSError:
+            token = ""
+    if token:
+        headers["X-BOB-Bridge-Token"] = token
+    return headers
+
+
+def _diagnostic(*args: Any, **kwargs: Any) -> None:
+    """Keep diagnostics off stdout because stdio MCP reserves it for JSON-RPC."""
+    print(*args, file=sys.stderr, **kwargs)
+
+
+def _connect_db() -> sqlite3.Connection:
+    connection = sqlite3.connect(MESSAGES_DB_PATH, timeout=5)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout = 5000")
+    return connection
+
+
+def message_schema_status(connection: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    """Report whether the one canonical typed-message schema is active."""
+    owns_connection = connection is None
+    if owns_connection:
+        connection = _connect_db()
+    assert connection is not None
+    try:
+        tables = {
+            row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(messages)")
+        } if "messages" in tables else set()
+        version = 0
+        if "schema_metadata" in tables:
+            row = connection.execute(
+                "SELECT value FROM schema_metadata WHERE key='message_schema_version'"
+            ).fetchone()
+            if row:
+                try:
+                    version = int(row[0])
+                except (TypeError, ValueError):
+                    version = 0
+        missing = sorted(MESSAGE_SEMANTIC_COLUMNS - columns)
+        ready = version == MESSAGE_SCHEMA_VERSION and not missing
+        return {
+            "message_schema_version": version,
+            "required_message_schema_version": MESSAGE_SCHEMA_VERSION,
+            "typed_message_ingestion_ready": ready,
+            "restart_required": not ready,
+            "missing_semantic_columns": missing,
+            "migration_policy": "single canonical schema; preserve rows, never fabricate unavailable semantics",
+        }
+    finally:
+        if owns_connection:
+            connection.close()
+
+
+def list_agent_events(
+    after_cursor: int = 0,
+    limit: int = 50,
+    event_kinds: str = "",
+    chat_jid: str = "",
+) -> Dict[str, Any]:
+    """Read the bounded, metadata-only live event stream for incremental agents."""
+    if after_cursor < 0:
+        return {"success": False, "message": "after_cursor must be zero or greater"}
+    limit = max(1, min(limit, 200))
+    allowed = {"message", "edit", "revoke", "reaction", "receipt"}
+    kinds = [kind.strip() for kind in event_kinds.split(",") if kind.strip()]
+    invalid = sorted(set(kinds) - allowed)
+    if invalid:
+        return {"success": False, "message": f"Unsupported event kinds: {', '.join(invalid)}"}
+
+    try:
+        with _connect_db() as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_events'"
+            ).fetchone()
+            if not exists:
+                return {
+                    "success": True,
+                    "available": False,
+                    "events": [],
+                    "message": "Restart the bridge once to install the agent event ledger.",
+                }
+            oldest, newest = connection.execute(
+                "SELECT COALESCE(MIN(sequence), 0), COALESCE(MAX(sequence), 0) FROM agent_events"
+            ).fetchone()
+            where, values = [], []
+            if chat_jid:
+                where.append("chat_jid = ?")
+                values.append(chat_jid)
+            if kinds:
+                where.append(f"event_kind IN ({','.join('?' for _ in kinds)})")
+                values.extend(kinds)
+            if after_cursor:
+                where.append("sequence > ?")
+                values.append(after_cursor)
+                order = "ASC"
+            else:
+                order = "DESC"
+            clause = f"WHERE {' AND '.join(where)}" if where else ""
+            rows = connection.execute(
+                f"SELECT sequence, event_kind, message_id, chat_jid, actor_jid, occurred_at "
+                f"FROM agent_events {clause} ORDER BY sequence {order} LIMIT ?",
+                [*values, limit],
+            ).fetchall()
+            if not after_cursor:
+                rows.reverse()
+            events = [dict(row) for row in rows]
+            next_cursor = events[-1]["sequence"] if events else after_cursor
+            return {
+                "success": True,
+                "available": True,
+                "capture_scope": "Live events observed after this ledger was installed; historical messages remain searchable separately.",
+                "retention_limit": 50000,
+                "oldest_cursor": oldest,
+                "newest_cursor": newest,
+                "next_cursor": next_cursor,
+                "cursor_expired": bool(after_cursor and oldest and after_cursor < oldest - 1),
+                "events": events,
+            }
+    except sqlite3.Error as error:
+        return {"success": False, "message": f"Failed to read agent events: {error}"}
+
+
+def get_message_state(message_id: str, chat_jid: str = "") -> Dict[str, Any]:
+    """Return locally observed content, mutation, reaction, receipt, and outbound correlation state."""
+    if not message_id.strip():
+        return {"success": False, "message": "message_id is required"}
+    try:
+        connection = _connect_db()
+        connection.row_factory = sqlite3.Row
+        tables = {
+            row[0]
+            for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+        }
+        message_columns = {
+            row[1] for row in connection.execute("PRAGMA table_info(messages)")
+        }
+        edited_column = "edited_at" if "edited_at" in message_columns else "NULL AS edited_at"
+        deleted_column = "deleted_at" if "deleted_at" in message_columns else "NULL AS deleted_at"
+        semantic_columns = _semantic_select(connection).lstrip(", ")
+        filters = "id = ?"
+        parameters: list[Any] = [message_id]
+        if chat_jid:
+            filters += " AND chat_jid = ?"
+            parameters.append(chat_jid)
+        messages = [
+            dict(row)
+            for row in connection.execute(
+                f"""SELECT id, chat_jid, sender, content, timestamp, is_from_me,
+                media_type, filename, {edited_column}, {deleted_column}, {semantic_columns}
+                FROM messages WHERE {filters} ORDER BY timestamp DESC""",
+                parameters,
+            )
+        ]
+        for message in messages:
+            message["structured_data"] = _decode_structured(message.get("structured_data"))
+            message["is_forwarded"] = bool(message.get("is_forwarded"))
+            message["forwarding_score"] = int(message.get("forwarding_score") or 0)
+        states: list[Dict[str, Any]] = []
+        target_chats = [item["chat_jid"] for item in messages] or ([chat_jid] if chat_jid else [""])
+        for target_chat in target_chats:
+            state: Dict[str, Any] = {
+                "chat_jid": target_chat,
+                "message": next((item for item in messages if item["chat_jid"] == target_chat), None),
+                "events": [],
+                "reactions": [],
+                "receipts": [],
+                "outbound_operations": [],
+            }
+            if "message_events" in tables:
+                state["events"] = [
+                    dict(row)
+                    for row in connection.execute(
+                        """SELECT event_kind, actor_jid, value, source_message_id, occurred_at
+                        FROM message_events WHERE target_message_id = ? AND (? = '' OR chat_jid = ?)
+                        ORDER BY occurred_at""",
+                        (message_id, target_chat, target_chat),
+                    )
+                ]
+            if "message_reactions" in tables:
+                state["reactions"] = [
+                    dict(row)
+                    for row in connection.execute(
+                        """SELECT actor_jid, emoji, updated_at FROM message_reactions
+                        WHERE target_message_id = ? AND (? = '' OR chat_jid = ?)
+                        ORDER BY updated_at""",
+                        (message_id, target_chat, target_chat),
+                    )
+                ]
+            if "message_receipts" in tables:
+                state["receipts"] = [
+                    dict(row)
+                    for row in connection.execute(
+                        """SELECT receipt_type, receipt_timestamp, message_sender
+                        FROM message_receipts WHERE message_id = ? AND (? = '' OR chat_jid = ?)
+                        ORDER BY receipt_timestamp""",
+                        (message_id, target_chat, target_chat),
+                    )
+                ]
+            if "bridge_operations" in tables:
+                operation_columns = {
+                    row[1] for row in connection.execute("PRAGMA table_info(bridge_operations)")
+                }
+                if "whatsapp_message_id" in operation_columns:
+                    state["outbound_operations"] = [
+                        dict(row)
+                        for row in connection.execute(
+                            """SELECT idempotency_key, operation, status, created_at, updated_at
+                            FROM bridge_operations WHERE whatsapp_message_id = ?""",
+                            (message_id,),
+                        )
+                    ]
+            states.append(state)
+        return {"success": True, "message_id": message_id, "states": states}
+    except sqlite3.Error as error:
+        return {"success": False, "message": f"Database error: {error}"}
+    finally:
+        if "connection" in locals():
+            connection.close()
+
+@dataclass
+class Message:
+    timestamp: datetime
+    sender: str
+    content: str
+    is_from_me: bool
+    chat_jid: str
+    id: str
+    chat_name: Optional[str] = None
+    media_type: Optional[str] = None
+    message_kind: Optional[str] = None
+    structured_data: Optional[Dict[str, Any]] = None
+    quoted_message_id: Optional[str] = None
+    quoted_sender_jid: Optional[str] = None
+    is_forwarded: bool = False
+    forwarding_score: int = 0
+
+@dataclass
+class Chat:
+    jid: str
+    name: Optional[str]
+    last_message_time: Optional[datetime]
+    last_message: Optional[str] = None
+    last_sender: Optional[str] = None
+    last_is_from_me: Optional[bool] = None
+
+    @property
+    def is_group(self) -> bool:
+        """Determine if chat is a group based on JID pattern."""
+        return self.jid.endswith("@g.us")
+
+@dataclass
+class Contact:
+    phone_number: str
+    name: Optional[str]
+    jid: str
+
+@dataclass
+class MessageContext:
+    message: Message
+    before: List[Message]
+    after: List[Message]
+
+
+def _timestamp_order(value: datetime) -> float:
+    """Order legacy naive and current offset-aware timestamps consistently."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.timestamp()
+
+
+def _semantic_select(connection: sqlite3.Connection, table: str = "messages") -> str:
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
+    values = [
+        f"COALESCE({table}.message_kind, '') AS message_kind" if "message_kind" in columns else "'' AS message_kind",
+        f"COALESCE({table}.structured_data, '{{}}') AS structured_data" if "structured_data" in columns else "'{}' AS structured_data",
+        f"COALESCE({table}.quoted_message_id, '') AS quoted_message_id" if "quoted_message_id" in columns else "'' AS quoted_message_id",
+        f"COALESCE({table}.quoted_sender_jid, '') AS quoted_sender_jid" if "quoted_sender_jid" in columns else "'' AS quoted_sender_jid",
+        f"COALESCE({table}.is_forwarded, 0) AS is_forwarded" if "is_forwarded" in columns else "0 AS is_forwarded",
+        f"COALESCE({table}.forwarding_score, 0) AS forwarding_score" if "forwarding_score" in columns else "0 AS forwarding_score",
+    ]
+    return ", " + ", ".join(values)
+
+
+def _decode_structured(value: Any) -> Dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        decoded = json.loads(value)
+        return decoded if isinstance(decoded, dict) else {}
+    except (TypeError, json.JSONDecodeError):
+        return {}
+
+
+def _message_semantics(row: Any, start: int) -> Dict[str, Any]:
+    return {
+        "message_kind": row[start] or None,
+        "structured_data": _decode_structured(row[start + 1]),
+        "quoted_message_id": row[start + 2] or None,
+        "quoted_sender_jid": row[start + 3] or None,
+        "is_forwarded": bool(row[start + 4]),
+        "forwarding_score": int(row[start + 5] or 0),
+    }
+
+def list_messages(
+    after: Optional[str] = None,
+    before: Optional[str] = None,
+    sender_phone_number: Optional[str] = None,
+    chat_jid: Optional[str] = None,
+    query: Optional[str] = None,
+    limit: int = 20,
+    page: int = 0,
+    include_context: bool = True,
+    context_before: int = 1,
+    context_after: int = 1
+) -> List[Message]:
+    """Get messages matching the specified criteria with optional context."""
+    limit = max(1, min(limit, 200))
+    page = max(0, page)
+    context_before = max(0, min(context_before, 50))
+    context_after = max(0, min(context_after, 50))
+    try:
+        conn = _connect_db()
+        cursor = conn.cursor()
+        
+        # Build base query
+        query_parts = ["SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type" + _semantic_select(conn) + " FROM messages"]
+        query_parts.append("JOIN chats ON messages.chat_jid = chats.jid")
+        where_clauses = []
+        params = []
+        
+        # Add filters
+        if after:
+            try:
+                after = datetime.fromisoformat(after)
+            except ValueError:
+                raise ValueError(f"Invalid date format for 'after': {after}. Please use ISO-8601 format.")
+            
+            where_clauses.append("julianday(messages.timestamp) > julianday(?)")
+            params.append(after.isoformat())
+
+        if before:
+            try:
+                before = datetime.fromisoformat(before)
+            except ValueError:
+                raise ValueError(f"Invalid date format for 'before': {before}. Please use ISO-8601 format.")
+            
+            where_clauses.append("julianday(messages.timestamp) < julianday(?)")
+            params.append(before.isoformat())
+
+        if sender_phone_number:
+            where_clauses.append("messages.sender = ?")
+            params.append(sender_phone_number)
+            
+        if chat_jid:
+            where_clauses.append("messages.chat_jid = ?")
+            params.append(chat_jid)
+            
+        if query:
+            where_clauses.append("LOWER(messages.content) LIKE LOWER(?)")
+            params.append(f"%{query}%")
+            
+        if where_clauses:
+            query_parts.append("WHERE " + " AND ".join(where_clauses))
+            
+        # Add pagination
+        offset = page * limit
+        query_parts.append("ORDER BY julianday(messages.timestamp) DESC, messages.id DESC, messages.chat_jid DESC")
+        query_parts.append("LIMIT ? OFFSET ?")
+        params.extend([limit, offset])
+        
+        cursor.execute(" ".join(query_parts), tuple(params))
+        messages = cursor.fetchall()
+        
+        result = []
+        for msg in messages:
+            message = Message(
+                timestamp=datetime.fromisoformat(msg[0]),
+                sender=msg[1],
+                chat_name=msg[2],
+                content=msg[3],
+                is_from_me=msg[4],
+                chat_jid=msg[5],
+                id=msg[6],
+                media_type=msg[7],
+                **_message_semantics(msg, 8),
+            )
+            result.append(message)
+            
+        if include_context and result:
+            # Context windows commonly overlap. Return each composite message
+            # identity once so callers do not pay tokens for duplicate rows.
+            messages_with_context = []
+            seen = set()
+            for msg in result:
+                context = get_message_context(msg.id, context_before, context_after, msg.chat_jid)
+                for candidate in [*context.before, context.message, *context.after]:
+                    candidate_time = _timestamp_order(candidate.timestamp)
+                    if after and candidate_time <= _timestamp_order(after):
+                        continue
+                    if before and candidate_time >= _timestamp_order(before):
+                        continue
+                    identity = (candidate.chat_jid, candidate.id)
+                    if identity not in seen:
+                        seen.add(identity)
+                        messages_with_context.append(candidate)
+            messages_with_context.sort(
+                key=lambda item: (_timestamp_order(item.timestamp), item.id, item.chat_jid), reverse=True
+            )
+            return messages_with_context
+            
+        return result
+        
+    except sqlite3.Error as e:
+        _diagnostic(f"Database error: {e}")
+        return []
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+
+def get_message_context(
+    message_id: str,
+    before: int = 5,
+    after: int = 5,
+    chat_jid: str = "",
+) -> MessageContext:
+    """Get context around a specific message."""
+    before = max(0, min(before, 50))
+    after = max(0, min(after, 50))
+    try:
+        conn = _connect_db()
+        cursor = conn.cursor()
+        
+        # Get the target message first
+        filters = "messages.id = ?"
+        target_params = [message_id]
+        if chat_jid:
+            filters += " AND messages.chat_jid = ?"
+            target_params.append(chat_jid)
+        cursor.execute(f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.chat_jid, messages.media_type{_semantic_select(conn)}
+            FROM messages
+            JOIN chats ON messages.chat_jid = chats.jid
+            WHERE {filters}
+            ORDER BY messages.chat_jid
+            LIMIT 2
+        """, target_params)
+        target_rows = cursor.fetchall()
+        
+        if not target_rows:
+            raise ValueError(f"Message with ID {message_id} not found")
+        if len(target_rows) > 1:
+            raise ValueError(f"Message ID {message_id} exists in multiple chats; provide chat_jid")
+        msg_data = target_rows[0]
+            
+        target_message = Message(
+            timestamp=datetime.fromisoformat(msg_data[0]),
+            sender=msg_data[1],
+            chat_name=msg_data[2],
+            content=msg_data[3],
+            is_from_me=msg_data[4],
+            chat_jid=msg_data[5],
+            id=msg_data[6],
+            media_type=msg_data[8],
+            **_message_semantics(msg_data, 9),
+        )
+        
+        # Get messages before
+        cursor.execute(f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type{_semantic_select(conn)}
+            FROM messages
+            JOIN chats ON messages.chat_jid = chats.jid
+            WHERE messages.chat_jid = ? AND (
+                julianday(messages.timestamp) < julianday(?) OR
+                (julianday(messages.timestamp) = julianday(?) AND messages.id < ?)
+            )
+            ORDER BY julianday(messages.timestamp) DESC, messages.id DESC
+            LIMIT ?
+        """, (msg_data[7], msg_data[0], msg_data[0], msg_data[6], before))
+        
+        before_messages = []
+        for msg in reversed(cursor.fetchall()):
+            before_messages.append(Message(
+                timestamp=datetime.fromisoformat(msg[0]),
+                sender=msg[1],
+                chat_name=msg[2],
+                content=msg[3],
+                is_from_me=msg[4],
+                chat_jid=msg[5],
+                id=msg[6],
+                media_type=msg[7],
+                **_message_semantics(msg, 8),
+            ))
+        
+        # Get messages after
+        cursor.execute(f"""
+            SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type{_semantic_select(conn)}
+            FROM messages
+            JOIN chats ON messages.chat_jid = chats.jid
+            WHERE messages.chat_jid = ? AND (
+                julianday(messages.timestamp) > julianday(?) OR
+                (julianday(messages.timestamp) = julianday(?) AND messages.id > ?)
+            )
+            ORDER BY julianday(messages.timestamp) ASC, messages.id ASC
+            LIMIT ?
+        """, (msg_data[7], msg_data[0], msg_data[0], msg_data[6], after))
+        
+        after_messages = []
+        for msg in cursor.fetchall():
+            after_messages.append(Message(
+                timestamp=datetime.fromisoformat(msg[0]),
+                sender=msg[1],
+                chat_name=msg[2],
+                content=msg[3],
+                is_from_me=msg[4],
+                chat_jid=msg[5],
+                id=msg[6],
+                media_type=msg[7],
+                **_message_semantics(msg, 8),
+            ))
+        
+        return MessageContext(
+            message=target_message,
+            before=before_messages,
+            after=after_messages
+        )
+        
+    except sqlite3.Error as e:
+        _diagnostic(f"Database error: {e}")
+        raise
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+
+def list_chats(
+    query: Optional[str] = None,
+    limit: int = 20,
+    page: int = 0,
+    include_last_message: bool = True,
+    sort_by: str = "last_active"
+) -> List[Chat]:
+    """Get chats matching the specified criteria."""
+    limit = max(1, min(limit, 200))
+    page = max(0, page)
+    if sort_by not in {"last_active", "name"}:
+        raise ValueError("sort_by must be 'last_active' or 'name'")
+    try:
+        conn = _connect_db()
+        cursor = conn.cursor()
+        
+        # Build base query
+        last_message_columns = (
+            "messages.content, messages.sender, messages.is_from_me"
+            if include_last_message
+            else "NULL, NULL, NULL"
+        )
+        query_parts = [f"""
+            SELECT 
+                chats.jid,
+                chats.name,
+                chats.last_message_time,
+                {last_message_columns}
+            FROM chats
+        """]
+        
+        if include_last_message:
+            query_parts.append("""
+                LEFT JOIN messages ON chats.jid = messages.chat_jid
+                AND messages.rowid = (
+                    SELECT candidate.rowid FROM messages candidate
+                    WHERE candidate.chat_jid = chats.jid
+                    ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                    LIMIT 1
+                )
+            """)
+            
+        where_clauses = []
+        params = []
+        
+        if query:
+            where_clauses.append("(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)")
+            params.extend([f"%{query}%", f"%{query}%"])
+            
+        if where_clauses:
+            query_parts.append("WHERE " + " AND ".join(where_clauses))
+            
+        # Add sorting
+        order_by = "chats.last_message_time DESC" if sort_by == "last_active" else "chats.name"
+        query_parts.append(f"ORDER BY {order_by}")
+        
+        # Add pagination
+        offset = (page ) * limit
+        query_parts.append("LIMIT ? OFFSET ?")
+        params.extend([limit, offset])
+        
+        cursor.execute(" ".join(query_parts), tuple(params))
+        chats = cursor.fetchall()
+        
+        result = []
+        for chat_data in chats:
+            chat = Chat(
+                jid=chat_data[0],
+                name=chat_data[1],
+                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+                last_message=chat_data[3],
+                last_sender=chat_data[4],
+                last_is_from_me=chat_data[5]
+            )
+            result.append(chat)
+            
+        return result
+        
+    except sqlite3.Error as e:
+        _diagnostic(f"Database error: {e}")
+        return []
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+
+def search_contacts(query: str) -> List[Contact]:
+    """Search contacts by name or phone number."""
+    try:
+        conn = _connect_db()
+        cursor = conn.cursor()
+        
+        # Split query into characters to support partial matching
+        search_pattern = '%' +query + '%'
+        
+        cursor.execute("""
+            SELECT DISTINCT 
+                jid,
+                name
+            FROM chats
+            WHERE 
+                (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+                AND jid NOT LIKE '%@g.us'
+            ORDER BY name, jid
+            LIMIT 50
+        """, (search_pattern, search_pattern))
+        
+        contacts = cursor.fetchall()
+        
+        result = []
+        for contact_data in contacts:
+            contact = Contact(
+                phone_number=contact_data[0].split('@')[0],
+                name=contact_data[1],
+                jid=contact_data[0]
+            )
+            result.append(contact)
+            
+        return result
+        
+    except sqlite3.Error as e:
+        _diagnostic(f"Database error: {e}")
+        return []
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+
+def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
+    """Get all chats involving the contact.
+    
+    Args:
+        jid: The contact's JID to search for
+        limit: Maximum number of chats to return (default 20)
+        page: Page number for pagination (default 0)
+    """
+    limit = max(1, min(limit, 200))
+    page = max(0, page)
+    try:
+        conn = _connect_db()
+        cursor = conn.cursor()
+        
+        cursor.execute("""
+            SELECT
+                c.jid,
+                c.name,
+                c.last_message_time,
+                latest.content as last_message,
+                latest.sender as last_sender,
+                latest.is_from_me as last_is_from_me
+            FROM chats c
+            LEFT JOIN messages latest ON c.jid = latest.chat_jid
+                AND latest.rowid = (
+                    SELECT candidate.rowid FROM messages candidate
+                    WHERE candidate.chat_jid = c.jid
+                    ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                    LIMIT 1
+                )
+            WHERE c.jid = ? OR EXISTS (
+                SELECT 1 FROM messages participant
+                WHERE participant.chat_jid = c.jid AND participant.sender = ?
+            )
+            ORDER BY c.last_message_time DESC
+            LIMIT ? OFFSET ?
+        """, (jid, jid, limit, page * limit))
+        
+        chats = cursor.fetchall()
+        
+        result = []
+        for chat_data in chats:
+            chat = Chat(
+                jid=chat_data[0],
+                name=chat_data[1],
+                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+                last_message=chat_data[3],
+                last_sender=chat_data[4],
+                last_is_from_me=chat_data[5]
+            )
+            result.append(chat)
+            
+        return result
+        
+    except sqlite3.Error as e:
+        _diagnostic(f"Database error: {e}")
+        return []
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+
+def get_last_interaction(jid: str) -> Optional[Message]:
+    """Get most recent message involving the contact."""
+    try:
+        conn = _connect_db()
+        cursor = conn.cursor()
+        
+        cursor.execute(f"""
+            SELECT 
+                m.timestamp,
+                m.sender,
+                c.name,
+                m.content,
+                m.is_from_me,
+                c.jid,
+                m.id,
+                m.media_type{_semantic_select(conn, 'm')}
+            FROM messages m
+            JOIN chats c ON m.chat_jid = c.jid
+            WHERE m.sender = ? OR c.jid = ?
+            ORDER BY m.timestamp DESC
+            LIMIT 1
+        """, (jid, jid))
+        
+        msg_data = cursor.fetchone()
+        
+        if not msg_data:
+            return None
+            
+        message = Message(
+            timestamp=datetime.fromisoformat(msg_data[0]),
+            sender=msg_data[1],
+            chat_name=msg_data[2],
+            content=msg_data[3],
+            is_from_me=msg_data[4],
+            chat_jid=msg_data[5],
+            id=msg_data[6],
+            media_type=msg_data[7],
+            **_message_semantics(msg_data, 8),
+        )
+        
+        return message
+        
+    except sqlite3.Error as e:
+        _diagnostic(f"Database error: {e}")
+        return None
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+
+def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
+    """Get chat metadata by JID."""
+    try:
+        conn = _connect_db()
+        cursor = conn.cursor()
+        
+        last_message_columns = (
+            "m.content, m.sender, m.is_from_me"
+            if include_last_message
+            else "NULL, NULL, NULL"
+        )
+        query = f"""
+            SELECT 
+                c.jid,
+                c.name,
+                c.last_message_time,
+                {last_message_columns}
+            FROM chats c
+        """
+        
+        if include_last_message:
+            query += """
+                LEFT JOIN messages m ON c.jid = m.chat_jid
+                AND m.rowid = (
+                    SELECT candidate.rowid FROM messages candidate
+                    WHERE candidate.chat_jid = c.jid
+                    ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                    LIMIT 1
+                )
+            """
+            
+        query += " WHERE c.jid = ?"
+        
+        cursor.execute(query, (chat_jid,))
+        chat_data = cursor.fetchone()
+        
+        if not chat_data:
+            return None
+            
+        return Chat(
+            jid=chat_data[0],
+            name=chat_data[1],
+            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+            last_message=chat_data[3],
+            last_sender=chat_data[4],
+            last_is_from_me=chat_data[5]
+        )
+        
+    except sqlite3.Error as e:
+        _diagnostic(f"Database error: {e}")
+        return None
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+
+def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
+    """Get chat metadata by sender phone number."""
+    try:
+        conn = _connect_db()
+        cursor = conn.cursor()
+        
+        cursor.execute("""
+            SELECT 
+                c.jid,
+                c.name,
+                c.last_message_time,
+                m.content as last_message,
+                m.sender as last_sender,
+                m.is_from_me as last_is_from_me
+            FROM chats c
+            LEFT JOIN messages m ON c.jid = m.chat_jid
+                AND m.rowid = (
+                    SELECT candidate.rowid FROM messages candidate
+                    WHERE candidate.chat_jid = c.jid
+                    ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                    LIMIT 1
+                )
+            WHERE c.jid LIKE ? AND c.jid NOT LIKE '%@g.us'
+            LIMIT 1
+        """, (f"{sender_phone_number}@%",))
+        
+        chat_data = cursor.fetchone()
+        
+        if not chat_data:
+            return None
+            
+        return Chat(
+            jid=chat_data[0],
+            name=chat_data[1],
+            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+            last_message=chat_data[3],
+            last_sender=chat_data[4],
+            last_is_from_me=chat_data[5]
+        )
+        
+    except sqlite3.Error as e:
+        _diagnostic(f"Database error: {e}")
+        return None
+    finally:
+        if 'conn' in locals():
+            conn.close()
+
+def _send_bridge_payload(payload: Dict[str, Any], timeout: int) -> Tuple[bool, str, str, str]:
+    """Preserve the bridge's delivery classification and preallocated identity."""
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/send",
+            json=payload,
+            headers=_bridge_headers(),
+            timeout=(3.05, timeout),
+        )
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            status = "ambiguous" if response.status_code >= 500 else "failed"
+            return False, f"Bridge returned HTTP {response.status_code} without structured evidence", status, ""
+        success = response.status_code == 200 and bool(result.get("success", False))
+        delivery_status = result.get("delivery_status", "sent" if success else "failed")
+        if response.status_code == 409:
+            delivery_status = "ambiguous"
+        elif response.status_code >= 500 and delivery_status not in {"failed", "ambiguous"}:
+            delivery_status = "ambiguous"
+        return (
+            success,
+            result.get("message", f"Bridge returned HTTP {response.status_code}"),
+            delivery_status,
+            result.get("message_id", ""),
+        )
+    except requests.RequestException as error:
+        return False, f"Request error: {str(error)}", "ambiguous", ""
+    except Exception as error:
+        return False, f"Unexpected error: {str(error)}", "ambiguous", ""
+
+
+def send_message(recipient: str, message: str, idempotency_key: str) -> Tuple[bool, str, str, str]:
+    if not recipient:
+        return False, "Recipient must be provided", "failed", ""
+    return _send_bridge_payload(
+        {"recipient": recipient, "message": message, "idempotency_key": idempotency_key},
+        20,
+    )
+
+
+def _post_governed_mutation(path: str, payload: Dict[str, Any], timeout: int = 20) -> Dict[str, Any]:
+    """Call one idempotent bridge mutation without converting ambiguity into a retry."""
+    try:
+        response = requests.post(
+            f"{WHATSAPP_API_BASE_URL}/{path.lstrip('/')}",
+            json=payload,
+            headers=_bridge_headers(),
+            timeout=(3.05, timeout),
+        )
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            result = {"success": False, "message": "Bridge returned an invalid response"}
+        result.setdefault("success", False)
+        result.setdefault("delivery_status", "sent" if result["success"] else "failed")
+        if response.status_code == 409:
+            result.update(
+                success=False,
+                delivery_status="ambiguous",
+                reconciliation_required=True,
+                message="Prior operation outcome is ambiguous; automatic retry blocked",
+            )
+        elif response.status_code >= 400:
+            result["success"] = False
+        return result
+    except requests.RequestException:
+        return {
+            "success": False,
+            "delivery_status": "ambiguous",
+            "reconciliation_required": True,
+            "message": "Bridge request outcome is ambiguous; automatic retry blocked",
+        }
+
+
+def reply_to_message(
+    chat_jid: str,
+    message: str,
+    quoted_message_id: str,
+    quoted_sender_jid: str,
+    quoted_text: str,
+    idempotency_key: str,
+) -> Dict[str, Any]:
+    return _post_governed_mutation("message/reply", {
+        "chat_jid": chat_jid,
+        "message": message,
+        "quoted_message_id": quoted_message_id,
+        "quoted_sender_jid": quoted_sender_jid,
+        "quoted_text": quoted_text,
+        "idempotency_key": idempotency_key,
+    })
+
+
+def edit_message(chat_jid: str, message_id: str, message: str, idempotency_key: str) -> Dict[str, Any]:
+    return _post_governed_mutation("message/edit", {
+        "chat_jid": chat_jid, "message_id": message_id,
+        "message": message, "idempotency_key": idempotency_key,
+    })
+
+
+def star_message(
+    chat_jid: str,
+    message_id: str,
+    sender_jid: str,
+    from_me: bool,
+    starred: bool,
+    idempotency_key: str,
+) -> Dict[str, Any]:
+    return _post_governed_mutation("message/star", {
+        "chat_jid": chat_jid, "message_id": message_id, "sender_jid": sender_jid,
+        "from_me": from_me, "starred": starred, "idempotency_key": idempotency_key,
+    })
+
+
+def set_chat_state(
+    state_name: str,
+    chat_jid: str,
+    state: bool,
+    idempotency_key: str,
+    duration_seconds: int = 0,
+) -> Dict[str, Any]:
+    if state_name not in {"archive", "pin", "mute"}:
+        return {"success": False, "message": "Unsupported chat state"}
+    return _post_governed_mutation(f"chat/{state_name}", {
+        "chat_jid": chat_jid, "state": state,
+        "duration_seconds": duration_seconds, "idempotency_key": idempotency_key,
+    })
+
+
+def _get_bridge_data(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        response = requests.get(
+            f"{WHATSAPP_API_BASE_URL}/{path.lstrip('/')}",
+            params=params,
+            headers=_bridge_headers(),
+            timeout=(3.05, 20),
+        )
+        try:
+            result = response.json()
+        except json.JSONDecodeError:
+            if response.status_code >= 400:
+                detail = " ".join((response.text or "").split())[:500]
+                message = f"Bridge read rejected request (HTTP {response.status_code})"
+                if detail and not detail.startswith("<"):
+                    message += f": {detail}"
+                return {"success": False, "message": message}
+            return {"success": False, "message": "Bridge returned an invalid response"}
+        if response.status_code >= 400:
+            result["success"] = False
+        return result
+    except requests.RequestException as error:
+        return {"success": False, "message": f"Bridge read failed: {error}"}
+
+
+def list_joined_groups() -> Dict[str, Any]:
+    return _get_bridge_data("groups", {})
+
+
+def get_group_invite(group_jid: str = "", invite_code: str = "") -> Dict[str, Any]:
+    params = {"code": invite_code} if invite_code else {"group_jid": group_jid}
+    return _get_bridge_data("group/invite", params)
+
+
+def list_group_join_requests(group_jid: str) -> Dict[str, Any]:
+    return _get_bridge_data("group/join-requests", {"group_jid": group_jid})
+
+
+def list_community_groups(community_jid: str) -> Dict[str, Any]:
+    return _get_bridge_data("group/community", {"community_jid": community_jid})
+
+
+def perform_group_action(action: str, operation_id: str, **values: Any) -> Dict[str, Any]:
+    return _post_governed_mutation(
+        "group/action",
+        {"action": action, "idempotency_key": operation_id, **values},
+        timeout=60,
+    )
+
+
+def read_account(action: str, **params: Any) -> Dict[str, Any]:
+    return _get_bridge_data("account", {"action": action, **params})
+
+
+def perform_account_action(action: str, operation_id: str, **values: Any) -> Dict[str, Any]:
+    return _post_governed_mutation(
+        "account/action",
+        {"action": action, "idempotency_key": operation_id, **values},
+    )
+
+
+def perform_rich_message(action: str, operation_id: str, **values: Any) -> Dict[str, Any]:
+    return _post_governed_mutation(
+        "rich/action",
+        {"action": action, "idempotency_key": operation_id, **values},
+        timeout=60,
+    )
+
+
+def read_channel(action: str, **params: Any) -> Dict[str, Any]:
+    return _get_bridge_data("channel", {"action": action, **params})
+
+
+def perform_channel_action(action: str, operation_id: str, **values: Any) -> Dict[str, Any]:
+    return _post_governed_mutation(
+        "channel/action",
+        {"action": action, "idempotency_key": operation_id, **values},
+        timeout=60,
+    )
+
+
+def get_status_privacy() -> Dict[str, Any]:
+    return _get_bridge_data("status/privacy", {})
+
+
+def perform_status_action(action: str, operation_id: str, **values: Any) -> Dict[str, Any]:
+    return _post_governed_mutation(
+        "status/action",
+        {"action": action, "idempotency_key": operation_id, **values},
+    )
+
+
+def list_call_events(after_cursor: int = 0, limit: int = 50, event_types: str = "") -> Dict[str, Any]:
+    if after_cursor < 0:
+        return {"success": False, "message": "after_cursor must be zero or greater"}
+    limit = max(1, min(limit, 200))
+    allowed = {
+        "offer", "offer_notice", "accept", "preaccept", "transport",
+        "relay_latency", "terminate", "remote_reject", "local_reject",
+    }
+    kinds = [value.strip() for value in event_types.split(",") if value.strip()]
+    invalid = sorted(set(kinds) - allowed)
+    if invalid:
+        return {"success": False, "message": f"Unsupported call event types: {', '.join(invalid)}"}
+    try:
+        with _connect_db() as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='call_events'"
+            ).fetchone()
+            if not exists:
+                return {
+                    "success": True, "available": False, "events": [],
+                    "message": "Restart the bridge once to install the call event ledger.",
+                }
+            where, values = [], []
+            if after_cursor:
+                where.append("sequence > ?")
+                values.append(after_cursor)
+            if kinds:
+                where.append(f"event_type IN ({','.join('?' for _ in kinds)})")
+                values.extend(kinds)
+            clause = f"WHERE {' AND '.join(where)}" if where else ""
+            order = "ASC" if after_cursor else "DESC"
+            rows = connection.execute(
+                f"""SELECT sequence, call_id, event_type, from_jid, creator_jid,
+                creator_alt_jid, group_jid, media, reason, occurred_at
+                FROM call_events {clause} ORDER BY sequence {order} LIMIT ?""",
+                [*values, limit],
+            ).fetchall()
+            if not after_cursor:
+                rows.reverse()
+            events = [dict(row) for row in rows]
+            return {
+                "success": True,
+                "available": True,
+                "scope": "Signalling lifecycle metadata observed after ledger installation; no call audio, video, or raw protocol nodes are stored.",
+                "next_cursor": events[-1]["sequence"] if events else after_cursor,
+                "events": events,
+            }
+    except sqlite3.Error as error:
+        return {"success": False, "message": f"Failed to read call events: {error}"}
+
+
+def reject_incoming_call(call_id: str, caller_jid: str, operation_id: str) -> Dict[str, Any]:
+    return _post_governed_mutation(
+        "call/reject",
+        {"call_id": call_id, "caller_jid": caller_jid, "idempotency_key": operation_id},
+    )
+
+def send_file(recipient: str, media_path: str, idempotency_key: str) -> Tuple[bool, str, str, str]:
+    if not recipient:
+        return False, "Recipient must be provided", "failed", ""
+    if not media_path:
+        return False, "Media path must be provided", "failed", ""
+    if not os.path.isfile(media_path):
+        return False, f"Media file not found: {media_path}", "failed", ""
+    return _send_bridge_payload(
+        {"recipient": recipient, "media_path": media_path, "idempotency_key": idempotency_key},
+        60,
+    )
+
+def send_audio_message(recipient: str, media_path: str, idempotency_key: str) -> Tuple[bool, str, str, str]:
+    converted_path: Optional[str] = None
+    try:
+        # Validate input
+        if not recipient:
+            return False, "Recipient must be provided", "failed", ""
+        
+        if not media_path:
+            return False, "Media path must be provided", "failed", ""
+        
+        if not os.path.isfile(media_path):
+            return False, f"Media file not found: {media_path}", "failed", ""
+
+        if not media_path.endswith(".ogg"):
+            try:
+                converted_path = audio.convert_to_opus_ogg_temp(media_path)
+                media_path = converted_path
+            except Exception as e:
+                return False, f"Error converting file to opus ogg. You likely need to install ffmpeg: {str(e)}", "failed", ""
+        
+        return _send_bridge_payload(
+            {"recipient": recipient, "media_path": media_path, "idempotency_key": idempotency_key},
+            60,
+        )
+            
+    except Exception as error:
+        return False, f"Unexpected audio preparation error: {str(error)}", "failed", ""
+    finally:
+        if converted_path:
+            try:
+                os.unlink(converted_path)
+            except FileNotFoundError:
+                pass
+
+def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
+    """Download media and preserve the bridge's privacy-safe outcome classification.
+    
+    Args:
+        message_id: The ID of the message containing the media
+        chat_jid: The JID of the chat containing the message
+    
+    Returns:
+        A structured success or failure result without private CDN details.
+    """
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/download"
+        payload = {
+            "message_id": message_id,
+            "chat_jid": chat_jid
+        }
+        
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=(3.05, 60))
+        
+        result = response.json()
+        if response.status_code == 200 and result.get("success", False):
+            return {
+                "success": True,
+                "message": "Media downloaded successfully",
+                "file_path": result.get("path", ""),
+                "filename": result.get("filename", ""),
+            }
+        return {
+            "success": False,
+            "message": result.get("message", "Media download failed"),
+            "error_code": result.get("error_code", "media_download_failed"),
+            "retryable": bool(result.get("retryable", False)),
+        }
+            
+    except requests.RequestException as e:
+        _diagnostic(f"Request error: {str(e)}")
+        return {"success": False, "message": "Local WhatsApp bridge is unavailable", "error_code": "bridge_unavailable", "retryable": True}
+    except json.JSONDecodeError:
+        _diagnostic(f"Error parsing response: {response.text}")
+        return {"success": False, "message": "Local bridge returned an invalid response", "error_code": "bridge_invalid_response", "retryable": True}
+    except Exception as e:
+        _diagnostic(f"Unexpected error: {str(e)}")
+        return {"success": False, "message": "Unexpected local media error", "error_code": "media_client_error", "retryable": False}
+
+def set_presence(recipient: str, presence: str = "composing") -> Tuple[bool, str]:
+    """Set presence/typing indicator for a chat."""
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/presence"
+        payload = {"recipient": recipient, "presence": presence}
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        if response.status_code == 200:
+            res = response.json()
+            return res.get("success", False), res.get("message", "Presence updated")
+        return False, f"HTTP Error {response.status_code}: {response.text}"
+    except Exception as e:
+        return False, str(e)
+
+def mark_as_read(chat_jid: str, message_ids: List[str]) -> Tuple[bool, str]:
+    """Mark specific messages as read."""
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/read"
+        payload = {"chat_jid": chat_jid, "message_ids": message_ids}
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        if response.status_code == 200:
+            res = response.json()
+            return res.get("success", False), res.get("message", "Marked read")
+        return False, f"HTTP Error {response.status_code}: {response.text}"
+    except Exception as e:
+        return False, str(e)
+
+def send_reaction(recipient: str, message_id: str, emoji: str, idempotency_key: str) -> Dict[str, Any]:
+    """React to a message with an emoji using a stable retry identity."""
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/react"
+        payload = {
+            "recipient": recipient,
+            "message_id": message_id,
+            "emoji": emoji,
+            "idempotency_key": idempotency_key,
+        }
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        try:
+            result = response.json()
+        except ValueError:
+            result = {"success": False, "message": f"HTTP Error {response.status_code}: invalid bridge response"}
+        if response.status_code == 200:
+            return result
+        return {
+            "success": False,
+            "message": result.get("message", f"HTTP Error {response.status_code}"),
+            "delivery_status": result.get("delivery_status", "ambiguous" if response.status_code == 409 else "failed"),
+            "idempotency_key": idempotency_key,
+        }
+    except Exception as error:
+        return {"success": False, "message": str(error), "delivery_status": "ambiguous", "idempotency_key": idempotency_key}
+
+def revoke_message(chat_jid: str, message_id: str, idempotency_key: str) -> Tuple[bool, str, str]:
+    """Revoke (delete for everyone) a sent message."""
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/revoke"
+        payload = {"chat_jid": chat_jid, "message_id": message_id, "idempotency_key": idempotency_key}
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        if response.status_code == 200:
+            res = response.json()
+            return res.get("success", False), res.get("message", "Message revoked"), res.get("delivery_status", "revoked")
+        if response.status_code == 409:
+            return False, "Revocation outcome is ambiguous; automatic retry blocked", "ambiguous"
+        return False, f"HTTP Error {response.status_code}: {response.text}", "failed"
+    except Exception as e:
+        return False, str(e), "ambiguous"
+
+def get_group_info(group_jid: str) -> Tuple[bool, Any]:
+    """Fetch group info and participant metadata."""
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/group/info"
+        response = requests.get(
+            url,
+            params={"group_jid": group_jid},
+            headers=_bridge_headers(),
+            timeout=10,
+        )
+        if response.status_code == 200:
+            res = response.json()
+            return res.get("success", False), res.get("info", {})
+        return False, f"HTTP Error {response.status_code}: {response.text}"
+    except Exception as e:
+        return False, str(e)
+
+
+def request_history_sync(chat_jid: str, count: int = 50, message_id: str = "") -> Tuple[bool, str]:
+    """Request older message history sync from user's connected mobile phone over WhatsApp WebSocket."""
+    try:
+        url = f"{WHATSAPP_API_BASE_URL}/history/request"
+        payload = {"chat_jid": chat_jid, "count": count, "message_id": message_id}
+        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        if response.status_code == 200:
+            res = response.json()
+            return res.get("success", False), res.get("message", "History sync requested")
+        return False, f"HTTP Error {response.status_code}: {response.text}"
+    except Exception as e:
+        return False, str(e)
+
+
+def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) -> Tuple[bool, List[Dict[str, Any]]]:
+    """Search the configured local FTS5 message index by keyword or topic."""
+    limit = max(1, min(limit, 200))
+    if not os.path.exists(MESSAGES_DB_PATH):
+        return False, []
+    try:
+        conn = _connect_db()
+        cur = conn.cursor()
+        if chat_jid:
+            sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ORDER BY timestamp DESC LIMIT ?;"
+            cur.execute(sql, (query, f"%{chat_jid}%", limit))
+        else:
+            sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?;"
+            cur.execute(sql, (query, limit))
+        rows = cur.fetchall()
+        conn.close()
+        results = [{"id": r[0], "chat_jid": r[1], "sender": r[2], "content": r[3], "timestamp": r[4]} for r in rows]
+        return True, results
+    except Exception as e:
+        return False, []

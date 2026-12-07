@@ -1,0 +1,49 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "bob-whatsapp-mcp"
+version = "0.1.0"
+description = "BOB WhatsApp MCP (Break Ordinary Boundaries): Universal, local-first governed WhatsApp MCP server and pure-Go bridge for Windows, macOS, and Linux."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Divyanshu Singh Chouhan (@div197)" },
+]
+keywords = ["whatsapp", "mcp", "model-context-protocol", "ai-agents", "whatsmeow", "claude", "codex", "antigravity"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Go",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Communications :: Chat",
+]
+dependencies = [
+  "cryptography>=44.0.0",
+  "httpx>=0.28.1",
+  "mcp[cli]>=2.0.0,<3",
+  "requests>=2.32.3",
+  "uvicorn>=0.34.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/div197/BOB-WhatsApp-MCP"
+Repository = "https://github.com/div197/BOB-WhatsApp-MCP"
+Issues = "https://github.com/div197/BOB-WhatsApp-MCP/issues"
+
+[project.scripts]
+bob-whatsapp = "bob_whatsapp_mcp.cli:main"
+bob-whatsapp-mcp = "bob_whatsapp_mcp.cli:mcp_main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/bob_whatsapp_mcp"]
+artifacts = ["src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge*"]

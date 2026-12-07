@@ -1,0 +1,42 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.div197/bob-whatsapp-mcp",
+  "title": "BOB WhatsApp MCP",
+  "description": "Universal, local-first governed WhatsApp MCP server and pure-Go linked-device bridge for Windows, macOS, and Linux.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/div197/BOB-WhatsApp-MCP",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "bob-whatsapp-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--toolset",
+          "description": "Tool profile: core, social, orchestrator, or full",
+          "default": "core"
+        },
+        {
+          "type": "named",
+          "name": "--auto-bridge",
+          "description": "Automatically launch and attach to the paired WhatsApp bridge sidecar"
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/div197/bob-whatsapp-mcp:0.1.0",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:8765/mcp"
+      }
+    }
+  ]
+}
