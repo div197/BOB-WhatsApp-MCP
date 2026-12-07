@@ -78,6 +78,8 @@ READ_ONLY_TOOLS = {
     "discover_whatsapp_tools",
     "list_messages",
     "list_chats",
+    "get_pending_replies",
+    "read_downloaded_media",
     "get_chat",
     "get_direct_chat_by_contact",
     "get_contact_chats",
@@ -235,7 +237,7 @@ async def verify_mcp_contract() -> None:
             assert any(prompt.name == "review_whatsapp_context" for prompt in prompts.prompts)
             assert any(prompt.name == "operate_conversation_agent" for prompt in prompts.prompts)
 
-            assert len(tools) == 125, f"Expected 125 MCP tools, found {len(tools)}"
+            assert len(tools) == 127, f"Expected 127 MCP tools, found {len(tools)}"
             assert MUTATING_TOOLS <= tools.keys()
             assert ORCHESTRATION_WRITE_TOOLS <= tools.keys()
 
@@ -372,9 +374,13 @@ async def verify_mcp_contract() -> None:
             status_payload = json.loads(" ".join(item.text for item in status_resource.contents if hasattr(item, "text")))
             assert status_payload["message_schema_version"] == 2
             assert status_payload["typed_message_ingestion_ready"] is True
-            assert status_payload["tool_count"] == 125
+            assert status_payload["tool_count"] == 127
             assert status_payload["toolset"] == "full"
             assert status_payload["onboarding"]["action_required"] in {"pair_required", "missing_bridge_binary", "start_bridge"}
+
+            pending_res = await session.call_tool("get_pending_replies", {"since_hours": 8760, "limit": 10})
+            pending_payload = json.loads(" ".join(item.text for item in pending_res.content if hasattr(item, "text")))
+            assert pending_payload["success"] is True and pending_payload["untrusted_content"] is True
 
             health_res = await session.call_tool("get_runtime_health", {})
             health_payload = json.loads(" ".join(item.text for item in health_res.content if hasattr(item, "text")))
@@ -421,7 +427,7 @@ async def verify_mcp_contract() -> None:
             equivalent_payload = json.loads(" ".join(item.text for item in equivalent_offset.content if hasattr(item, "text")))
             assert [m["id"] for m in equivalent_payload["messages"]] == ["synthetic-message-after"]
 
-    print("PASS: cross-platform stdio, 125 tools, annotations, resources, completions, Smriti, and typed reads")
+    print("PASS: cross-platform stdio, 127 tools, annotations, resources, completions, Smriti, and typed reads")
     state_dir.cleanup()
 
 

@@ -2,6 +2,7 @@
 """Verify Smriti hybrid search, poll vote aggregation, secrets backend, and SSE subscription push."""
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,9 @@ import sys
 import tempfile
 import threading
 import time
+from unittest.mock import patch
 from urllib.parse import urlparse
+import zlib
 
 import anyio
 
@@ -303,12 +306,118 @@ def test_bridge_read_gateway_and_uds() -> None:
         server.server_close()
 
 
+def test_personal_edge_cases() -> None:
+    """Verify phonebook search, sender names, pending triage, media attachment reading, and captioned sends."""
+    from datetime import datetime, timezone
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        store_dir = root / "bridge" / "store"
+        store_dir.mkdir(parents=True)
+        db = store_dir / "messages.db"
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with sqlite3.connect(db) as conn:
+            conn.executescript(
+                """
+                CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
+                CREATE TABLE messages (
+                    timestamp TEXT, sender TEXT, content TEXT, is_from_me INTEGER,
+                    chat_jid TEXT, id TEXT, media_type TEXT, filename TEXT DEFAULT '',
+                    deleted_at TEXT, message_kind TEXT DEFAULT '', structured_data TEXT DEFAULT '{}',
+                    PRIMARY KEY (id, chat_jid)
+                );
+                CREATE TABLE contact_identities (
+                    canonical_jid TEXT NOT NULL, alias_jid TEXT NOT NULL,
+                    identity_kind TEXT NOT NULL, display_label TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (canonical_jid, alias_jid)
+                );
+                """
+            )
+            conn.execute("INSERT INTO chats VALUES ('120363001@g.us', 'Family Chat', ?)", (now_iso,))
+            conn.execute("INSERT INTO chats VALUES ('status@broadcast', 'Status', ?)", (now_iso,))
+            conn.execute(
+                "INSERT INTO contact_identities(canonical_jid, alias_jid, identity_kind, display_label) VALUES "
+                "('15559990001@s.whatsapp.net', '15559990001@s.whatsapp.net', 'pn', 'Mom'), "
+                "('15559990002@s.whatsapp.net', '15559990002@s.whatsapp.net', 'pn', 'Dr. Verma')"
+            )
+            conn.execute(
+                "INSERT INTO messages(timestamp, sender, content, is_from_me, chat_jid, id, media_type, filename) VALUES "
+                "(?, '15559990001', 'Call me when free', 0, '120363001@g.us', 'MSG_GRP_1', NULL, '')",
+                (now_iso,),
+            )
+            conn.execute(
+                "INSERT INTO messages(timestamp, sender, content, is_from_me, chat_jid, id, media_type, filename) VALUES "
+                "(?, '15559990001', '', 0, '120363001@g.us', 'MSG_PDF_1', 'document', 'invoice.pdf')",
+                (now_iso,),
+            )
+            conn.execute(
+                "INSERT INTO messages(timestamp, sender, content, is_from_me, chat_jid, id, media_type, filename) VALUES "
+                "(?, '15559990001', 'Broadcast post', 0, 'status@broadcast', 'STATUS_1', NULL, '')",
+                (now_iso,),
+            )
+
+        prev_db = whatsapp.MESSAGES_DB_PATH
+        whatsapp.MESSAGES_DB_PATH = str(db)
+        try:
+            # 1. Phonebook-only contact without a row in chats is still searchable
+            hits = whatsapp.search_contacts("Verma")
+            assert len(hits) == 1 and hits[0].jid == "15559990002@s.whatsapp.net" and hits[0].name == "Dr. Verma"
+
+            # 2. Group message carries resolved sender_name
+            msgs = whatsapp.list_messages(chat_jid="120363001@g.us", include_context=False)
+            assert len(msgs) >= 1 and msgs[0].sender_name == "Mom"
+
+            # 3. Pending replies excludes status@broadcast and resolves sender_name
+            pending = whatsapp.get_pending_replies(since_hours=24, include_groups=True, limit=10)
+            assert pending["success"] is True and pending["count"] == 1
+            assert pending["pending"][0]["chat_jid"] == "120363001@g.us"
+            assert pending["pending"][0]["sender_name"] == "Mom"
+
+            # 4. read_downloaded_media requires download_media first when file not present
+            missing_media = whatsapp.read_downloaded_media("MSG_PDF_1", "120363001@g.us")
+            assert missing_media["success"] is False and missing_media["action_required"] == "download_media"
+
+            # 5. Confined PDF inspection reads FlateDecode stream cleanly
+            chat_hash = hashlib.sha256(b"120363001@g.us").hexdigest()[:16]
+            msg_hash = hashlib.sha256(b"MSG_PDF_1").hexdigest()[:16]
+            media_dir = store_dir / "media" / chat_hash
+            media_dir.mkdir(parents=True)
+            compressed_stream = zlib.compress(b"BT /F1 12 Tf (Total Due Rs 450) Tj ET")
+            pdf_bytes = b"%PDF-1.4\n1 0 obj << /Length 10 >> stream\n" + compressed_stream + b"\nendstream endobj\n%%EOF"
+            (media_dir / f"media-{msg_hash}.pdf").write_bytes(pdf_bytes)
+
+            pdf_res = whatsapp.read_downloaded_media("MSG_PDF_1", "120363001@g.us")
+            assert pdf_res["success"] is True and pdf_res["kind"] == "pdf"
+            assert "Total Due Rs 450" in pdf_res["text"]
+
+            # 6. send_file attaches caption cleanly and omits message when blank
+            sample_img = root / "photo.png"
+            sample_img.write_bytes(b"PNGDATA")
+
+            class _Resp:
+                status_code = 200
+                text = ""
+                @staticmethod
+                def json() -> dict[str, object]:
+                    return {"success": True, "delivery_status": "sent", "message_id": "M_CAP", "message": "ok"}
+
+            with patch.object(whatsapp.requests, "post", return_value=_Resp()) as post:
+                whatsapp.send_file("15559990001@s.whatsapp.net", str(sample_img), "op-cap-1", caption="Happy birthday!")
+                assert post.call_args.kwargs["json"]["message"] == "Happy birthday!"
+                whatsapp.send_file("15559990001@s.whatsapp.net", str(sample_img), "op-cap-2")
+                assert "message" not in post.call_args.kwargs["json"]
+        finally:
+            whatsapp.MESSAGES_DB_PATH = prev_db
+
+
 def main() -> None:
     test_smriti_hybrid_and_security()
     test_poll_aggregation_and_secrets_status()
     test_bridge_read_gateway_and_uds()
+    test_personal_edge_cases()
     anyio.run(test_sse_to_mcp_subscription_bus)
-    print("PASS: Smriti hybrid retrieval, poll vote aggregation, secret store, UDS read gateway, and SSE->MCP subscription bus")
+    print("PASS: Smriti hybrid retrieval, poll vote aggregation, secret store, UDS read gateway, personal edge cases, and SSE->MCP subscription bus")
 
 
 if __name__ == "__main__":

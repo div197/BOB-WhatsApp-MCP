@@ -146,11 +146,11 @@ def main() -> None:
     assert normalize_toolset("minimal") == "core"
     assert normalize_toolset("compact") == "progressive"
     assert normalize_toolset("meta") == "progressive"
-    assert len(CORE_TOOLS) == 28
-    assert len(PROGRESSIVE_TOOLS) == 12
-    assert len(SOCIAL_TOOLS) == 90
-    assert len(ORCHESTRATOR_TOOLS) == 61
-    assert len(FULL_TOOLS) == 125
+    assert len(CORE_TOOLS) == 30
+    assert len(PROGRESSIVE_TOOLS) == 14
+    assert len(SOCIAL_TOOLS) == 92
+    assert len(ORCHESTRATOR_TOOLS) == 63
+    assert len(FULL_TOOLS) == 127
     assert CORE_TOOLS < SOCIAL_TOOLS < FULL_TOOLS
     assert PROGRESSIVE_TOOLS < FULL_TOOLS
     assert tools_for_toolset("full") == FULL_TOOLS

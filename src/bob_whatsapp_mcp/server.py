@@ -83,6 +83,8 @@ from bob_whatsapp_mcp.whatsapp import (
     get_media_retry_status as whatsapp_get_media_retry_status,
     delete_message_for_me as whatsapp_delete_message_for_me,
     get_poll_results as whatsapp_get_poll_results,
+    get_pending_replies as whatsapp_get_pending_replies,
+    read_downloaded_media as whatsapp_read_downloaded_media,
     message_schema_status,
 )
 from bob_whatsapp_mcp.whatsapp import MESSAGES_DB_PATH
@@ -267,7 +269,7 @@ def _active_tool_count() -> int:
     try:
         return len(getattr(mcp, "_tool_manager").list_tools())
     except Exception:
-        return 125
+        return 127
 
 
 def _diagnostic_error(message: str) -> Dict[str, Any]:
@@ -641,6 +643,24 @@ def list_chats(
     )
     return {"success": True, "count": len(chats), "chats": _to_mcp_value(chats)}
 
+
+@mcp.tool(annotations=LOCAL_READ)
+def get_pending_replies(
+    since_hours: int = 72,
+    include_groups: bool = True,
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """Triage active DMs and groups waiting on a reply (newest message is inbound)."""
+    if blocked := _read_denied("get_pending_replies"):
+        return blocked
+    return _to_mcp_value(
+        whatsapp_get_pending_replies(
+            since_hours=since_hours,
+            include_groups=include_groups,
+            limit=limit,
+        )
+    )
+
 @mcp.tool(annotations=LOCAL_READ)
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Dict[str, Any]:
     """Get WhatsApp chat metadata by JID.
@@ -982,18 +1002,19 @@ def mute_chat(
 def send_file(
     recipient: str,
     media_path: str,
+    caption: str = "",
     operation_id: str = "",
     confirm: bool = False,
 ) -> Dict[str, Any]:
-    """Send a file such as a picture, raw audio, video or document via WhatsApp to the specified recipient. For group messages use the JID.
+    """Send an image, video, audio, or document file via WhatsApp with optional caption.
     
     Args:
-        recipient: The recipient - either a phone number with country code but no + or other symbols,
-                 or a JID (e.g., "123456789@s.whatsapp.net" or a group JID like "123456789@g.us")
-        media_path: The absolute path to the media file to send (image, video, document)
+        recipient: Phone number with country code (or JID like "123456789@s.whatsapp.net" / "123@g.us")
+        media_path: Path to the local file to send (~ expansion supported)
+        caption: Optional caption attached directly to the image, video, or document
     
     Returns:
-        A dictionary containing success status and a status message
+        A dictionary containing success status and delivery details
     """
     
     if blocked := _confirmation_required(confirm, "Sending a WhatsApp file", "send_file", subject=recipient):
@@ -1003,7 +1024,7 @@ def send_file(
 
     # Call the whatsapp_send_file function
     success, status_message, delivery_status, message_id = whatsapp_send_file(
-        recipient, media_path, operation_id
+        recipient, media_path, operation_id, caption=caption
     )
     return {
         "success": success,
@@ -1059,6 +1080,33 @@ def download_media(message_id: str, chat_jid: str, confirm: bool = False) -> Dic
     if blocked := _confirmation_required(confirm, "Downloading WhatsApp media", "download_media", subject=chat_jid):
         return blocked
     return whatsapp_download_media(message_id, chat_jid)
+
+
+@mcp.tool(annotations=LOCAL_READ)
+def read_downloaded_media(
+    message_id: str,
+    chat_jid: str,
+    max_chars: int = 8000,
+    include_image_base64: bool = False,
+) -> Dict[str, Any]:
+    """Inspect a previously downloaded text, CSV, JSON, PDF, or image attachment confined inside the bridge media store.
+
+    Args:
+        message_id: Message ID of the attachment previously saved via download_media
+        chat_jid: Exact chat JID containing the message
+        max_chars: Maximum extracted text characters to return (200-32000, default 8000)
+        include_image_base64: Include inline base64 payload for images <= 2 MB (default False)
+    """
+    if blocked := _read_denied("read_downloaded_media", chat_jid):
+        return blocked
+    return _to_mcp_value(
+        whatsapp_read_downloaded_media(
+            message_id=message_id,
+            chat_jid=chat_jid,
+            max_chars=max_chars,
+            include_image_base64=include_image_base64,
+        )
+    )
 
 @mcp.tool(annotations=WHATSAPP_WRITE)
 def react_to_message(
@@ -2379,7 +2427,7 @@ def discover_whatsapp_tools(
         toolset: Scope to filter within (progressive, core, social, orchestrator, full)
         read_only_only: When True, return only read-only tools
         include_parameters: Include full JSON Schema and docstring for matched tools
-        limit: Maximum number of matching tools to return (1-125, default 30)
+        limit: Maximum number of matching tools to return (1-200, default 30)
     """
     if blocked := _read_denied("discover_whatsapp_tools", query):
         return blocked
@@ -2389,7 +2437,7 @@ def discover_whatsapp_tools(
         return {"success": False, "message": str(exc)}
     allowed = tools_for_toolset(selected)
     needle = (query or "").strip().lower()
-    cap = max(1, min(limit, 125))
+    cap = max(1, min(limit, 200))
     matches: list[Dict[str, Any]] = []
     for name in sorted(allowed):
         tool = _TOOL_CATALOG.get(name)

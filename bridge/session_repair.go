@@ -31,6 +31,16 @@ func isUnresolvedChatName(name string, jid types.JID) bool {
 	return strings.Trim(name, "+0123456789 ") == ""
 }
 
+// contactDisplayName returns the highest-signal human name from a whatsmeow ContactInfo.
+func contactDisplayName(contact types.ContactInfo) string {
+	for _, name := range []string{contact.FullName, contact.FirstName, contact.BusinessName, contact.PushName} {
+		if cleaned := strings.TrimSpace(name); cleaned != "" {
+			return cleaned
+		}
+	}
+	return ""
+}
+
 // resolveContactName looks a direct-chat JID up in the contact store, following
 // the LID -> phone-number mapping when the LID itself has no contact entry.
 func resolveContactName(ctx context.Context, client *whatsmeow.Client, jid types.JID) string {
@@ -48,13 +58,49 @@ func resolveContactName(ctx context.Context, client *whatsmeow.Client, jid types
 		if err != nil || !contact.Found {
 			continue
 		}
-		for _, name := range []string{contact.FullName, contact.FirstName, contact.BusinessName, contact.PushName} {
-			if name = strings.TrimSpace(name); name != "" {
-				return name
-			}
+		if name := contactDisplayName(contact); name != "" {
+			return name
 		}
 	}
 	return ""
+}
+
+// syncAddressBookContacts indexes all known phonebook contacts from whatsmeow_contacts
+// into contact_identities so saved contacts are immediately searchable even without prior chats.
+func syncAddressBookContacts(client *whatsmeow.Client, messageStore *MessageStore, logger waLog.Logger) int {
+	if client == nil || client.Store == nil || client.Store.Contacts == nil || messageStore == nil || messageStore.db == nil {
+		return 0
+	}
+	ctx := context.Background()
+	contacts, err := client.Store.Contacts.GetAllContacts(ctx)
+	if err != nil {
+		logger.Warnf("Failed to load phonebook contacts: %v", err)
+		return 0
+	}
+	indexed := 0
+	for jid, info := range contacts {
+		if jid.IsEmpty() || jid.Server == types.GroupServer || jid.Server == types.BroadcastServer || jid.Server == types.NewsletterServer {
+			continue
+		}
+		label := contactDisplayName(info)
+		if label == "" {
+			continue
+		}
+		canon := canonicalUserJID(ctx, client, jid, types.EmptyJID)
+		canonStr := normalizeNonADJIDString(canon)
+		rawStr := normalizeNonADJIDString(jid)
+		if canonStr == "" {
+			continue
+		}
+		if err := messageStore.upsertContactIdentity(canonStr, canonStr, classifyIdentityKind(canonStr), label); err == nil {
+			indexed++
+		}
+		if rawStr != "" && rawStr != canonStr {
+			_ = messageStore.upsertContactIdentity(canonStr, rawStr, classifyIdentityKind(rawStr), label)
+		}
+	}
+	_ = messageStore.recordBridgeEvent("address_book_synced", fmt.Sprintf("count=%d", indexed))
+	return indexed
 }
 
 // resolveUnnamedChats upgrades direct chats whose stored name is only a number.

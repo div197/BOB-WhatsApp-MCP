@@ -86,7 +86,7 @@ bob-whatsapp setup --client antigravity
 # Supported: antigravity, claude-code, claude-desktop, codex, gemini, cursor, windsurf, vscode, all
 ```
 
-Pass `--toolset core` (default, 28 tools), `--toolset progressive` (12 tools with lazy catalog discovery), `--toolset social` (90 tools), `--toolset orchestrator` (61 tools), or `--toolset full` (125 tools).
+Pass `--toolset core` (default, 30 tools), `--toolset progressive` (14 tools with lazy catalog discovery), `--toolset social` (92 tools), `--toolset orchestrator` (63 tools), or `--toolset full` (127 tools).
 
 - **Default Sidecar Mode (`--auto-bridge`)**: `setup` resolves the full binary path to `bob-whatsapp-mcp` (critical for macOS/Windows GUI apps whose Finder/Desktop `PATH` omits `~/.local/bin`). On startup, `bob-whatsapp-mcp` acquires an interprocess launch lock (`bridge.launch.lock`), ensures the staged bridge binary has execute + macOS ad-hoc signature intact, attaches to an already-running bridge or starts a loopback sidecar, and forwards live SSE events into MCP `subscriptions/listen`. Set `BOB_WHATSAPP_USE_UDS=1` on macOS/Linux to additionally enable `0600` Unix domain socket IPC + bridge-owned `/api/reads/*`.
 - **24/7 Background Service**: Run `bob-whatsapp service install` to install a native `launchd` agent (macOS), `systemd --user` service (Linux), or Task Scheduler job (Windows, battery-safe).

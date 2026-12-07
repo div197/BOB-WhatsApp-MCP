@@ -228,7 +228,7 @@ transmitted request alone is not success.
 
 ## Maintainer note
 
-This prompt routes agents to live schemas instead of freezing all 125
+This prompt routes agents to live schemas instead of freezing all 127
 signatures into prose. Update it when the safety model, retrieval contract,
 major capability boundaries, or worker protocol changes. Exact inventory stays
 authoritative in [TOOLS.md](TOOLS.md).

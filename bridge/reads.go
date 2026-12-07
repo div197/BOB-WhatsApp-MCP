@@ -221,6 +221,7 @@ func scanMessageRecord(rows *sql.Rows) (bridgeReadMessage, error) {
 	record := map[string]interface{}{
 		"timestamp":         tsISO,
 		"sender":            sender.String,
+		"sender_name":       nil,
 		"chat_name":         chatNameVal,
 		"content":           content.String,
 		"is_from_me":        isFromMe,
@@ -331,6 +332,53 @@ func fetchMessageContextFromDB(db *sql.DB, messageID, chatJID string, before, af
 	_ = afterRows.Close()
 
 	return target, beforeList, afterList, http.StatusOK, nil
+}
+
+func resolveSenderDisplayNames(db *sql.DB, records []map[string]interface{}) {
+	if db == nil || len(records) == 0 {
+		return
+	}
+	cache := make(map[string]string)
+	lookup := func(sender string) string {
+		trimmed := strings.TrimSpace(sender)
+		if trimmed == "" {
+			return ""
+		}
+		if cached, ok := cache[trimmed]; ok {
+			return cached
+		}
+		bare := strings.SplitN(trimmed, "@", 2)[0]
+		var found sql.NullString
+		_ = db.QueryRow(
+			`SELECT label FROM (
+				SELECT COALESCE(NULLIF(display_label, ''), '') AS label, 0 AS prio
+				FROM contact_identities
+				WHERE (canonical_jid IN (?, ?, ?) OR alias_jid IN (?, ?, ?))
+				  AND COALESCE(display_label, '') <> ''
+				UNION ALL
+				SELECT COALESCE(NULLIF(name, ''), '') AS label, 1 AS prio
+				FROM chats
+				WHERE jid IN (?, ?, ?)
+				  AND COALESCE(name, '') <> ''
+			)
+			ORDER BY prio ASC
+			LIMIT 1`,
+			trimmed, bare+"@s.whatsapp.net", bare+"@lid",
+			trimmed, bare+"@s.whatsapp.net", bare+"@lid",
+			trimmed, bare+"@s.whatsapp.net", bare+"@lid",
+		).Scan(&found)
+		cache[trimmed] = strings.TrimSpace(found.String)
+		return cache[trimmed]
+	}
+	for _, record := range records {
+		if record == nil {
+			continue
+		}
+		sender, _ := record["sender"].(string)
+		if resolved := lookup(sender); resolved != "" {
+			record["sender_name"] = resolved
+		}
+	}
 }
 
 func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *MessageStore) {
@@ -519,20 +567,26 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		query := strings.TrimSpace(r.URL.Query().Get("query"))
 		pattern := "%" + query + "%"
 		rows, err := messageStore.db.Query(
-			`SELECT jid, name FROM (
-				SELECT DISTINCT jid, name FROM chats
+			`SELECT jid, MAX(name) AS name FROM (
+				SELECT jid, COALESCE(name, '') AS name FROM chats
 				WHERE (LOWER(COALESCE(name, '')) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
 				  AND jid NOT LIKE '%@g.us'
-				UNION
-				SELECT DISTINCT c.jid, COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), c.jid) AS name
+				  AND jid <> 'status@broadcast'
+				  AND jid NOT LIKE '%@newsletter'
+				UNION ALL
+				SELECT ci.canonical_jid AS jid,
+				       COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), '') AS name
 				FROM contact_identities ci
-				JOIN chats c ON c.jid = ci.canonical_jid
-				WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) OR LOWER(ci.display_label) LIKE LOWER(?))
-				  AND c.jid NOT LIKE '%@g.us'
+				LEFT JOIN chats c ON c.jid = ci.canonical_jid
+				WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) OR LOWER(ci.canonical_jid) LIKE LOWER(?) OR LOWER(ci.display_label) LIKE LOWER(?))
+				  AND ci.canonical_jid NOT LIKE '%@g.us'
+				  AND ci.canonical_jid <> 'status@broadcast'
+				  AND ci.canonical_jid NOT LIKE '%@newsletter'
 			)
-			ORDER BY name, jid
+			GROUP BY jid
+			ORDER BY CASE WHEN name <> '' THEN 0 ELSE 1 END, LOWER(name), jid
 			LIMIT 50`,
-			pattern, pattern, pattern, pattern,
+			pattern, pattern, pattern, pattern, pattern,
 		)
 		if err != nil {
 			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
@@ -679,6 +733,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			for _, item := range baseList {
 				out = append(out, item.payload)
 			}
+			resolveSenderDisplayNames(messageStore.db, out)
 			writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "messages": out})
 			return
 		}
@@ -714,6 +769,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		for _, item := range expanded {
 			out = append(out, item.payload)
 		}
+		resolveSenderDisplayNames(messageStore.db, out)
 		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "messages": out})
 	})
 
@@ -744,6 +800,11 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		for _, a := range afterList {
 			afterOut = append(afterOut, a.payload)
 		}
+		allRecords := make([]map[string]interface{}, 0, 1+len(beforeOut)+len(afterOut))
+		allRecords = append(allRecords, target.payload)
+		allRecords = append(allRecords, beforeOut...)
+		allRecords = append(allRecords, afterOut...)
+		resolveSenderDisplayNames(messageStore.db, allRecords)
 		writeReadJSON(w, http.StatusOK, map[string]interface{}{
 			"success": true,
 			"message": target.payload,
@@ -1272,5 +1333,93 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			}
 		}
 		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "results": results})
+	})
+
+	mux.HandleFunc("/api/reads/pending-replies", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		sinceHours := parseReadIntParam(r, "since_hours", 72, 1, 8760)
+		limit := parseReadIntParam(r, "limit", 20, 1, 100)
+		includeGroups := parseReadBoolParam(r, "include_groups", true)
+		cutoff := time.Now().UTC().Add(-time.Duration(sinceHours) * time.Hour).Format(time.RFC3339Nano)
+
+		groupFilter := ""
+		if !includeGroups {
+			groupFilter = " AND c.jid NOT LIKE '%@g.us'"
+		}
+		rows, err := messageStore.db.Query(
+			`SELECT c.jid, COALESCE(c.name, ''), latest.id, latest.sender, COALESCE(latest.content, ''),
+			        latest.timestamp, COALESCE(latest.message_kind, ''), COALESCE(latest.media_type, ''),
+			        (
+			            SELECT COUNT(*) FROM messages prev
+			            WHERE prev.chat_jid = c.jid
+			              AND prev.deleted_at IS NULL
+			              AND prev.is_from_me = 0
+			              AND `+strings.ReplaceAll(messageTimestampJulianExpr, "messages.", "prev.")+` > COALESCE((
+			                  SELECT MAX(`+strings.ReplaceAll(messageTimestampJulianExpr, "messages.", "mine.")+`)
+			                  FROM messages mine
+			                  WHERE mine.chat_jid = c.jid AND mine.is_from_me = 1 AND mine.deleted_at IS NULL
+			              ), 0)
+			        ) AS unreplied_count
+			 FROM chats c
+			 JOIN messages latest ON c.jid = latest.chat_jid AND latest.rowid = (
+				SELECT candidate.rowid FROM messages candidate
+				WHERE candidate.chat_jid = c.jid AND candidate.deleted_at IS NULL
+				ORDER BY `+strings.ReplaceAll(messageTimestampJulianExpr, "messages.", "candidate.")+` DESC, candidate.rowid DESC
+				LIMIT 1
+			 )
+			 WHERE c.jid <> 'status@broadcast'
+			   AND c.jid NOT LIKE '%@newsletter'
+			   AND c.jid NOT LIKE '%@broadcast'
+			   AND latest.is_from_me = 0
+			   AND `+strings.ReplaceAll(messageTimestampJulianExpr, "messages.", "latest.")+` >= julianday(?)`+groupFilter+`
+			 ORDER BY `+strings.ReplaceAll(messageTimestampJulianExpr, "messages.", "latest.")+` DESC
+			 LIMIT ?`,
+			cutoff, limit,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		defer rows.Close()
+		items := make([]map[string]interface{}, 0)
+		now := time.Now().UTC()
+		for rows.Next() {
+			var cJID, cName, msgID, sender, content, kind, mediaType string
+			var tsRaw interface{}
+			var unreplied int
+			if scanErr := rows.Scan(&cJID, &cName, &msgID, &sender, &content, &tsRaw, &kind, &mediaType, &unreplied); scanErr != nil {
+				continue
+			}
+			tsISO := formatDBTimestamp(tsRaw)
+			hoursWaiting := 0.0
+			if parsed, pErr := time.Parse(time.RFC3339Nano, tsISO); pErr == nil {
+				hoursWaiting = math.Round(now.Sub(parsed).Hours()*10) / 10
+			}
+			items = append(items, map[string]interface{}{
+				"chat_jid":          cJID,
+				"chat_name":         cName,
+				"is_group":          strings.HasSuffix(cJID, "@g.us"),
+				"latest_message_id": msgID,
+				"sender":            sender,
+				"sender_name":       nil,
+				"latest_content":    content,
+				"message_kind":      kind,
+				"media_type":        mediaType,
+				"timestamp":         tsISO,
+				"hours_waiting":     hoursWaiting,
+				"unreplied_count":   unreplied,
+			})
+		}
+		resolveSenderDisplayNames(messageStore.db, items)
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{
+			"success":           true,
+			"untrusted_content": true,
+			"count":             len(items),
+			"since_hours":       sinceHours,
+			"pending":           items,
+		})
 	})
 }

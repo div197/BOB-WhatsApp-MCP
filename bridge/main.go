@@ -60,7 +60,35 @@ type MessageSemantics struct {
 	ForwardingScore uint32
 }
 
+func unwrapWhatsAppMessage(msg *waProto.Message) (inner *waProto.Message, isEphemeral, isViewOnce bool) {
+	current := msg
+	for depth := 0; depth < 6 && current != nil; depth++ {
+		switch {
+		case current.GetEphemeralMessage() != nil && current.GetEphemeralMessage().GetMessage() != nil:
+			isEphemeral = true
+			current = current.GetEphemeralMessage().GetMessage()
+		case current.GetViewOnceMessage() != nil && current.GetViewOnceMessage().GetMessage() != nil:
+			isViewOnce = true
+			current = current.GetViewOnceMessage().GetMessage()
+		case current.GetViewOnceMessageV2() != nil && current.GetViewOnceMessageV2().GetMessage() != nil:
+			isViewOnce = true
+			current = current.GetViewOnceMessageV2().GetMessage()
+		case current.GetViewOnceMessageV2Extension() != nil && current.GetViewOnceMessageV2Extension().GetMessage() != nil:
+			isViewOnce = true
+			current = current.GetViewOnceMessageV2Extension().GetMessage()
+		case current.GetDocumentWithCaptionMessage() != nil && current.GetDocumentWithCaptionMessage().GetMessage() != nil:
+			current = current.GetDocumentWithCaptionMessage().GetMessage()
+		case current.GetLottieStickerMessage() != nil && current.GetLottieStickerMessage().GetMessage() != nil:
+			current = current.GetLottieStickerMessage().GetMessage()
+		default:
+			return current, isEphemeral, isViewOnce
+		}
+	}
+	return current, isEphemeral, isViewOnce
+}
+
 func messageContextInfo(msg *waProto.Message) *waProto.ContextInfo {
+	msg, _, _ = unwrapWhatsAppMessage(msg)
 	if msg == nil {
 		return nil
 	}
@@ -91,11 +119,18 @@ func extractMessageSemantics(msg *waProto.Message) MessageSemantics {
 	if msg == nil {
 		return MessageSemantics{}
 	}
+	unwrapped, isEphemeral, isViewOnce := unwrapWhatsAppMessage(msg)
+	msg = unwrapped
+	if msg == nil {
+		return MessageSemantics{}
+	}
 	if edited := msg.GetEditedMessage(); edited != nil && edited.GetMessage() != nil {
-		return extractMessageSemantics(edited.GetMessage())
+		inner := extractMessageSemantics(edited.GetMessage())
+		return inner
 	}
 	if protocol := msg.GetProtocolMessage(); protocol != nil && protocol.GetEditedMessage() != nil {
-		return extractMessageSemantics(protocol.GetEditedMessage())
+		inner := extractMessageSemantics(protocol.GetEditedMessage())
+		return inner
 	}
 	semantics := MessageSemantics{PayloadJSON: "{}"}
 	payload := map[string]interface{}{}
@@ -130,7 +165,12 @@ func extractMessageSemantics(msg *waProto.Message) MessageSemantics {
 		semantics.SearchText = strings.TrimSpace(location.GetName() + " " + location.GetAddress())
 		payload = map[string]interface{}{"latitude": location.GetDegreesLatitude(), "longitude": location.GetDegreesLongitude(), "name": location.GetName(), "address": location.GetAddress()}
 	case msg.GetEventMessage() != nil:
-		return extractEventMessageSemantics(msg.GetEventMessage())
+		semantics = extractEventMessageSemantics(msg.GetEventMessage())
+		if isEphemeral || isViewOnce {
+			_ = json.Unmarshal([]byte(semantics.PayloadJSON), &payload)
+		} else {
+			return semantics
+		}
 	case msg.GetStickerMessage() != nil:
 		sticker := msg.GetStickerMessage()
 		semantics.Kind = "sticker"
@@ -146,6 +186,12 @@ func extractMessageSemantics(msg *waProto.Message) MessageSemantics {
 		semantics.Kind = "document"
 	case msg.GetExtendedTextMessage() != nil || msg.GetConversation() != "":
 		semantics.Kind = "text"
+	}
+	if isEphemeral {
+		payload["ephemeral"] = true
+	}
+	if isViewOnce {
+		payload["view_once"] = true
 	}
 	if contextInfo := messageContextInfo(msg); contextInfo != nil {
 		semantics.QuotedMessageID = contextInfo.GetStanzaID()
@@ -1272,6 +1318,7 @@ func (store *MessageStore) GetChats() (map[string]time.Time, error) {
 
 // Extract text content from a message
 func extractTextContent(msg *waProto.Message) string {
+	msg, _, _ = unwrapWhatsAppMessage(msg)
 	if msg == nil {
 		return ""
 	}
@@ -1920,6 +1967,26 @@ func describeOutboundMedia(path string) (outboundMediaDescriptor, error) {
 		descriptor.MediaType, descriptor.MIMEType = whatsmeow.MediaVideo, "video/avi"
 	case ".mov":
 		descriptor.MediaType, descriptor.MIMEType = whatsmeow.MediaVideo, "video/quicktime"
+	case ".mkv":
+		descriptor.MediaType, descriptor.MIMEType = whatsmeow.MediaVideo, "video/x-matroska"
+	case ".m4v":
+		descriptor.MediaType, descriptor.MIMEType = whatsmeow.MediaVideo, "video/mp4"
+	case ".heic":
+		descriptor.MIMEType = "image/heic"
+	case ".heif":
+		descriptor.MIMEType = "image/heif"
+	case ".mp3":
+		descriptor.MIMEType = "audio/mpeg"
+	case ".wav":
+		descriptor.MIMEType = "audio/wav"
+	case ".m4a":
+		descriptor.MIMEType = "audio/mp4"
+	case ".aac":
+		descriptor.MIMEType = "audio/aac"
+	case ".md":
+		descriptor.MIMEType = "text/markdown"
+	case ".yml", ".yaml":
+		descriptor.MIMEType = "text/yaml"
 	case ".pdf":
 		descriptor.MIMEType = "application/pdf"
 	case ".txt":
@@ -1988,38 +2055,42 @@ func readMutationFile(path string, maxBytes int64) ([]byte, string, error) {
 	return data, hex.EncodeToString(digest[:]), nil
 }
 
+func parseOutboundRecipientJID(recipient string) (types.JID, error) {
+	trimmed := strings.TrimSpace(recipient)
+	if trimmed == "" {
+		return types.EmptyJID, errors.New("recipient is required")
+	}
+	if strings.Contains(trimmed, "@") {
+		parsed, err := types.ParseJID(trimmed)
+		if err != nil {
+			return types.EmptyJID, fmt.Errorf("error parsing JID: %w", err)
+		}
+		return parsed, nil
+	}
+	normalized, err := normalizePairingPhone(trimmed)
+	if err != nil {
+		return types.EmptyJID, err
+	}
+	return types.JID{User: normalized, Server: types.DefaultUserServer}, nil
+}
+
 // sendWhatsAppMessage returns the exact payload and acknowledgement needed to
 // persist the accepted outbound message without reconstructing it later.
 func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message string, mediaPath string, mediaData []byte, messageID types.MessageID) (*outboundSendResult, error) {
 	if !client.IsConnected() {
 		logger := waLog.Stdout("SendMsg", "INFO", true)
 		logger.Infof("Client not connected, attempting reconnect...")
-		err := client.Connect()
-		time.Sleep(1 * time.Second)
-		if err != nil && !client.IsConnected() {
+		if err := client.Connect(); err != nil && !client.IsConnected() {
 			return nil, fmt.Errorf("not connected to WhatsApp: %w", err)
+		}
+		if !client.WaitForConnection(5*time.Second) && !client.IsConnected() {
+			return nil, errors.New("not connected to WhatsApp after reconnect attempt")
 		}
 	}
 
-	// Create JID for recipient
-	var recipientJID types.JID
-	var err error
-
-	// Check if recipient is a JID
-	isJID := strings.Contains(recipient, "@")
-
-	if isJID {
-		// Parse the JID string
-		recipientJID, err = types.ParseJID(recipient)
-		if err != nil {
-			return nil, fmt.Errorf("error parsing JID: %w", err)
-		}
-	} else {
-		// Create JID from phone number
-		recipientJID = types.JID{
-			User:   recipient,
-			Server: "s.whatsapp.net", // For personal chats
-		}
+	recipientJID, err := parseOutboundRecipientJID(recipient)
+	if err != nil {
+		return nil, err
 	}
 
 	msg := &waProto.Message{}
@@ -2117,6 +2188,7 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 
 // Extract media info from a message
 func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, url string, mediaKey []byte, fileSHA256 []byte, fileEncSHA256 []byte, fileLength uint64) {
+	msg, _, _ = unwrapWhatsAppMessage(msg)
 	if msg == nil {
 		return "", "", "", nil, nil, nil, 0
 	}
@@ -4416,10 +4488,40 @@ func runBridge() int {
 			_ = messageStore.recordBridgeEvent("offline_sync_completed", fmt.Sprintf("count=%d", v.Count))
 			gapFillOnce.Do(func() {
 				go func() {
+					syncAddressBookContacts(client, messageStore, logger)
 					resolveUnnamedChats(client, messageStore, logger)
 					requestGapFill(client, messageStore, logger, gapFillMaxRequests)
 				}()
 			})
+
+		case *events.Contact:
+			if v.Action != nil && !v.JID.IsEmpty() {
+				canon := canonicalUserJID(context.Background(), client, v.JID, types.EmptyJID)
+				name := strings.TrimSpace(v.Action.GetFullName())
+				if name == "" {
+					name = strings.TrimSpace(v.Action.GetFirstName())
+				}
+				if name != "" {
+					canonStr := normalizeNonADJIDString(canon)
+					rawStr := normalizeNonADJIDString(v.JID)
+					_ = messageStore.upsertContactIdentity(canonStr, canonStr, classifyIdentityKind(canonStr), name)
+					if rawStr != "" && rawStr != canonStr {
+						_ = messageStore.upsertContactIdentity(canonStr, rawStr, classifyIdentityKind(rawStr), name)
+					}
+					_, _ = messageStore.db.Exec(`UPDATE chats SET name = ? WHERE jid = ?`, name, canonStr)
+				}
+			}
+
+		case *events.PushName:
+			if !v.JID.IsEmpty() && strings.TrimSpace(v.NewPushName) != "" {
+				canon := canonicalUserJID(context.Background(), client, v.JID, v.JIDAlt)
+				canonStr := normalizeNonADJIDString(canon)
+				rawStr := normalizeNonADJIDString(v.JID)
+				_ = messageStore.upsertContactIdentity(canonStr, canonStr, classifyIdentityKind(canonStr), v.NewPushName)
+				if rawStr != "" && rawStr != canonStr {
+					_ = messageStore.upsertContactIdentity(canonStr, rawStr, classifyIdentityKind(rawStr), v.NewPushName)
+				}
+			}
 
 		case *events.StreamReplaced:
 			logger.Warnf("WhatsApp session replaced by another process")

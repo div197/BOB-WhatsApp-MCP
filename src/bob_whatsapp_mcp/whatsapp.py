@@ -1,11 +1,16 @@
+import base64
+import hashlib
+import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Optional, List, Tuple, Any, Dict
 import os
 import requests
 import json
 import sys
+import zlib
 
 from bob_whatsapp_mcp import audio
 from bob_whatsapp_mcp.paths import default_state_dir, sqlite_ro_uri
@@ -384,6 +389,7 @@ class Message:
     is_from_me: bool
     chat_jid: str
     id: str
+    sender_name: Optional[str] = None
     chat_name: Optional[str] = None
     media_type: Optional[str] = None
     message_kind: Optional[str] = None
@@ -439,6 +445,7 @@ def _message_from_dict(item: Dict[str, Any]) -> Message:
     return Message(
         timestamp=parsed_ts,
         sender=str(item.get("sender") or ""),
+        sender_name=item.get("sender_name"),
         chat_name=item.get("chat_name"),
         content=str(item.get("content") or ""),
         is_from_me=bool(item.get("is_from_me")),
@@ -479,6 +486,47 @@ def _timestamp_order(value: datetime) -> float:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.timestamp()
+
+
+def _attach_sender_names(conn: sqlite3.Connection, messages: List[Message]) -> None:
+    """Populate human sender_name on messages using contact_identities and chats."""
+    if not messages:
+        return
+    has_identities = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_identities'"
+    ).fetchone() is not None
+    cache: Dict[str, Optional[str]] = {}
+    for msg in messages:
+        if msg.sender_name or not msg.sender:
+            continue
+        raw_sender = msg.sender.strip()
+        if raw_sender in cache:
+            msg.sender_name = cache[raw_sender]
+            continue
+        bare = raw_sender.split("@", 1)[0]
+        candidates = (raw_sender, f"{bare}@s.whatsapp.net", f"{bare}@lid")
+        label: Optional[str] = None
+        if has_identities:
+            row = conn.execute(
+                """SELECT display_label FROM contact_identities
+                WHERE (canonical_jid IN (?, ?, ?) OR alias_jid IN (?, ?, ?))
+                  AND COALESCE(display_label, '') <> ''
+                LIMIT 1""",
+                (*candidates, *candidates),
+            ).fetchone()
+            if row and row[0]:
+                label = str(row[0]).strip()
+        if not label:
+            crow = conn.execute(
+                """SELECT name FROM chats
+                WHERE jid IN (?, ?, ?) AND COALESCE(name, '') <> ''
+                LIMIT 1""",
+                candidates,
+            ).fetchone()
+            if crow and crow[0]:
+                label = str(crow[0]).strip()
+        cache[raw_sender] = label
+        msg.sender_name = label
 
 
 def _semantic_select(connection: sqlite3.Connection, table: str = "messages") -> str:
@@ -656,8 +704,10 @@ def list_messages(
             messages_with_context.sort(
                 key=lambda item: (_timestamp_order(item.timestamp), item.id, item.chat_jid), reverse=True
             )
+            _attach_sender_names(conn, messages_with_context)
             return messages_with_context
             
+        _attach_sender_names(conn, result)
         return result
         
     except sqlite3.Error as e:
@@ -782,6 +832,7 @@ def get_message_context(
                 **_message_semantics(msg, 8),
             ))
         
+        _attach_sender_names(conn, [target_message, *before_messages, *after_messages])
         return MessageContext(
             message=target_message,
             before=before_messages,
@@ -909,20 +960,26 @@ def search_contacts(query: str) -> List[Contact]:
         ).fetchone() is not None
         if has_identities:
             cursor.execute("""
-                SELECT jid, name FROM (
-                    SELECT DISTINCT jid, name FROM chats
+                SELECT jid, MAX(name) AS name FROM (
+                    SELECT jid, COALESCE(name, '') AS name FROM chats
                     WHERE (LOWER(COALESCE(name, '')) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
                       AND jid NOT LIKE '%@g.us'
-                    UNION
-                    SELECT DISTINCT c.jid, COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), c.jid) AS name
+                      AND jid <> 'status@broadcast'
+                      AND jid NOT LIKE '%@newsletter'
+                    UNION ALL
+                    SELECT ci.canonical_jid AS jid,
+                           COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), '') AS name
                     FROM contact_identities ci
-                    JOIN chats c ON c.jid = ci.canonical_jid
-                    WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) OR LOWER(ci.display_label) LIKE LOWER(?))
-                      AND c.jid NOT LIKE '%@g.us'
+                    LEFT JOIN chats c ON c.jid = ci.canonical_jid
+                    WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) OR LOWER(ci.canonical_jid) LIKE LOWER(?) OR LOWER(ci.display_label) LIKE LOWER(?))
+                      AND ci.canonical_jid NOT LIKE '%@g.us'
+                      AND ci.canonical_jid <> 'status@broadcast'
+                      AND ci.canonical_jid NOT LIKE '%@newsletter'
                 )
-                ORDER BY name, jid
+                GROUP BY jid
+                ORDER BY CASE WHEN name <> '' THEN 0 ELSE 1 END, LOWER(name), jid
                 LIMIT 50
-            """, (search_pattern, search_pattern, search_pattern, search_pattern))
+            """, (search_pattern, search_pattern, search_pattern, search_pattern, search_pattern))
         else:
             cursor.execute("""
                 SELECT DISTINCT 
@@ -1050,19 +1107,19 @@ def get_last_interaction(jid: str) -> Optional[Message]:
         if not msg_data:
             return None
             
-        message = Message(
-            timestamp=datetime.fromisoformat(msg_data[0]),
-            sender=msg_data[1],
-            chat_name=msg_data[2],
-            content=msg_data[3],
-            is_from_me=msg_data[4],
-            chat_jid=msg_data[5],
-            id=msg_data[6],
-            media_type=msg_data[7],
-            **_message_semantics(msg_data, 8),
-        )
-        
-        return message
+            message = Message(
+                timestamp=datetime.fromisoformat(msg_data[0]),
+                sender=msg_data[1],
+                chat_name=msg_data[2],
+                content=msg_data[3],
+                is_from_me=msg_data[4],
+                chat_jid=msg_data[5],
+                id=msg_data[6],
+                media_type=msg_data[7],
+                **_message_semantics(msg_data, 8),
+            )
+            _attach_sender_names(conn, [message])
+            return message
         
     except sqlite3.Error as e:
         _diagnostic(f"Database error: {e}")
@@ -1504,17 +1561,28 @@ def reject_incoming_call(call_id: str, caller_jid: str, operation_id: str) -> Di
         {"call_id": call_id, "caller_jid": caller_jid, "idempotency_key": operation_id},
     )
 
-def send_file(recipient: str, media_path: str, idempotency_key: str) -> Tuple[bool, str, str, str]:
+def send_file(
+    recipient: str,
+    media_path: str,
+    idempotency_key: str,
+    caption: str = "",
+) -> Tuple[bool, str, str, str]:
     if not recipient:
         return False, "Recipient must be provided", "failed", ""
     if not media_path:
         return False, "Media path must be provided", "failed", ""
-    if not os.path.isfile(media_path):
+    expanded_path = os.path.expanduser(media_path)
+    if not os.path.isfile(expanded_path):
         return False, f"Media file not found: {media_path}", "failed", ""
-    return _send_bridge_payload(
-        {"recipient": recipient, "media_path": media_path, "idempotency_key": idempotency_key},
-        60,
-    )
+    payload: Dict[str, Any] = {
+        "recipient": recipient,
+        "media_path": expanded_path,
+        "idempotency_key": idempotency_key,
+    }
+    if caption.strip():
+        payload["message"] = caption
+    return _send_bridge_payload(payload, 60)
+
 
 def send_audio_message(recipient: str, media_path: str, idempotency_key: str) -> Tuple[bool, str, str, str]:
     converted_path: Optional[str] = None
@@ -1526,6 +1594,7 @@ def send_audio_message(recipient: str, media_path: str, idempotency_key: str) ->
         if not media_path:
             return False, "Media path must be provided", "failed", ""
         
+        media_path = os.path.expanduser(media_path)
         if not os.path.isfile(media_path):
             return False, f"Media file not found: {media_path}", "failed", ""
 
@@ -1937,4 +2006,233 @@ def resolve_contact_identity(identifier: str) -> Dict[str, Any]:
             }
     except sqlite3.Error as error:
         return {"success": False, "message": f"Failed to resolve contact identity: {error}"}
+
+
+def get_pending_replies(
+    since_hours: int = 72,
+    include_groups: bool = True,
+    limit: int = 20,
+) -> Dict[str, Any]:
+    """Return active DMs and optional groups where the newest non-deleted message is inbound."""
+    since_hours = max(1, min(since_hours, 8760))
+    limit = max(1, min(limit, 100))
+    status_code, bridge_data = _try_bridge_read(
+        "pending-replies",
+        {
+            "since_hours": since_hours,
+            "include_groups": "true" if include_groups else "false",
+            "limit": limit,
+        },
+    )
+    if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
+        return bridge_data
+
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=since_hours)).isoformat()
+    try:
+        with _connect_db() as conn:
+            msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+            deleted_filter = "AND deleted_at IS NULL" if "deleted_at" in msg_cols else ""
+            cand_deleted = "AND candidate.deleted_at IS NULL" if "deleted_at" in msg_cols else ""
+            kind_col = "COALESCE(latest.message_kind, '')" if "message_kind" in msg_cols else "''"
+            group_clause = "" if include_groups else "AND c.jid NOT LIKE '%@g.us'"
+            rows = conn.execute(
+                f"""
+                SELECT c.jid, COALESCE(c.name, ''), latest.id, latest.sender, COALESCE(latest.content, ''),
+                       latest.timestamp, {kind_col}, COALESCE(latest.media_type, ''),
+                       (
+                           SELECT COUNT(*) FROM messages prev
+                           WHERE prev.chat_jid = c.jid
+                             {deleted_filter.replace('deleted_at', 'prev.deleted_at')}
+                             AND prev.is_from_me = 0
+                             AND COALESCE(julianday(prev.timestamp), julianday(substr(prev.timestamp, 1, 19))) > COALESCE((
+                                 SELECT MAX(COALESCE(julianday(mine.timestamp), julianday(substr(mine.timestamp, 1, 19))))
+                                 FROM messages mine
+                                 WHERE mine.chat_jid = c.jid AND mine.is_from_me = 1 {deleted_filter.replace('deleted_at', 'mine.deleted_at')}
+                             ), 0)
+                       ) AS unreplied_count
+                FROM chats c
+                JOIN messages latest ON c.jid = latest.chat_jid AND latest.rowid = (
+                    SELECT candidate.rowid FROM messages candidate
+                    WHERE candidate.chat_jid = c.jid {cand_deleted}
+                    ORDER BY COALESCE(julianday(candidate.timestamp), julianday(substr(candidate.timestamp, 1, 19))) DESC, candidate.rowid DESC
+                    LIMIT 1
+                )
+                WHERE c.jid <> 'status@broadcast'
+                  AND c.jid NOT LIKE '%@newsletter'
+                  AND c.jid NOT LIKE '%@broadcast'
+                  AND latest.is_from_me = 0
+                  AND COALESCE(julianday(latest.timestamp), julianday(substr(latest.timestamp, 1, 19))) >= julianday(?)
+                  {group_clause}
+                ORDER BY COALESCE(julianday(latest.timestamp), julianday(substr(latest.timestamp, 1, 19))) DESC
+                LIMIT ?
+                """,
+                (cutoff, limit),
+            ).fetchall()
+
+            now = datetime.now(timezone.utc)
+            items: List[Dict[str, Any]] = []
+            dummy_msgs: List[Message] = []
+            for row in rows:
+                parsed = _parse_iso_dt(row[5])
+                if parsed is not None and parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                hours_wait = round((now - parsed).total_seconds() / 3600.0, 1) if parsed else 0.0
+                items.append(
+                    {
+                        "chat_jid": str(row[0]),
+                        "chat_name": str(row[1]),
+                        "is_group": str(row[0]).endswith("@g.us"),
+                        "latest_message_id": str(row[2]),
+                        "sender": str(row[3]),
+                        "sender_name": None,
+                        "latest_content": str(row[4]),
+                        "message_kind": str(row[6]),
+                        "media_type": str(row[7]),
+                        "timestamp": parsed.isoformat() if parsed else str(row[5]),
+                        "hours_waiting": hours_wait,
+                        "unreplied_count": int(row[8] or 1),
+                    }
+                )
+                dummy_msgs.append(
+                    Message(
+                        timestamp=parsed or now,
+                        sender=str(row[3]),
+                        content="",
+                        is_from_me=False,
+                        chat_jid=str(row[0]),
+                        id=str(row[2]),
+                    )
+                )
+            _attach_sender_names(conn, dummy_msgs)
+            for idx, msg_obj in enumerate(dummy_msgs):
+                items[idx]["sender_name"] = msg_obj.sender_name
+
+            return {
+                "success": True,
+                "untrusted_content": True,
+                "count": len(items),
+                "since_hours": since_hours,
+                "pending": items,
+            }
+    except sqlite3.Error as error:
+        return {"success": False, "message": f"Failed to inspect pending replies: {error}"}
+
+
+def _extract_pdf_text_preview(raw: bytes, max_chars: int) -> str:
+    """Best-effort pure-stdlib text extraction for uncompressed or FlateDecode PDF streams."""
+    chunks: List[str] = []
+    for stream_match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, re.DOTALL):
+        stream_data = stream_match.group(1)
+        for decoder in (lambda b: zlib.decompress(b), lambda b: b):
+            try:
+                decoded = decoder(stream_data)
+                break
+            except zlib.error:
+                decoded = b""
+        if not decoded or b"Tj" not in decoded and b"TJ" not in decoded:
+            continue
+        text_tokens = re.findall(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", decoded)
+        if not text_tokens:
+            for arr in re.findall(rb"\[(.*?)\]\s*TJ", decoded, re.DOTALL):
+                text_tokens.extend(re.findall(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", arr))
+        for tok in text_tokens:
+            piece = tok.replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\").decode("latin-1", errors="ignore")
+            if piece.strip():
+                chunks.append(piece)
+        if sum(len(c) for c in chunks) >= max_chars:
+            break
+    joined = " ".join(" ".join(chunks).split())
+    return joined[:max_chars]
+
+
+def _resolve_store_media_file(chat_jid: str, message_id: str, db_filename: str, media_type: str) -> Optional[Path]:
+    """Confine downloaded attachment resolution strictly within `<store_dir>/media/<chat_hash>/`."""
+    store_dir = Path(MESSAGES_DB_PATH).expanduser().resolve().parent
+    media_root = (store_dir / "media").resolve()
+    chat_hash = hashlib.sha256(chat_jid.encode("utf-8")).hexdigest()[:16]
+    msg_hash = hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
+    chat_dir = (media_root / chat_hash).resolve()
+    if not chat_dir.is_relative_to(media_root) or not chat_dir.is_dir():
+        return None
+    ext_map = {"image": ".jpg", "video": ".mp4", "audio": ".ogg"}
+    base_name = Path((db_filename or "").strip()).name
+    ext = Path(base_name).suffix if base_name and base_name not in {".", ".."} else ext_map.get(media_type or "", "")
+    exact = (chat_dir / f"media-{msg_hash}{ext}").resolve()
+    if exact.is_file() and exact.is_relative_to(media_root):
+        return exact
+    for candidate in sorted(chat_dir.glob(f"media-{msg_hash}*")):
+        resolved = candidate.resolve()
+        if resolved.is_file() and resolved.is_relative_to(media_root):
+            return resolved
+    return None
+
+
+def read_downloaded_media(
+    message_id: str,
+    chat_jid: str,
+    max_chars: int = 8000,
+    include_image_base64: bool = False,
+) -> Dict[str, Any]:
+    """Safely inspect a previously downloaded attachment confined inside the bridge media store."""
+    if not message_id.strip() or not chat_jid.strip():
+        return {"success": False, "message": "message_id and chat_jid are required"}
+    max_chars = max(200, min(max_chars, 32000))
+    try:
+        with _connect_db() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(media_type, ''), COALESCE(filename, '') FROM messages WHERE id = ? AND chat_jid = ? LIMIT 1",
+                (message_id, chat_jid),
+            ).fetchone()
+            if not row:
+                return {"success": False, "message": "Message not found in local store"}
+            media_type, db_filename = str(row[0]), str(row[1])
+    except sqlite3.Error as error:
+        return {"success": False, "message": f"Failed to inspect message metadata: {error}"}
+
+    file_path = _resolve_store_media_file(chat_jid, message_id, db_filename, media_type)
+    if file_path is None:
+        return {
+            "success": False,
+            "action_required": "download_media",
+            "message": "Downloaded media file not found on disk. Call `download_media` first.",
+        }
+
+    ext = file_path.suffix.lower()
+    raw_bytes = file_path.read_bytes()
+    result: Dict[str, Any] = {
+        "success": True,
+        "untrusted_content": True,
+        "message_id": message_id,
+        "chat_jid": chat_jid,
+        "media_type": media_type,
+        "filename": db_filename or file_path.name,
+        "file_path": str(file_path),
+        "extension": ext,
+        "size_bytes": len(raw_bytes),
+    }
+    text_exts = {".txt", ".csv", ".tsv", ".json", ".md", ".log", ".vcf", ".yaml", ".yml", ".xml"}
+    image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+    if ext in text_exts:
+        decoded = raw_bytes[: max_chars * 4].decode("utf-8", errors="replace")
+        result["kind"] = "text"
+        result["text"] = decoded[:max_chars]
+        result["truncated"] = len(decoded) > max_chars
+    elif ext == ".pdf":
+        extracted = _extract_pdf_text_preview(raw_bytes[: 4 * 1024 * 1024], max_chars)
+        result["kind"] = "pdf"
+        result["text"] = extracted
+        if not extracted:
+            result["note"] = "No selectable text extracted (PDF may be scanned imagery or use compressed object streams)."
+    elif ext in image_exts:
+        result["kind"] = "image"
+        if include_image_base64:
+            if len(raw_bytes) <= 2 * 1024 * 1024:
+                result["image_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+            else:
+                result["note"] = "Image exceeds 2 MB inline base64 cap; read via file_path."
+    else:
+        result["kind"] = "binary"
+        result["note"] = "Binary/media attachment ready at file_path."
+    return result
+
 

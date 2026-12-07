@@ -11,9 +11,11 @@ import (
 	"time"
 
 	"go.mau.fi/whatsmeow"
+	waProto "go.mau.fi/whatsmeow/binary/proto"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
 	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestBridgeCLIAndUDSFlags(t *testing.T) {
@@ -277,5 +279,111 @@ func TestBridgeReadAPIEndpointsAndUDS(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || udsHealth["success"] != true {
 			t.Fatalf("UDS /api/reads/health failed (%d): %#v", resp.StatusCode, udsHealth)
 		}
+	}
+
+	// Phonebook contact without an active chat row must still be searchable via contact_identities.
+	if err := ms.upsertContactIdentity("15557778888@s.whatsapp.net", "15557778888@s.whatsapp.net", "pn", "Dr. Kavita Rao"); err != nil {
+		t.Fatalf("upsertContactIdentity phonebook failed: %v", err)
+	}
+	resp, phonebookHits := doGet(tcpClient, baseTCP, "/api/reads/contacts/search?query=Kavita")
+	if resp.StatusCode != http.StatusOK || len(phonebookHits["contacts"].([]interface{})) == 0 {
+		t.Fatalf("expected phonebook-only contact search hit for Kavita, got %#v", phonebookHits)
+	}
+
+	// Messages should carry resolved sender_name alongside raw sender digits.
+	firstMsg := msgs["messages"].([]interface{})[0].(map[string]interface{})
+	if firstMsg["sender_name"] != "Aarav Patel" {
+		t.Fatalf("expected resolved sender_name='Aarav Patel', got %#v", firstMsg["sender_name"])
+	}
+
+	// Pending replies should return recent inbound DMs while ignoring status@broadcast.
+	recentInbound := time.Now().UTC().Add(-30 * time.Minute)
+	if err := ms.StoreChat("status@broadcast", "Status Broadcast", recentInbound); err != nil {
+		t.Fatalf("StoreChat status broadcast failed: %v", err)
+	}
+	if err := ms.StoreMessage("status-1", "status@broadcast", "15550009999", "Status post", recentInbound, false, "", "", "", nil, nil, nil, 0, MessageSemantics{Kind: "text"}, false); err != nil {
+		t.Fatalf("StoreMessage status failed: %v", err)
+	}
+	if err := ms.StoreMessage("recent-in-1", chatJID, "15550009999", "Can we call now?", recentInbound, false, "", "", "", nil, nil, nil, 0, MessageSemantics{Kind: "text"}, false); err != nil {
+		t.Fatalf("StoreMessage recent inbound failed: %v", err)
+	}
+	resp, pendingResp := doGet(tcpClient, baseTCP, "/api/reads/pending-replies?since_hours=24")
+	if resp.StatusCode != http.StatusOK || int(pendingResp["count"].(float64)) != 1 {
+		t.Fatalf("expected 1 pending reply excluding status@broadcast, got %#v", pendingResp)
+	}
+	pendingItem := pendingResp["pending"].([]interface{})[0].(map[string]interface{})
+	if pendingItem["chat_jid"] != chatJID || pendingItem["sender_name"] != "Aarav Patel" {
+		t.Fatalf("unexpected pending-replies item: %#v", pendingItem)
+	}
+}
+
+func TestEphemeralViewOnceAndMediaHelpers(t *testing.T) {
+	ephemeralReply := &waProto.Message{
+		EphemeralMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				ExtendedTextMessage: &waProto.ExtendedTextMessage{
+					Text: proto.String("Disappearing hello"),
+					ContextInfo: &waProto.ContextInfo{
+						StanzaID: proto.String("orig-1"),
+					},
+				},
+			},
+		},
+	}
+	if txt := extractTextContent(ephemeralReply); txt != "Disappearing hello" {
+		t.Fatalf("expected unwrapped ephemeral text, got %q", txt)
+	}
+	sem := extractMessageSemantics(ephemeralReply)
+	if sem.Kind != "reply" || sem.QuotedMessageID != "orig-1" || sem.PayloadJSON == "{}" {
+		t.Fatalf("unexpected ephemeral reply semantics: %+v", sem)
+	}
+
+	viewOnceImg := &waProto.Message{
+		ViewOnceMessageV2: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				ImageMessage: &waProto.ImageMessage{
+					Caption:    proto.String("One-time photo"),
+					Mimetype:   proto.String("image/jpeg"),
+					FileLength: proto.Uint64(1234),
+				},
+			},
+		},
+	}
+	if mType, _, _, _, _, _, mLen := extractMediaInfo(viewOnceImg); mType != "image" || mLen != 1234 {
+		t.Fatalf("expected view-once image extraction, got type=%q len=%d", mType, mLen)
+	}
+	if txt := extractTextContent(viewOnceImg); txt != "One-time photo" {
+		t.Fatalf("expected view-once caption, got %q", txt)
+	}
+
+	docCaption := &waProto.Message{
+		DocumentWithCaptionMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				DocumentMessage: &waProto.DocumentMessage{
+					FileName:   proto.String("receipt.pdf"),
+					Caption:    proto.String("March bill"),
+					FileLength: proto.Uint64(420),
+				},
+			},
+		},
+	}
+	if mType, fname, _, _, _, _, _ := extractMediaInfo(docCaption); mType != "document" || fname != "receipt.pdf" {
+		t.Fatalf("expected documentWithCaption extraction, got type=%q fname=%q", mType, fname)
+	}
+	if txt := extractTextContent(docCaption); txt != "March bill" {
+		t.Fatalf("expected documentWithCaption text, got %q", txt)
+	}
+
+	jid, err := parseOutboundRecipientJID("+91 98765-43210")
+	if err != nil || jid.String() != "919876543210@s.whatsapp.net" {
+		t.Fatalf("unexpected formatted recipient JID: %v err=%v", jid, err)
+	}
+	heicDesc, err := describeOutboundMedia("/tmp/photo.heic")
+	if err != nil || heicDesc.MIMEType != "image/heic" {
+		t.Fatalf("unexpected HEIC descriptor: %+v err=%v", heicDesc, err)
+	}
+	mkvDesc, err := describeOutboundMedia("/tmp/clip.mkv")
+	if err != nil || mkvDesc.MIMEType != "video/x-matroska" {
+		t.Fatalf("unexpected MKV descriptor: %+v err=%v", mkvDesc, err)
 	}
 }

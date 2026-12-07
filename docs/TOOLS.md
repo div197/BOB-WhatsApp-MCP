@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The full server profile exposes 125 tools (`core` 28, `progressive` 12 lazy-discovery, `social` 90, `orchestrator` 61, `full` 125) alongside MCP `2026-07-28` resource templates (`whatsapp://chat/{chat_jid}`, `whatsapp://message/{chat_jid}/{message_id}`, `whatsapp://poll/{chat_jid}/{poll_message_id}`), argument completions, and SSE-driven `subscriptions/listen` updates. Tool annotations communicate intent to compatible hosts; server-side policy remains authoritative.
+The full server profile exposes 127 tools (`core` 30, `progressive` 14 lazy-discovery, `social` 92, `orchestrator` 63, `full` 127) alongside MCP `2026-07-28` resource templates (`whatsapp://chat/{chat_jid}`, `whatsapp://message/{chat_jid}/{message_id}`, `whatsapp://poll/{chat_jid}/{poll_message_id}`), argument completions, and SSE-driven `subscriptions/listen` updates. Tool annotations communicate intent to compatible hosts; server-side policy remains authoritative.
 
 This reference documents contracts, not proof level. Consult the
 [capability matrix](WHATSAPP_USER_CAPABILITY_MATRIX.md) for `PROVEN` versus
@@ -25,10 +25,11 @@ Legacy contact, chat, message, interaction, and context reads return explicit di
 
 | Tool | Purpose |
 |---|---|
-| `search_contacts` | Find locally stored contacts and normalized identity aliases |
+| `search_contacts` | Find locally stored contacts and synced phonebook identity aliases |
 | `resolve_contact_identity` | Resolve phone numbers, `@lid`, `@username`, and BSUID aliases across `contact_identities` |
-| `list_messages` | Query matching messages with pagination; optional overlapping context is deduplicated by exact chat/message identity |
+| `list_messages` | Query matching messages with pagination and resolved `sender_name`; optional overlapping context is deduplicated by exact chat/message identity |
 | `list_chats` | Query chats and optional last-message metadata |
+| `get_pending_replies` | Return bounded active DMs and groups waiting on a reply (newest message is inbound; broadcasts/newsletters excluded) |
 | `get_chat` | Inspect one chat |
 | `get_direct_chat_by_contact` | Resolve a direct chat from a contact identifier |
 | `get_contact_chats` | List chats involving a contact |
@@ -37,6 +38,7 @@ Legacy contact, chat, message, interaction, and context reads return explicit di
 | `get_message_state` | Reconcile edits, revocation, reactions, receipts, and outbound identity |
 | `list_agent_events` | Consume new live event metadata with a cursor |
 | `search_historical_messages` | Search the configured local FTS index |
+| `read_downloaded_media` | Safely inspect a previously downloaded text, CSV, JSON, PDF, or image attachment confined within the bridge media store |
 
 ## Bridge-backed read
 
@@ -54,7 +56,7 @@ Legacy contact, chat, message, interaction, and context reads return explicit di
 | Tool | Purpose | Additional boundary |
 |---|---|---|
 | `send_message` | Send exact approved text | Approved single-use draft and idempotency key |
-| `send_file` | Send local media/document | Stable operation ID; exact bytes plus safe basename are bound, and documents carry protocol filename/title with deterministic MIME metadata |
+| `send_file` | Send local media/document (with optional caption and `~` expansion) | Stable operation ID; exact bytes plus safe basename are bound, and documents carry protocol filename/title with deterministic MIME metadata |
 | `send_audio_message` | Send voice/audio media | Stable operation ID |
 | `download_media` | Download and cryptographically verify message media locally | Owner confirmation, message-scoped private storage, atomic publication, and machine-readable failure code |
 | `request_media_retry` | Request encrypted phone re-upload for expired (404/410) media | Owner confirmation and stable operation ID |
