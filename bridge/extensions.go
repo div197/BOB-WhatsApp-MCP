@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -104,8 +105,277 @@ func ensureExtensionSchema(db *sql.DB) error {
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			PRIMARY KEY (message_id, chat_jid)
 		);
+
+		CREATE TABLE IF NOT EXISTS contact_identities (
+			canonical_jid TEXT NOT NULL,
+			alias_jid TEXT NOT NULL,
+			identity_kind TEXT NOT NULL CHECK(identity_kind IN ('pn','lid','bsuid','username','other')),
+			display_label TEXT NOT NULL DEFAULT '',
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			PRIMARY KEY (canonical_jid, alias_jid)
+		);
+
+		CREATE INDEX IF NOT EXISTS idx_contact_identities_alias
+			ON contact_identities(alias_jid);
 	`)
 	return err
+}
+
+func classifyIdentityKind(identifier string) string {
+	lower := strings.ToLower(strings.TrimSpace(identifier))
+	switch {
+	case strings.HasSuffix(lower, "@"+types.DefaultUserServer):
+		return "pn"
+	case strings.HasSuffix(lower, "@"+types.HiddenUserServer):
+		return "lid"
+	case strings.HasSuffix(lower, "@bsuid") || strings.HasPrefix(lower, "bsuid:"):
+		return "bsuid"
+	case strings.HasPrefix(lower, "@") || strings.HasSuffix(lower, "@username"):
+		return "username"
+	default:
+		return "other"
+	}
+}
+
+func normalizeNonADJIDString(jid types.JID) string {
+	if jid.IsEmpty() {
+		return ""
+	}
+	return jid.ToNonAD().String()
+}
+
+func upsertContactIdentity(db *sql.DB, canonicalJID, aliasJID, kind, label string) error {
+	canonical := strings.TrimSpace(canonicalJID)
+	alias := strings.TrimSpace(aliasJID)
+	if canonical == "" || alias == "" {
+		return nil
+	}
+	if strings.TrimSpace(kind) == "" {
+		kind = classifyIdentityKind(alias)
+	}
+	_, err := db.Exec(
+		`INSERT INTO contact_identities(canonical_jid, alias_jid, identity_kind, display_label, updated_at)
+		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+		 ON CONFLICT(canonical_jid, alias_jid) DO UPDATE SET
+		   identity_kind = excluded.identity_kind,
+		   display_label = CASE WHEN excluded.display_label <> '' THEN excluded.display_label ELSE contact_identities.display_label END,
+		   updated_at = CURRENT_TIMESTAMP`,
+		canonical, alias, kind, strings.TrimSpace(label),
+	)
+	return err
+}
+
+func (store *MessageStore) upsertContactIdentity(canonicalJID, aliasJID, kind, label string) error {
+	if store == nil || store.db == nil {
+		return nil
+	}
+	return upsertContactIdentity(store.db, canonicalJID, aliasJID, kind, label)
+}
+
+func (store *MessageStore) recordMessageSourceIdentities(
+	isGroup, isFromMe bool,
+	canonicalChat, canonicalSender, rawChat, rawSender, rawSenderAlt, rawRecipientAlt types.JID,
+	pushName string,
+) {
+	if store == nil || store.db == nil {
+		return
+	}
+	label := ""
+	if !isFromMe && !isGroup {
+		label = strings.TrimSpace(pushName)
+	}
+	if !isGroup && !canonicalChat.IsEmpty() && canonicalChat.Server != types.BroadcastServer && canonicalChat.Server != types.NewsletterServer {
+		canon := normalizeNonADJIDString(canonicalChat)
+		_ = store.upsertContactIdentity(canon, canon, classifyIdentityKind(canon), label)
+		for _, candidate := range []types.JID{rawChat, rawSender, rawSenderAlt, rawRecipientAlt} {
+			if candidate.IsEmpty() || candidate.Server == types.BroadcastServer || candidate.Server == types.NewsletterServer {
+				continue
+			}
+			alias := normalizeNonADJIDString(candidate)
+			if alias != "" {
+				_ = store.upsertContactIdentity(canon, alias, classifyIdentityKind(alias), label)
+			}
+		}
+		return
+	}
+	if !canonicalSender.IsEmpty() && canonicalSender.Server != types.BroadcastServer {
+		canonSender := normalizeNonADJIDString(canonicalSender)
+		_ = store.upsertContactIdentity(canonSender, canonSender, classifyIdentityKind(canonSender), "")
+		if !rawSender.IsEmpty() {
+			alias := normalizeNonADJIDString(rawSender)
+			_ = store.upsertContactIdentity(canonSender, alias, classifyIdentityKind(alias), "")
+		}
+		if !rawSenderAlt.IsEmpty() {
+			alias := normalizeNonADJIDString(rawSenderAlt)
+			_ = store.upsertContactIdentity(canonSender, alias, classifyIdentityKind(alias), "")
+		}
+	}
+}
+
+func resolveContactIdentities(db *sql.DB, identifier string) (map[string]interface{}, error) {
+	query := strings.TrimSpace(identifier)
+	if query == "" {
+		return nil, errors.New("identifier is required")
+	}
+	digits := make([]rune, 0, len(query))
+	for _, r := range query {
+		if r >= '0' && r <= '9' {
+			digits = append(digits, r)
+		}
+	}
+	digitStr := string(digits)
+	candidates := []string{query}
+	if digitStr != "" && !strings.Contains(query, "@") {
+		candidates = append(candidates, digitStr+"@s.whatsapp.net", digitStr+"@lid")
+	}
+
+	canonicalJID := ""
+	for _, candidate := range candidates {
+		err := db.QueryRow(
+			`SELECT canonical_jid FROM contact_identities WHERE canonical_jid = ? OR alias_jid = ? LIMIT 1`,
+			candidate, candidate,
+		).Scan(&canonicalJID)
+		if err == nil && canonicalJID != "" {
+			break
+		}
+	}
+	if canonicalJID == "" {
+		lowerQuery := strings.ToLower(query)
+		if strings.HasPrefix(lowerQuery, "@") {
+			_ = db.QueryRow(
+				`SELECT canonical_jid FROM contact_identities WHERE LOWER(alias_jid) = ? OR LOWER(alias_jid) = ? OR LOWER(display_label) = ? LIMIT 1`,
+				lowerQuery, strings.TrimPrefix(lowerQuery, "@")+"@username", lowerQuery,
+			).Scan(&canonicalJID)
+		}
+	}
+	if canonicalJID == "" {
+		likeDigit := ""
+		if digitStr != "" {
+			likeDigit = "%" + digitStr + "%"
+		} else {
+			likeDigit = "%" + query + "%"
+		}
+		_ = db.QueryRow(
+			`SELECT jid FROM chats WHERE jid = ? OR jid LIKE ? OR LOWER(COALESCE(name, '')) LIKE LOWER(?) ORDER BY CASE WHEN jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END, COALESCE(last_message_time, '') DESC LIMIT 1`,
+			query, likeDigit, "%"+query+"%",
+		).Scan(&canonicalJID)
+	}
+
+	aliases := make([]map[string]interface{}, 0)
+	if canonicalJID != "" {
+		rows, err := db.Query(
+			`SELECT alias_jid, identity_kind, COALESCE(display_label, ''), COALESCE(updated_at, '')
+			 FROM contact_identities WHERE canonical_jid = ?
+			 ORDER BY CASE identity_kind WHEN 'pn' THEN 0 WHEN 'username' THEN 1 WHEN 'bsuid' THEN 2 WHEN 'lid' THEN 3 ELSE 4 END, alias_jid ASC`,
+			canonicalJID,
+		)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var aliasJID, kind, label, updatedAt string
+				if scanErr := rows.Scan(&aliasJID, &kind, &label, &updatedAt); scanErr == nil {
+					aliases = append(aliases, map[string]interface{}{
+						"alias_jid":     aliasJID,
+						"identity_kind": kind,
+						"display_label": label,
+						"updated_at":    updatedAt,
+					})
+				}
+			}
+		}
+	}
+
+	var chat map[string]interface{}
+	if canonicalJID != "" {
+		var jid, name, lastTime string
+		if err := db.QueryRow(
+			`SELECT jid, COALESCE(name, ''), COALESCE(last_message_time, '') FROM chats WHERE jid = ? LIMIT 1`,
+			canonicalJID,
+		).Scan(&jid, &name, &lastTime); err == nil {
+			chat = map[string]interface{}{
+				"jid":               jid,
+				"name":              name,
+				"last_message_time": lastTime,
+			}
+		}
+	}
+
+	return map[string]interface{}{
+		"success":       true,
+		"query":         query,
+		"resolved":      canonicalJID != "",
+		"canonical_jid": canonicalJID,
+		"aliases":       aliases,
+		"chat":          chat,
+	}, nil
+}
+
+func whatsmeowProtocolHealth(store *MessageStore) map[string]interface{} {
+	whatsmeowVersion := "unknown"
+	goVersion := "unknown"
+	if info, ok := debug.ReadBuildInfo(); ok && info != nil {
+		if info.GoVersion != "" {
+			goVersion = info.GoVersion
+		}
+		for _, dep := range info.Deps {
+			if dep != nil && dep.Path == "go.mau.fi/whatsmeow" {
+				whatsmeowVersion = dep.Version
+				if dep.Replace != nil && dep.Replace.Version != "" {
+					whatsmeowVersion = dep.Replace.Version
+				}
+				break
+			}
+		}
+	}
+
+	warnings := make([]string, 0)
+	eventsOut := make([]map[string]interface{}, 0)
+	needsUpgrade := false
+	if store != nil && store.db != nil {
+		rows, err := store.db.Query(
+			`SELECT event_type, COALESCE(detail, ''), COALESCE(occurred_at, '')
+			 FROM bridge_events
+			 WHERE event_type IN ('client_outdated', 'temporary_ban', 'stream_replaced', 'logged_out', 'connect_failure')
+			 ORDER BY id DESC LIMIT 10`,
+		)
+		if err == nil {
+			defer rows.Close()
+			seen := make(map[string]bool)
+			for rows.Next() {
+				var evType, detail, occurredAt string
+				if scanErr := rows.Scan(&evType, &detail, &occurredAt); scanErr == nil {
+					eventsOut = append(eventsOut, map[string]interface{}{
+						"event_type":  evType,
+						"detail":      detail,
+						"occurred_at": occurredAt,
+					})
+					if !seen[evType] {
+						seen[evType] = true
+						switch evType {
+						case "client_outdated":
+							needsUpgrade = true
+							warnings = append(warnings, "WhatsApp flagged this whatsmeow build as outdated; update go.mau.fi/whatsmeow and rebuild the bridge.")
+						case "temporary_ban":
+							warnings = append(warnings, "Recent temporary ban recorded by WhatsApp Web; pause outbound bursts and inspect rate limits.")
+						case "stream_replaced":
+							warnings = append(warnings, "Session stream was replaced by another bridge process; ensure only a single daemon owns this store directory.")
+						case "logged_out":
+							warnings = append(warnings, "WhatsApp device session logged out; re-pair via bob-whatsapp pair.")
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return map[string]interface{}{
+		"bridge_version":         bridgeVersion,
+		"whatsmeow_version":      whatsmeowVersion,
+		"go_version":             goVersion,
+		"needs_upgrade":          needsUpgrade,
+		"warnings":               warnings,
+		"recent_critical_events": eventsOut,
+	}
 }
 
 func (store *MessageStore) recordMediaRetryState(messageID, chatJID, status, errorCode, directPath string) error {

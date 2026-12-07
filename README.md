@@ -5,7 +5,7 @@
 [![Version](https://img.shields.io/badge/version-0.1.0-0f766e)](VERSION)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111827)](LICENSE)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Docker-111827)](#quick-start)
-[![Tools](https://img.shields.io/badge/MCP%20tools-122%20(4%20profiles)-111827)](#modular-toolsets)
+[![Tools](https://img.shields.io/badge/MCP%20tools-125%20(5%20profiles)-111827)](#modular-toolsets)
 
 Connect **Antigravity, Claude Code, Claude Desktop, Codex, Gemini CLI, Cursor, Windsurf, VS Code, or any MCP-capable agent** to your **personal or WhatsApp Business mobile account** via standard Linked Devices—with local SQLite + FTS5 history, preallocated idempotent delivery, explicit human confirmation gates, tamper-evident audit logs, encrypted cross-platform backups, and **zero Go/C compiler required** when installed from platform wheels or Docker.
 
@@ -20,11 +20,11 @@ Most WhatsApp MCP servers expose 8–15 basic tools with zero delivery safety, b
 | **Windows / macOS / Linux** | Manual Go + GCC + JSON path hacks | **Pure-Go (`CGO_ENABLED=0`) `modernc.org/sqlite` + built-in FTS5 + OS-native CLI** |
 | **Zero-daemon UX** | Must manually babysit 2 processes | **Auto-managed bridge sidecar** (or 1-command `launchd` / `systemd` / Windows Task) |
 | **Pairing options** | Terminal QR only (breaks in some shells) | **Terminal QR, localhost browser QR (`--web`), and 8-digit `--phone` code** |
-| **Tool surface & context fit** | Fixed small list or bloated dump | **122 tools across 4 profiles (`core` 27, `social` 89, `orchestrator` 60, `full` 122)** + MCP `2026-07-28` templates & completions |
+| **Tool surface & context fit** | Fixed small list or bloated dump | **125 tools across 5 profiles (`core` 28, `progressive` 12 lazy-discovery, `social` 90, `orchestrator` 61, `full` 125)** + MCP `2026-07-28` templates & completions |
 | **Send safety & anti-spam** | Direct unconfirmed send | **Single-use local drafts, `confirm=true`, allow/block lists, quiet hours, daily caps** |
 | **Crash & timeout recovery** | Blind retry → duplicate texts | **Preallocated IDs, SHA-256 byte-bound media, async media retry, transactional outbox, ambiguous non-retry** |
 | **Secret & memory storage** | Plaintext tokens / grep-only | **OS Keychain / Win32 DPAPI / libsecret adapter + local hybrid BM25+trigram Smriti memory (`SmritiGateway`)** |
-| **Account history & LID** | Often splits `@lid` & PN chats | **Canonical PN-to-LID resolution + `unify-lid` + `.zip`/`.txt` export importer** |
+| **Account history & LID** | Often splits `@lid` & PN chats | **Canonical PN/LID/BSUID/`@username` `contact_identities` graph + `unify-lid` + `.zip`/`.txt` export importer** |
 | **Backups** | Manual copy or missing | **Built-in AES-256-GCM encrypted backup + integrity-checked restore (optional GPG)** |
 | **Transports** | `stdio` only | **`stdio` + bearer-authenticated `streamable-http` + Docker Compose** |
 
@@ -67,9 +67,9 @@ On your phone: **WhatsApp → Settings → Linked Devices → Link a device**.
 ```sh
 bob-whatsapp setup --client antigravity      # or: claude-code, claude-desktop, codex, gemini, cursor, windsurf, vscode, all
 ```
-By default this registers the **`core` toolset (27 tools)** with **`--auto-bridge`**, so your agent automatically starts and attaches to your paired bridge over loopback without manual background daemon setup.
+By default this registers the **`core` toolset (28 tools)** with **`--auto-bridge`**, so your agent automatically starts and attaches to your paired bridge over loopback (or Unix socket via `BOB_WHATSAPP_USE_UDS=1`) without manual background daemon setup.
 
-Pass `--toolset social` (89 WhatsApp tools) or `--toolset full` (all 122 tools) when you want groups, polls, events, media forwarding, Status publishing, Channels, privacy controls, or durable worker orchestration & hybrid Smriti search.
+Pass `--toolset progressive` (12 tools with lazy `discover_whatsapp_tools` / `invoke_governed_tool` for ultra-low context overhead), `--toolset social` (90 WhatsApp tools), or `--toolset full` (all 125 tools) when you want groups, polls, events, media forwarding, Status publishing, Channels, privacy controls, or durable worker orchestration & hybrid Smriti search.
 
 ### 4. Verify Health
 
@@ -84,10 +84,11 @@ Restart your AI agent and ask it to run `get_runtime_health` or inspect `whatsap
 
 | Profile | Count | Best For |
 |---|---|---|
-| `core` *(default)* | 27 | Daily coding/personal assistants (contacts, chats, FTS5 history, events cursor, drafts, text/reply/edit, media send/download/retry, reactions, receipts, presence, group info) |
-| `social` *(alias `whatsapp`)* | 89 | Full WhatsApp surface: group/community admin, group events, polls & result aggregation, contacts, locations, stickers, text/media forward, delete-for-me, archive/pin/mute/star, Channels, text Status post/react/view, call signalling, privacy & blocklist |
-| `orchestrator` | 60 | `core` + local hybrid BM25+trigram Smriti search (`index_chat_memory` / `search_chat_memory`) + durable multi-agent queues, renewable leases, checkpoints, memory, hash-bound human approvals, schedules, handoffs, connector policies, budgets & evaluations |
-| `full` | 122 | Everything enabled simultaneously + MCP `2026-07-28` Resource Templates, Argument Completions, and SSE-backed `subscriptions/listen` |
+| `core` *(default)* | 28 | Daily coding/personal assistants (contacts, identity graph, chats, FTS5 history, events cursor, drafts, text/reply/edit, media send/download/retry, reactions, receipts, presence, group info) |
+| `progressive` *(aliases `compact`, `meta`)* | 12 | Context-budgeted hosts: 10 essential daily tools + `discover_whatsapp_tools` & `invoke_governed_tool` (full catalog access on demand with `confirm=true` safety intact) |
+| `social` *(alias `whatsapp`)* | 90 | Full WhatsApp surface: group/community admin, group events, polls & result aggregation, contacts, locations, stickers, text/media forward, delete-for-me, archive/pin/mute/star, Channels, text Status post/react/view, call signalling, privacy & blocklist |
+| `orchestrator` | 61 | `core` + local hybrid BM25+trigram Smriti search (`index_chat_memory` / `search_chat_memory`) + durable multi-agent queues, renewable leases, checkpoints, memory, hash-bound human approvals, schedules, handoffs, connector policies, budgets & evaluations |
+| `full` | 125 | Everything enabled simultaneously + MCP `2026-07-28` Resource Templates, Argument Completions, and SSE-backed `subscriptions/listen` |
 
 Inspect the exact tool list anytime:
 ```sh

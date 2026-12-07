@@ -20,17 +20,47 @@ import (
 	"rsc.io/qr"
 )
 
-const sqliteDriverName = "sqlite"
+const (
+	sqliteDriverName = "sqlite"
+	bridgeVersion    = "0.1.0"
+)
 
 type bridgeConfig struct {
 	storeDir    string
 	port        int
+	udsPath     string
 	runtimeFile string
 	tokenFile   string
 	proxyURL    string
 	phone       string
 	pairOnly    bool
 	qrWeb       bool
+	showVersion bool
+	showHelp    bool
+	printConfig bool
+}
+
+func bridgeUsageText() string {
+	return `BOB WhatsApp Bridge (` + bridgeVersion + `) — Pure-Go WhatsApp Web multidevice daemon
+
+Usage:
+  whatsapp-bridge [flags] [phone_number]
+
+Flags:
+  --store-dir <dir>       Session & messages SQLite store directory (env: BOB_WHATSAPP_STORE_DIR)
+  --data-dir <dir>        Base data directory (uses <dir>/store; env: BOB_WHATSAPP_DATA_DIR)
+  --port <port>           Loopback TCP port for HTTP API (default 8080; env: BOB_WHATSAPP_PORT)
+  --uds <socket_path>     Optional Unix domain socket path for token-authenticated IPC (env: BOB_WHATSAPP_BRIDGE_UDS)
+  --runtime-file <path>   Runtime metadata JSON file path (env: BOB_WHATSAPP_RUNTIME_FILE)
+  --token-file <path>     Shared bearer token file path (env: BOB_WHATSAPP_BRIDGE_TOKEN_FILE)
+  --proxy <url>           HTTP/SOCKS5 proxy URL (env: BOB_WHATSAPP_PROXY)
+  --phone <number>        Pair via 8-digit phone link code instead of QR
+  --qr-web                Serve local pairing QR web page on loopback
+  --pair-only             Exit cleanly after pairing succeeds
+  --print-config          Print resolved bridge configuration as JSON and exit
+  --version, -v           Print bridge version and exit
+  --help, -h              Show this help text and exit
+`
 }
 
 func defaultStoreDir(getenv func(string) string) string {
@@ -50,6 +80,7 @@ func parseBridgeConfig(args []string, getenv func(string) string) (bridgeConfig,
 	cfg := bridgeConfig{
 		storeDir:    defaultStoreDir(getenv),
 		port:        8080,
+		udsPath:     strings.TrimSpace(getenv("BOB_WHATSAPP_BRIDGE_UDS")),
 		runtimeFile: strings.TrimSpace(getenv("BOB_WHATSAPP_RUNTIME_FILE")),
 		tokenFile:   strings.TrimSpace(getenv("BOB_WHATSAPP_BRIDGE_TOKEN_FILE")),
 		proxyURL:    strings.TrimSpace(getenv("BOB_WHATSAPP_PROXY")),
@@ -80,10 +111,24 @@ func parseBridgeConfig(args []string, getenv func(string) string) (bridgeConfig,
 		switch {
 		case arg == "":
 			continue
+		case arg == "--help" || arg == "-help" || arg == "-h":
+			cfg.showHelp = true
+		case arg == "--version" || arg == "-version" || arg == "-v":
+			cfg.showVersion = true
+		case arg == "--print-config":
+			cfg.printConfig = true
 		case arg == "--pair-only":
 			cfg.pairOnly = true
 		case arg == "--qr-web":
 			cfg.qrWeb = true
+		case arg == "--uds":
+			val, err := readValue(&i, arg)
+			if err != nil {
+				return cfg, err
+			}
+			cfg.udsPath = val
+		case strings.HasPrefix(arg, "--uds="):
+			cfg.udsPath = strings.TrimSpace(strings.TrimPrefix(arg, "--uds="))
 		case arg == "--store-dir" || arg == "--data-dir":
 			val, err := readValue(&i, arg)
 			if err != nil {
@@ -259,6 +304,10 @@ func loadBridgeToken(tokenFileFlag string) string {
 }
 
 func writeRuntimeFile(path, addr, storeDir string) error {
+	return writeRuntimeFileWithUDS(path, addr, storeDir, "")
+}
+
+func writeRuntimeFileWithUDS(path, addr, storeDir, udsPath string) error {
 	if strings.TrimSpace(path) == "" {
 		return nil
 	}
@@ -278,12 +327,20 @@ func writeRuntimeFile(path, addr, storeDir string) error {
 		absStore = storeDir
 	}
 	payload := map[string]interface{}{
-		"pid":          os.Getpid(),
-		"addr":         addr,
-		"port":         port,
-		"api_base_url": fmt.Sprintf("http://%s/api", addr),
-		"store_dir":    absStore,
-		"started_at":   time.Now().UTC().Format(time.RFC3339),
+		"pid":            os.Getpid(),
+		"addr":           addr,
+		"port":           port,
+		"api_base_url":   fmt.Sprintf("http://%s/api", addr),
+		"store_dir":      absStore,
+		"bridge_version": bridgeVersion,
+		"started_at":     time.Now().UTC().Format(time.RFC3339),
+	}
+	if trimmedUDS := strings.TrimSpace(udsPath); trimmedUDS != "" {
+		absUDS, err := filepath.Abs(trimmedUDS)
+		if err != nil {
+			absUDS = trimmedUDS
+		}
+		payload["uds_path"] = absUDS
 	}
 	encoded, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
@@ -320,6 +377,39 @@ func removeRuntimeFile(path string) {
 	if strings.TrimSpace(path) != "" {
 		_ = os.Remove(path)
 	}
+}
+
+func removeUDSSocketFile(udsPath string) {
+	trimmed := strings.TrimSpace(udsPath)
+	if trimmed == "" {
+		return
+	}
+	if info, err := os.Lstat(trimmed); err == nil && info.Mode()&os.ModeSocket != 0 {
+		_ = os.Remove(trimmed)
+	}
+}
+
+func listenUDS(udsPath string) (net.Listener, error) {
+	trimmed := strings.TrimSpace(udsPath)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if err := ensurePrivateDir(filepath.Dir(trimmed)); err != nil {
+		return nil, err
+	}
+	removeUDSSocketFile(trimmed)
+	listener, err := net.Listen("unix", trimmed)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(trimmed, 0600); err != nil {
+			_ = listener.Close()
+			removeUDSSocketFile(trimmed)
+			return nil, err
+		}
+	}
+	return listener, nil
 }
 
 type qrWebServer struct {

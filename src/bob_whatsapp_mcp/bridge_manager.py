@@ -41,6 +41,7 @@ class ManagedBridge:
     started_by_us: bool
     process: subprocess.Popen[bytes] | None = None
     runtime_file: Path | None = None
+    uds_path: str = ""
 
     def stop(self) -> None:
         if not self.started_by_us or self.process is None:
@@ -61,6 +62,17 @@ class ManagedBridge:
                     self.runtime_file.unlink(missing_ok=True)
             except (OSError, ValueError, TypeError):
                 pass
+
+
+def resolve_uds_socket_path(state_dir: Path) -> str:
+    explicit = os.environ.get("BOB_WHATSAPP_BRIDGE_UDS", "").strip()
+    if explicit:
+        return explicit
+    if not is_windows() and os.environ.get("BOB_WHATSAPP_USE_UDS", "0") == "1":
+        candidate = str((state_dir / "bridge.sock").expanduser().resolve())
+        if len(candidate.encode("utf-8")) <= 95:
+            return candidate
+    return ""
 
 
 def read_runtime_metadata(state_dir: Path) -> dict[str, Any] | None:
@@ -165,6 +177,7 @@ def ensure_bridge_running(
                     port=int(metadata.get("port", 0)),
                     pid=int(metadata["pid"]) if metadata.get("pid") else None,
                     started_by_us=False,
+                    uds_path=str(metadata.get("uds_path", "")).strip(),
                 )
 
         if configured_url and probe_bridge_status(configured_url) is not None:
@@ -200,6 +213,9 @@ def ensure_bridge_running(
             "--token-file",
             str(token_file),
         ]
+        uds_socket = resolve_uds_socket_path(state_dir)
+        if uds_socket:
+            cmd.extend(["--uds", uds_socket])
         if proxy_url.strip():
             cmd.extend(["--proxy", proxy_url.strip()])
 
@@ -259,6 +275,7 @@ def ensure_bridge_running(
                         started_by_us=True,
                         process=proc,
                         runtime_file=runtime_file,
+                        uds_path=str(meta.get("uds_path", "")).strip(),
                     )
             time.sleep(0.25)
 
@@ -306,6 +323,9 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
         "--token-file",
         str(token_file),
     ]
+    uds_socket = resolve_uds_socket_path(state_dir)
+    if uds_socket:
+        args.extend(["--uds", uds_socket])
     if proxy_url.strip():
         args.extend(["--proxy", proxy_url.strip()])
 

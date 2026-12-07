@@ -1,6 +1,6 @@
 # MCP tool reference
 
-The full server profile exposes 122 tools (`core` 27, `social` 89, `orchestrator` 60, `full` 122) alongside MCP `2026-07-28` resource templates (`whatsapp://chat/{chat_jid}`, `whatsapp://message/{chat_jid}/{message_id}`, `whatsapp://poll/{chat_jid}/{poll_message_id}`), argument completions, and SSE-driven `subscriptions/listen` updates. Tool annotations communicate intent to compatible hosts; server-side policy remains authoritative.
+The full server profile exposes 125 tools (`core` 28, `progressive` 12 lazy-discovery, `social` 90, `orchestrator` 61, `full` 125) alongside MCP `2026-07-28` resource templates (`whatsapp://chat/{chat_jid}`, `whatsapp://message/{chat_jid}/{message_id}`, `whatsapp://poll/{chat_jid}/{poll_message_id}`), argument completions, and SSE-driven `subscriptions/listen` updates. Tool annotations communicate intent to compatible hosts; server-side policy remains authoritative.
 
 This reference documents contracts, not proof level. Consult the
 [capability matrix](WHATSAPP_USER_CAPABILITY_MATRIX.md) for `PROVEN` versus
@@ -15,6 +15,8 @@ Legacy contact, chat, message, interaction, and context reads return explicit di
 | Tool | Purpose | Mutation boundary |
 |---|---|---|
 | `get_runtime_health` | Policy, audit, outbox, database, and bridge diagnostics | Read only |
+| `discover_whatsapp_tools` | Lazily search cataloged tool summaries and schemas (`progressive`/`full`) | Read only |
+| `invoke_governed_tool` | Invoke any cataloged tool through full validation and `confirm=true` gates | Matches target tool (`destructiveHint=true`) |
 | `create_message_draft` | Create a local proposed text message | Local write |
 | `list_message_drafts` | Inspect draft and delivery state | Read only |
 | `approve_message_draft` | Approve one exact local draft | Local write plus confirmation |
@@ -23,7 +25,8 @@ Legacy contact, chat, message, interaction, and context reads return explicit di
 
 | Tool | Purpose |
 |---|---|
-| `search_contacts` | Find locally stored contacts |
+| `search_contacts` | Find locally stored contacts and normalized identity aliases |
+| `resolve_contact_identity` | Resolve phone numbers, `@lid`, `@username`, and BSUID aliases across `contact_identities` |
 | `list_messages` | Query matching messages with pagination; optional overlapping context is deduplicated by exact chat/message identity |
 | `list_chats` | Query chats and optional last-message metadata |
 | `get_chat` | Inspect one chat |

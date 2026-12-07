@@ -28,11 +28,86 @@ WHATSAPP_API_BASE_URL = (
     or os.environ.get("WHATSAPP_API_BASE_URL", "").strip()
     or f"http://127.0.0.1:{os.environ.get('BOB_WHATSAPP_PORT', '8080').strip() or '8080'}/api"
 ).rstrip("/")
+WHATSAPP_BRIDGE_UDS = os.environ.get("BOB_WHATSAPP_BRIDGE_UDS", "").strip()
+WHATSAPP_READ_VIA_BRIDGE = os.environ.get("BOB_WHATSAPP_READ_VIA_BRIDGE", "0") == "1"
 BRIDGE_TOKEN_FILE = (
     os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
     or os.environ.get("WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
     or str(_DEFAULT_STATE_DIR / "bridge.token")
 )
+
+
+def _active_uds_socket() -> str:
+    return (os.environ.get("BOB_WHATSAPP_BRIDGE_UDS") or WHATSAPP_BRIDGE_UDS).strip()
+
+
+def _should_read_via_bridge() -> bool:
+    return bool(
+        _active_uds_socket()
+        or os.environ.get("BOB_WHATSAPP_READ_VIA_BRIDGE", "") == "1"
+        or WHATSAPP_READ_VIA_BRIDGE
+    )
+
+
+def _normalize_bridge_path(url_or_path: str) -> str:
+    if url_or_path.startswith(("http://", "https://")):
+        from urllib.parse import urlparse
+
+        return urlparse(url_or_path).path or "/"
+    return f"/api/{url_or_path.lstrip('/')}"
+
+
+def _bridge_http_request(
+    method: str,
+    endpoint_or_url: str,
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    json_payload: Optional[Dict[str, Any]] = None,
+    headers: Optional[Dict[str, str]] = None,
+    timeout: Any = (3.05, 20),
+) -> Any:
+    uds = _active_uds_socket()
+    hdrs = headers if headers is not None else _bridge_headers()
+    if uds:
+        import httpx
+
+        req_timeout = timeout[1] if isinstance(timeout, tuple) else timeout
+        try:
+            with httpx.Client(
+                transport=httpx.HTTPTransport(uds=uds),
+                base_url="http://bob-bridge.local",
+                timeout=req_timeout,
+            ) as client:
+                return client.request(
+                    method,
+                    _normalize_bridge_path(endpoint_or_url),
+                    params=params,
+                    json=json_payload,
+                    headers=hdrs,
+                )
+        except (httpx.HTTPError, OSError) as exc:
+            raise requests.RequestException(str(exc)) from exc
+    url = (
+        endpoint_or_url
+        if endpoint_or_url.startswith(("http://", "https://"))
+        else f"{WHATSAPP_API_BASE_URL}/{endpoint_or_url.lstrip('/')}"
+    )
+    if method.upper() == "GET":
+        return requests.get(url, params=params, headers=hdrs, timeout=timeout)
+    return requests.post(url, json=json_payload, headers=hdrs, timeout=timeout)
+
+
+def _try_bridge_read(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
+    if not _should_read_via_bridge():
+        return None, None
+    try:
+        response = _bridge_http_request("GET", f"reads/{path.lstrip('/')}", params=params or {}, timeout=(2.0, 20))
+        payload = response.json()
+        if isinstance(payload, dict):
+            return response.status_code, payload
+        return response.status_code, {"success": False, "message": "Invalid bridge read payload"}
+    except (requests.RequestException, ValueError, TypeError):
+        return None, None
 
 
 def _bridge_headers() -> Dict[str, str]:
@@ -119,6 +194,17 @@ def list_agent_events(
     if after_cursor < 0:
         return {"success": False, "message": "after_cursor must be zero or greater"}
     limit = max(1, min(limit, 200))
+    status_code, bridge_data = _try_bridge_read(
+        "events",
+        {
+            "after_cursor": after_cursor,
+            "limit": limit,
+            "event_kinds": event_kinds,
+            "chat_jid": chat_jid,
+        },
+    )
+    if bridge_data is not None and status_code in {200, 400}:
+        return bridge_data
     allowed = {"message", "edit", "revoke", "reaction", "receipt"}
     kinds = [kind.strip() for kind in event_kinds.split(",") if kind.strip()]
     invalid = sorted(set(kinds) - allowed)
@@ -182,6 +268,12 @@ def get_message_state(message_id: str, chat_jid: str = "") -> Dict[str, Any]:
     """Return locally observed content, mutation, reaction, receipt, and outbound correlation state."""
     if not message_id.strip():
         return {"success": False, "message": "message_id is required"}
+    status_code, bridge_data = _try_bridge_read(
+        "message-state",
+        {"message_id": message_id, "chat_jid": chat_jid},
+    )
+    if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
+        return bridge_data
     try:
         connection = _connect_db()
         connection.row_factory = sqlite3.Row
@@ -328,6 +420,60 @@ class MessageContext:
     after: List[Message]
 
 
+def _parse_iso_dt(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    if isinstance(value, datetime):
+        return value
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    return datetime.fromisoformat(raw)
+
+
+def _message_from_dict(item: Dict[str, Any]) -> Message:
+    parsed_ts = _parse_iso_dt(item.get("timestamp"))
+    assert parsed_ts is not None
+    return Message(
+        timestamp=parsed_ts,
+        sender=str(item.get("sender") or ""),
+        chat_name=item.get("chat_name"),
+        content=str(item.get("content") or ""),
+        is_from_me=bool(item.get("is_from_me")),
+        chat_jid=str(item.get("chat_jid") or ""),
+        id=str(item.get("id") or ""),
+        media_type=item.get("media_type"),
+        message_kind=item.get("message_kind"),
+        structured_data=item.get("structured_data") if isinstance(item.get("structured_data"), dict) else {},
+        quoted_message_id=item.get("quoted_message_id"),
+        quoted_sender_jid=item.get("quoted_sender_jid"),
+        is_forwarded=bool(item.get("is_forwarded")),
+        forwarding_score=int(item.get("forwarding_score") or 0),
+    )
+
+
+def _chat_from_dict(item: Dict[str, Any]) -> Chat:
+    return Chat(
+        jid=str(item.get("jid") or ""),
+        name=item.get("name"),
+        last_message_time=_parse_iso_dt(item.get("last_message_time")),
+        last_message=item.get("last_message"),
+        last_sender=item.get("last_sender"),
+        last_is_from_me=item.get("last_is_from_me"),
+    )
+
+
+def _contact_from_dict(item: Dict[str, Any]) -> Contact:
+    jid = str(item.get("jid") or "")
+    return Contact(
+        phone_number=str(item.get("phone_number") or jid.split("@", 1)[0]),
+        name=item.get("name"),
+        jid=jid,
+    )
+
+
 def _timestamp_order(value: datetime) -> float:
     """Order legacy naive and current offset-aware timestamps consistently."""
     if value.tzinfo is None:
@@ -385,6 +531,42 @@ def list_messages(
     page = max(0, page)
     context_before = max(0, min(context_before, 50))
     context_after = max(0, min(context_after, 50))
+    after_dt = _parse_iso_dt(after) if after else None
+    before_dt = _parse_iso_dt(before) if before else None
+    bridge_params: Dict[str, Any] = {
+        "limit": limit,
+        "page": page,
+        "include_context": "true" if include_context else "false",
+        "context_before": context_before,
+        "context_after": context_after,
+    }
+    if after:
+        bridge_params["after"] = after
+    if before:
+        bridge_params["before"] = before
+    if sender_phone_number:
+        bridge_params["sender_phone_number"] = sender_phone_number
+    if chat_jid:
+        bridge_params["chat_jid"] = chat_jid
+    if query:
+        bridge_params["query"] = query
+    status_code, bridge_data = _try_bridge_read("messages", bridge_params)
+    if bridge_data is not None:
+        if status_code == 400:
+            raise ValueError(str(bridge_data.get("message", "Invalid list_messages query")))
+        if status_code == 200 and bridge_data.get("success"):
+            items = [_message_from_dict(item) for item in bridge_data.get("messages", [])]
+            if after_dt is not None or before_dt is not None:
+                filtered: List[Message] = []
+                for candidate in items:
+                    cand_order = _timestamp_order(candidate.timestamp)
+                    if after_dt is not None and cand_order <= _timestamp_order(after_dt):
+                        continue
+                    if before_dt is not None and cand_order >= _timestamp_order(before_dt):
+                        continue
+                    filtered.append(candidate)
+                return filtered
+            return items
     try:
         conn = _connect_db()
         cursor = conn.cursor()
@@ -495,6 +677,19 @@ def get_message_context(
     """Get context around a specific message."""
     before = max(0, min(before, 50))
     after = max(0, min(after, 50))
+    status_code, bridge_data = _try_bridge_read(
+        "message-context",
+        {"message_id": message_id, "before": before, "after": after, "chat_jid": chat_jid},
+    )
+    if bridge_data is not None:
+        if status_code in {404, 409}:
+            raise ValueError(str(bridge_data.get("message", f"Message with ID {message_id} not found")))
+        if status_code == 200 and bridge_data.get("success"):
+            return MessageContext(
+                message=_message_from_dict(bridge_data["message"]),
+                before=[_message_from_dict(item) for item in bridge_data.get("before", [])],
+                after=[_message_from_dict(item) for item in bridge_data.get("after", [])],
+            )
     try:
         conn = _connect_db()
         cursor = conn.cursor()
@@ -613,6 +808,17 @@ def list_chats(
     page = max(0, page)
     if sort_by not in {"last_active", "name"}:
         raise ValueError("sort_by must be 'last_active' or 'name'")
+    bridge_params: Dict[str, Any] = {
+        "limit": limit,
+        "page": page,
+        "include_last_message": "true" if include_last_message else "false",
+        "sort_by": sort_by,
+    }
+    if query:
+        bridge_params["query"] = query
+    status_code, bridge_data = _try_bridge_read("chats", bridge_params)
+    if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
+        return [_chat_from_dict(item) for item in bridge_data.get("chats", [])]
     try:
         conn = _connect_db()
         cursor = conn.cursor()
@@ -689,24 +895,46 @@ def list_chats(
 
 def search_contacts(query: str) -> List[Contact]:
     """Search contacts by name or phone number."""
+    status_code, bridge_data = _try_bridge_read("contacts/search", {"query": query})
+    if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
+        return [_contact_from_dict(item) for item in bridge_data.get("contacts", [])]
     try:
         conn = _connect_db()
         cursor = conn.cursor()
         
         # Split query into characters to support partial matching
         search_pattern = '%' +query + '%'
-        
-        cursor.execute("""
-            SELECT DISTINCT 
-                jid,
-                name
-            FROM chats
-            WHERE 
-                (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
-                AND jid NOT LIKE '%@g.us'
-            ORDER BY name, jid
-            LIMIT 50
-        """, (search_pattern, search_pattern))
+        has_identities = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_identities'"
+        ).fetchone() is not None
+        if has_identities:
+            cursor.execute("""
+                SELECT jid, name FROM (
+                    SELECT DISTINCT jid, name FROM chats
+                    WHERE (LOWER(COALESCE(name, '')) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+                      AND jid NOT LIKE '%@g.us'
+                    UNION
+                    SELECT DISTINCT c.jid, COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), c.jid) AS name
+                    FROM contact_identities ci
+                    JOIN chats c ON c.jid = ci.canonical_jid
+                    WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) OR LOWER(ci.display_label) LIKE LOWER(?))
+                      AND c.jid NOT LIKE '%@g.us'
+                )
+                ORDER BY name, jid
+                LIMIT 50
+            """, (search_pattern, search_pattern, search_pattern, search_pattern))
+        else:
+            cursor.execute("""
+                SELECT DISTINCT 
+                    jid,
+                    name
+                FROM chats
+                WHERE 
+                    (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+                    AND jid NOT LIKE '%@g.us'
+                ORDER BY name, jid
+                LIMIT 50
+            """, (search_pattern, search_pattern))
         
         contacts = cursor.fetchall()
         
@@ -739,6 +967,9 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
     """
     limit = max(1, min(limit, 200))
     page = max(0, page)
+    status_code, bridge_data = _try_bridge_read("contact-chats", {"jid": jid, "limit": limit, "page": page})
+    if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
+        return [_chat_from_dict(item) for item in bridge_data.get("chats", [])]
     try:
         conn = _connect_db()
         cursor = conn.cursor()
@@ -843,6 +1074,15 @@ def get_last_interaction(jid: str) -> Optional[Message]:
 
 def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]:
     """Get chat metadata by JID."""
+    status_code, bridge_data = _try_bridge_read(
+        "chat",
+        {"chat_jid": chat_jid, "include_last_message": "true" if include_last_message else "false"},
+    )
+    if bridge_data is not None:
+        if status_code == 404:
+            return None
+        if status_code == 200 and bridge_data.get("success") and bridge_data.get("chat"):
+            return _chat_from_dict(bridge_data["chat"])
     try:
         conn = _connect_db()
         cursor = conn.cursor()
@@ -898,31 +1138,69 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
 
 
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
-    """Get chat metadata by sender phone number, LID, or JID."""
+    """Get chat metadata by sender phone number, LID, username, BSUID, or JID."""
+    status_code, bridge_data = _try_bridge_read(
+        "direct-chat",
+        {"sender_phone_number": sender_phone_number},
+    )
+    if bridge_data is not None:
+        if status_code == 404:
+            return None
+        if status_code == 200 and bridge_data.get("success") and bridge_data.get("chat"):
+            return _chat_from_dict(bridge_data["chat"])
     try:
         conn = _connect_db()
         cursor = conn.cursor()
         bare = sender_phone_number.split("@", 1)[0]
-
-        cursor.execute("""
-            SELECT 
-                c.jid,
-                c.name,
-                c.last_message_time,
-                m.content as last_message,
-                m.sender as last_sender,
-                m.is_from_me as last_is_from_me
-            FROM chats c
-            LEFT JOIN messages m ON c.jid = m.chat_jid
-                AND m.rowid = (
-                    SELECT candidate.rowid FROM messages candidate
-                    WHERE candidate.chat_jid = c.jid
-                    ORDER BY candidate.timestamp DESC, candidate.rowid DESC
-                    LIMIT 1
-                )
-            WHERE (c.jid = ? OR c.jid LIKE ?) AND c.jid NOT LIKE '%@g.us'
-            LIMIT 1
-        """, (sender_phone_number, f"{bare}@%"))
+        has_identities = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_identities'"
+        ).fetchone() is not None
+        if has_identities:
+            cursor.execute("""
+                SELECT 
+                    c.jid,
+                    c.name,
+                    c.last_message_time,
+                    m.content as last_message,
+                    m.sender as last_sender,
+                    m.is_from_me as last_is_from_me
+                FROM chats c
+                LEFT JOIN messages m ON c.jid = m.chat_jid
+                    AND m.rowid = (
+                        SELECT candidate.rowid FROM messages candidate
+                        WHERE candidate.chat_jid = c.jid
+                        ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                        LIMIT 1
+                    )
+                WHERE (
+                    c.jid = ? OR c.jid LIKE ? OR c.jid IN (
+                        SELECT canonical_jid FROM contact_identities
+                        WHERE alias_jid = ? OR canonical_jid = ? OR alias_jid LIKE ?
+                    )
+                ) AND c.jid NOT LIKE '%@g.us'
+                ORDER BY CASE WHEN c.jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END
+                LIMIT 1
+            """, (sender_phone_number, f"{bare}@%", sender_phone_number, sender_phone_number, f"{bare}@%"))
+        else:
+            cursor.execute("""
+                SELECT 
+                    c.jid,
+                    c.name,
+                    c.last_message_time,
+                    m.content as last_message,
+                    m.sender as last_sender,
+                    m.is_from_me as last_is_from_me
+                FROM chats c
+                LEFT JOIN messages m ON c.jid = m.chat_jid
+                    AND m.rowid = (
+                        SELECT candidate.rowid FROM messages candidate
+                        WHERE candidate.chat_jid = c.jid
+                        ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                        LIMIT 1
+                    )
+                WHERE (c.jid = ? OR c.jid LIKE ?) AND c.jid NOT LIKE '%@g.us'
+                LIMIT 1
+            """, (sender_phone_number, f"{bare}@%"))
         
         chat_data = cursor.fetchone()
         
@@ -948,9 +1226,10 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
 def _send_bridge_payload(payload: Dict[str, Any], timeout: int) -> Tuple[bool, str, str, str]:
     """Preserve the bridge's delivery classification and preallocated identity."""
     try:
-        response = requests.post(
+        response = _bridge_http_request(
+            "POST",
             f"{WHATSAPP_API_BASE_URL}/send",
-            json=payload,
+            json_payload=payload,
             headers=_bridge_headers(),
             timeout=(3.05, timeout),
         )
@@ -989,9 +1268,10 @@ def send_message(recipient: str, message: str, idempotency_key: str) -> Tuple[bo
 def _post_governed_mutation(path: str, payload: Dict[str, Any], timeout: int = 20) -> Dict[str, Any]:
     """Call one idempotent bridge mutation without converting ambiguity into a retry."""
     try:
-        response = requests.post(
+        response = _bridge_http_request(
+            "POST",
             f"{WHATSAPP_API_BASE_URL}/{path.lstrip('/')}",
-            json=payload,
+            json_payload=payload,
             headers=_bridge_headers(),
             timeout=(3.05, timeout),
         )
@@ -1076,7 +1356,8 @@ def set_chat_state(
 
 def _get_bridge_data(path: str, params: Dict[str, Any]) -> Dict[str, Any]:
     try:
-        response = requests.get(
+        response = _bridge_http_request(
+            "GET",
             f"{WHATSAPP_API_BASE_URL}/{path.lstrip('/')}",
             params=params,
             headers=_bridge_headers(),
@@ -1286,7 +1567,7 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "chat_jid": chat_jid
         }
         
-        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=(3.05, 60))
+        response = _bridge_http_request("POST", url, json_payload=payload, headers=_bridge_headers(), timeout=(3.05, 60))
         
         result = response.json()
         if response.status_code == 200 and result.get("success", False):
@@ -1318,7 +1599,7 @@ def set_presence(recipient: str, presence: str = "composing") -> Tuple[bool, str
     try:
         url = f"{WHATSAPP_API_BASE_URL}/presence"
         payload = {"recipient": recipient, "presence": presence}
-        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        response = _bridge_http_request("POST", url, json_payload=payload, headers=_bridge_headers(), timeout=10)
         if response.status_code == 200:
             res = response.json()
             return res.get("success", False), res.get("message", "Presence updated")
@@ -1331,7 +1612,7 @@ def mark_as_read(chat_jid: str, message_ids: List[str]) -> Tuple[bool, str]:
     try:
         url = f"{WHATSAPP_API_BASE_URL}/read"
         payload = {"chat_jid": chat_jid, "message_ids": message_ids}
-        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        response = _bridge_http_request("POST", url, json_payload=payload, headers=_bridge_headers(), timeout=10)
         if response.status_code == 200:
             res = response.json()
             return res.get("success", False), res.get("message", "Marked read")
@@ -1349,7 +1630,7 @@ def send_reaction(recipient: str, message_id: str, emoji: str, idempotency_key: 
             "emoji": emoji,
             "idempotency_key": idempotency_key,
         }
-        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        response = _bridge_http_request("POST", url, json_payload=payload, headers=_bridge_headers(), timeout=10)
         try:
             result = response.json()
         except ValueError:
@@ -1370,7 +1651,7 @@ def revoke_message(chat_jid: str, message_id: str, idempotency_key: str) -> Tupl
     try:
         url = f"{WHATSAPP_API_BASE_URL}/revoke"
         payload = {"chat_jid": chat_jid, "message_id": message_id, "idempotency_key": idempotency_key}
-        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        response = _bridge_http_request("POST", url, json_payload=payload, headers=_bridge_headers(), timeout=10)
         if response.status_code == 200:
             res = response.json()
             return res.get("success", False), res.get("message", "Message revoked"), res.get("delivery_status", "revoked")
@@ -1384,7 +1665,8 @@ def get_group_info(group_jid: str) -> Tuple[bool, Any]:
     """Fetch group info and participant metadata."""
     try:
         url = f"{WHATSAPP_API_BASE_URL}/group/info"
-        response = requests.get(
+        response = _bridge_http_request(
+            "GET",
             url,
             params={"group_jid": group_jid},
             headers=_bridge_headers(),
@@ -1403,7 +1685,7 @@ def request_history_sync(chat_jid: str, count: int = 50, message_id: str = "") -
     try:
         url = f"{WHATSAPP_API_BASE_URL}/history/request"
         payload = {"chat_jid": chat_jid, "count": count, "message_id": message_id}
-        response = requests.post(url, json=payload, headers=_bridge_headers(), timeout=10)
+        response = _bridge_http_request("POST", url, json_payload=payload, headers=_bridge_headers(), timeout=10)
         if response.status_code == 200:
             res = response.json()
             return res.get("success", False), res.get("message", "History sync requested")
@@ -1415,6 +1697,9 @@ def request_history_sync(chat_jid: str, count: int = 50, message_id: str = "") -
 def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) -> Tuple[bool, List[Dict[str, Any]]]:
     """Search the configured local FTS5 message index by keyword or topic."""
     limit = max(1, min(limit, 200))
+    status_code, bridge_data = _try_bridge_read("fts", {"query": query, "chat_jid": chat_jid, "limit": limit})
+    if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
+        return True, list(bridge_data.get("results", []))
     if not os.path.exists(MESSAGES_DB_PATH):
         return False, []
     try:
@@ -1471,6 +1756,12 @@ def get_poll_results(poll_message_id: str, chat_jid: str = "") -> Dict[str, Any]
     """Aggregate locally observed decrypted poll votes against the source poll options."""
     if not poll_message_id.strip():
         return {"success": False, "message": "poll_message_id is required"}
+    status_code, bridge_data = _try_bridge_read(
+        "poll-results",
+        {"poll_message_id": poll_message_id, "chat_jid": chat_jid},
+    )
+    if bridge_data is not None and status_code in {200, 404, 409}:
+        return bridge_data
     try:
         with _connect_db() as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
@@ -1554,3 +1845,96 @@ def get_poll_results(poll_message_id: str, chat_jid: str = "") -> Dict[str, Any]
             }
     except sqlite3.Error as error:
         return {"success": False, "message": f"Failed to read poll results: {error}"}
+
+
+def resolve_contact_identity(identifier: str) -> Dict[str, Any]:
+    """Resolve phone numbers, @lid, @username, or BSUID identifiers across the normalized contact graph."""
+    query = (identifier or "").strip()
+    if not query:
+        return {"success": False, "message": "identifier is required"}
+    status_code, bridge_data = _try_bridge_read("identities", {"identifier": query})
+    if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
+        return bridge_data
+
+    digits = "".join(ch for ch in query if ch.isdigit())
+    candidates = [query]
+    if digits and "@" not in query:
+        candidates.extend([f"{digits}@s.whatsapp.net", f"{digits}@lid"])
+
+    try:
+        with _connect_db() as conn:
+            has_identities = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_identities'"
+            ).fetchone() is not None
+            canonical_jid = ""
+            if has_identities:
+                for candidate in candidates:
+                    row = conn.execute(
+                        "SELECT canonical_jid FROM contact_identities WHERE canonical_jid = ? OR alias_jid = ? LIMIT 1",
+                        (candidate, candidate),
+                    ).fetchone()
+                    if row and row[0]:
+                        canonical_jid = str(row[0])
+                        break
+                if not canonical_jid and query.startswith("@"):
+                    row = conn.execute(
+                        """SELECT canonical_jid FROM contact_identities
+                        WHERE LOWER(alias_jid) = LOWER(?) OR LOWER(alias_jid) = LOWER(?) OR LOWER(display_label) = LOWER(?)
+                        LIMIT 1""",
+                        (query, f"{query.lstrip('@')}@username", query),
+                    ).fetchone()
+                    if row and row[0]:
+                        canonical_jid = str(row[0])
+            if not canonical_jid:
+                like_digit = f"%{digits or query}%"
+                row = conn.execute(
+                    """SELECT jid FROM chats
+                    WHERE jid = ? OR jid LIKE ? OR LOWER(COALESCE(name, '')) LIKE LOWER(?)
+                    ORDER BY CASE WHEN jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END, COALESCE(last_message_time, '') DESC
+                    LIMIT 1""",
+                    (query, like_digit, f"%{query}%"),
+                ).fetchone()
+                if row and row[0]:
+                    canonical_jid = str(row[0])
+
+            aliases: list[Dict[str, Any]] = []
+            if canonical_jid and has_identities:
+                alias_rows = conn.execute(
+                    """SELECT alias_jid, identity_kind, COALESCE(display_label, ''), COALESCE(updated_at, '')
+                    FROM contact_identities WHERE canonical_jid = ?
+                    ORDER BY CASE identity_kind WHEN 'pn' THEN 0 WHEN 'username' THEN 1 WHEN 'bsuid' THEN 2 WHEN 'lid' THEN 3 ELSE 4 END, alias_jid ASC""",
+                    (canonical_jid,),
+                ).fetchall()
+                aliases = [
+                    {
+                        "alias_jid": str(r[0]),
+                        "identity_kind": str(r[1]),
+                        "display_label": str(r[2]),
+                        "updated_at": str(r[3]),
+                    }
+                    for r in alias_rows
+                ]
+
+            chat_info = None
+            if canonical_jid:
+                crow = conn.execute(
+                    "SELECT jid, COALESCE(name, ''), COALESCE(last_message_time, '') FROM chats WHERE jid = ? LIMIT 1",
+                    (canonical_jid,),
+                ).fetchone()
+                if crow:
+                    chat_info = {
+                        "jid": str(crow[0]),
+                        "name": str(crow[1]),
+                        "last_message_time": str(crow[2]),
+                    }
+            return {
+                "success": True,
+                "query": query,
+                "resolved": bool(canonical_jid),
+                "canonical_jid": canonical_jid,
+                "aliases": aliases,
+                "chat": chat_info,
+            }
+    except sqlite3.Error as error:
+        return {"success": False, "message": f"Failed to resolve contact identity: {error}"}
+

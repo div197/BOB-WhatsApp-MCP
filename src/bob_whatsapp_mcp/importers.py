@@ -137,6 +137,22 @@ def unify_lid_chats(state_dir: Path | None = None, *, dry_run: bool = False) -> 
                 if _table_exists(conn, table):
                     conn.execute(f"UPDATE OR IGNORE {table} SET chat_jid = ? WHERE chat_jid = ?", (pn_jid, lid_jid))
                     conn.execute(f"DELETE FROM {table} WHERE chat_jid = ?", (lid_jid,))
+            if _table_exists(conn, "contact_identities"):
+                label = "" if _is_unresolved_name(lid_name, lid_user) else (lid_name or "")
+                conn.execute("UPDATE OR IGNORE contact_identities SET canonical_jid = ? WHERE canonical_jid = ?", (pn_jid, lid_jid))
+                conn.execute("DELETE FROM contact_identities WHERE canonical_jid = ?", (lid_jid,))
+                for alias, kind in ((pn_jid, "pn"), (lid_jid, "lid")):
+                    conn.execute(
+                        """
+                        INSERT INTO contact_identities(canonical_jid, alias_jid, identity_kind, display_label, updated_at)
+                        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+                        ON CONFLICT(canonical_jid, alias_jid) DO UPDATE SET
+                          identity_kind = excluded.identity_kind,
+                          display_label = CASE WHEN excluded.display_label <> '' THEN excluded.display_label ELSE contact_identities.display_label END,
+                          updated_at = CURRENT_TIMESTAMP
+                        """,
+                        (pn_jid, alias, kind, label),
+                    )
             conn.execute("DELETE FROM chats WHERE jid = ?", (lid_jid,))
         if not dry_run:
             conn.commit()

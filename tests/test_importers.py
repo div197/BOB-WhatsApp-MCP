@@ -26,6 +26,12 @@ def main() -> None:
             msg.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
+                CREATE TABLE contact_identities (
+                    canonical_jid TEXT NOT NULL, alias_jid TEXT NOT NULL,
+                    identity_kind TEXT NOT NULL, display_label TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (canonical_jid, alias_jid)
+                );
                 CREATE TABLE messages (
                     id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TEXT,
                     is_from_me INTEGER, media_type TEXT, filename TEXT,
@@ -63,6 +69,13 @@ def main() -> None:
                 "SELECT chat_jid FROM messages_fts WHERE messages_fts MATCH 'only'"
             ).fetchone()
             assert fts_hit is not None and fts_hit[0] == "15550001111@s.whatsapp.net"
+            linked_aliases = {
+                row[0]
+                for row in msg.execute(
+                    "SELECT alias_jid FROM contact_identities WHERE canonical_jid='15550001111@s.whatsapp.net'"
+                ).fetchall()
+            }
+            assert linked_aliases == {"15550001111@s.whatsapp.net", "10000001@lid"}
 
         zip_path = Path(directory) / "WhatsApp Chat - Alice.zip"
         with zipfile.ZipFile(zip_path, "w") as zf:

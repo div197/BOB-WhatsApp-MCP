@@ -66,7 +66,7 @@ bob-whatsapp setup --client antigravity
 # Supported: antigravity, claude-code, claude-desktop, codex, gemini, cursor, windsurf, vscode, all
 ```
 
-Pass `--toolset core` (default, 27 tools), `--toolset social` (89 tools), `--toolset orchestrator` (60 tools), or `--toolset full` (122 tools).
+Pass `--toolset core` (default, 28 tools), `--toolset progressive` (12 tools with lazy catalog discovery), `--toolset social` (90 tools), `--toolset orchestrator` (61 tools), or `--toolset full` (125 tools).
 
 ## Sidecar Mode vs. 24/7 Background Service
 

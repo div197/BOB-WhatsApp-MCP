@@ -18,6 +18,7 @@ from bob_whatsapp_mcp.bridge_manager import (
     is_session_paired,
     probe_bridge_status,
     read_runtime_metadata,
+    resolve_uds_socket_path,
     service_status,
     uninstall_service,
 )
@@ -93,6 +94,9 @@ def _cmd_up(args: argparse.Namespace) -> int:
         "--token-file",
         str(state_dir / "bridge.token"),
     ]
+    uds_socket = resolve_uds_socket_path(state_dir)
+    if uds_socket:
+        cmd.extend(["--uds", uds_socket])
     if args.proxy:
         cmd.extend(["--proxy", args.proxy.strip()])
     completed = subprocess.run(cmd, cwd=str(store_dir.parent), check=False)
@@ -152,7 +156,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         "paired": is_session_paired(state_dir),
         "bridge_binary": str(bridge_bin) if bridge_bin else None,
         "bridge_live": live is not None,
+        "bridge_uds_path": (meta or {}).get("uds_path"),
         "bridge_status": live,
+        "protocol_warnings": (live or {}).get("protocol", {}).get("warnings", []),
         "ffmpeg_available": shutil.which("ffmpeg") is not None,
         "gpg_available": shutil.which("gpg") is not None,
         "secret_backend": detect_secret_backend(),

@@ -18,7 +18,12 @@ from bob_whatsapp_mcp.paths import sqlite_ro_uri
 from bob_whatsapp_mcp.runtime_control import DraftStore, RuntimeControl
 from bob_whatsapp_mcp.orchestration import OrchestrationStore
 from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
-from bob_whatsapp_mcp.toolsets import normalize_toolset, tools_to_remove
+from bob_whatsapp_mcp.toolsets import (
+    normalize_toolset,
+    tools_for_toolset,
+    tools_to_remove,
+    toolset_tags,
+)
 
 RUNTIME = RuntimeControl.from_environment()
 DRAFTS = DraftStore(RUNTIME.state_dir)
@@ -35,6 +40,7 @@ os.environ["WHATSAPP_BRIDGE_TOKEN_FILE"] = str(RUNTIME.state_dir / "bridge.token
 from bob_whatsapp_mcp import whatsapp as _whatsapp_module
 from bob_whatsapp_mcp.whatsapp import (
     search_contacts as whatsapp_search_contacts,
+    resolve_contact_identity as whatsapp_resolve_contact_identity,
     list_messages as whatsapp_list_messages,
     list_chats as whatsapp_list_chats,
     get_chat as whatsapp_get_chat,
@@ -92,21 +98,37 @@ _MANAGED_BRIDGE_SETTINGS: dict[str, Any] = {
 }
 
 
-def _sync_runtime_targets(api_base_url: str) -> None:
+def _sync_runtime_targets(
+    api_base_url: str,
+    uds_path: str = "",
+    *,
+    enable_bridge_reads: bool = False,
+) -> None:
     normalized = api_base_url.rstrip("/")
     os.environ["BOB_WHATSAPP_API_BASE_URL"] = normalized
     os.environ["WHATSAPP_API_BASE_URL"] = normalized
     _whatsapp_module.WHATSAPP_API_BASE_URL = normalized
     object.__setattr__(RUNTIME.profile, "bridge_api_base_url", normalized)
+    if uds_path:
+        os.environ["BOB_WHATSAPP_BRIDGE_UDS"] = uds_path
+        _whatsapp_module.WHATSAPP_BRIDGE_UDS = uds_path
+    if enable_bridge_reads or uds_path:
+        os.environ["BOB_WHATSAPP_READ_VIA_BRIDGE"] = "1"
+        _whatsapp_module.WHATSAPP_READ_VIA_BRIDGE = True
 
 
-async def _watch_bridge_events_sse(api_base_url: str) -> None:
+async def _watch_bridge_events_sse(api_base_url: str, uds_path: str = "") -> None:
     """Forward metadata-only bridge SSE events to MCP 2026-07-28 ResourceUpdated subscriptions."""
     import httpx
 
-    stream_url = f"{api_base_url.rstrip('/')}/events/stream"
+    client_kwargs: Dict[str, Any] = {"timeout": None}
+    if uds_path:
+        client_kwargs["transport"] = httpx.AsyncHTTPTransport(uds=uds_path)
+        stream_url = "http://bob-bridge.local/api/events/stream"
+    else:
+        stream_url = f"{api_base_url.rstrip('/')}/events/stream"
     try:
-        async with httpx.AsyncClient(timeout=None) as client:
+        async with httpx.AsyncClient(**client_kwargs) as client:
             async with client.stream("GET", stream_url, headers=_whatsapp_module._bridge_headers()) as resp:
                 if resp.status_code != 200:
                     return
@@ -137,10 +159,10 @@ async def _server_lifespan(_server: MCPServer):
             auto_start=True,
         )
         if managed is not None:
-            _sync_runtime_targets(managed.api_base_url)
+            _sync_runtime_targets(managed.api_base_url, managed.uds_path, enable_bridge_reads=True)
     if managed is not None:
         async with anyio.create_task_group() as tg:
-            tg.start_soon(_watch_bridge_events_sse, managed.api_base_url)
+            tg.start_soon(_watch_bridge_events_sse, managed.api_base_url, managed.uds_path)
             try:
                 yield
             finally:
@@ -245,7 +267,7 @@ def _active_tool_count() -> int:
     try:
         return len(getattr(mcp, "_tool_manager").list_tools())
     except Exception:
-        return 122
+        return 125
 
 
 def _diagnostic_error(message: str) -> Dict[str, Any]:
@@ -590,6 +612,18 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Dict[str, Any]:
         return blocked
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
     return {"success": chat is not None, "chat": _to_mcp_value(chat)}
+
+
+@mcp.tool(annotations=LOCAL_READ)
+def resolve_contact_identity(identifier: str) -> Dict[str, Any]:
+    """Resolve a phone number, @lid, @username, BSUID, or contact name across aliases.
+
+    Args:
+        identifier: Phone number, WhatsApp JID, @lid, @username, BSUID, or contact name
+    """
+    if blocked := _read_denied("resolve_contact_identity", identifier):
+        return blocked
+    return _to_mcp_value(whatsapp_resolve_contact_identity(identifier))
 
 @mcp.tool(annotations=LOCAL_READ)
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> Dict[str, Any]:
@@ -2276,7 +2310,111 @@ def requeue_dead_letter_work(
     except ValueError as error:
         return {"success": False, "message": str(error)}
 
-_ALL_REGISTERED_TOOLS = tuple(tool.name for tool in getattr(mcp, "_tool_manager").list_tools()) if hasattr(mcp, "_tool_manager") else ()
+
+@mcp.tool(annotations=LOCAL_READ)
+def discover_whatsapp_tools(
+    query: str = "",
+    toolset: str = "full",
+    read_only_only: bool = False,
+    include_parameters: bool = False,
+    limit: int = 30,
+) -> Dict[str, Any]:
+    """Discover available WhatsApp MCP tools and schemas lazily without overflowing context.
+
+    Args:
+        query: Optional case-insensitive filter matching tool name or description
+        toolset: Scope to filter within (progressive, core, social, orchestrator, full)
+        read_only_only: When True, return only read-only tools
+        include_parameters: Include full JSON Schema and docstring for matched tools
+        limit: Maximum number of matching tools to return (1-125, default 30)
+    """
+    if blocked := _read_denied("discover_whatsapp_tools", query):
+        return blocked
+    try:
+        selected = normalize_toolset(toolset)
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
+    allowed = tools_for_toolset(selected)
+    needle = (query or "").strip().lower()
+    cap = max(1, min(limit, 125))
+    matches: list[Dict[str, Any]] = []
+    for name in sorted(allowed):
+        tool = _TOOL_CATALOG.get(name)
+        if tool is None:
+            continue
+        ann = getattr(tool, "annotations", None)
+        is_read_only = bool(getattr(ann, "readOnlyHint", False))
+        is_destructive = bool(getattr(ann, "destructiveHint", False))
+        if read_only_only and not is_read_only:
+            continue
+        desc = (getattr(tool, "description", None) or "").strip()
+        if needle and needle not in name.lower() and needle not in desc.lower():
+            continue
+        first_line = next((line.strip() for line in desc.splitlines() if line.strip()), "")
+        params = getattr(tool, "parameters", None) or {}
+        entry: Dict[str, Any] = {
+            "name": name,
+            "summary": first_line,
+            "read_only": is_read_only,
+            "destructive": is_destructive,
+            "requires_confirm": "confirm" in (params.get("properties") or {}),
+            "required_arguments": list(params.get("required") or ()),
+            "toolsets": toolset_tags(name),
+        }
+        if include_parameters:
+            entry["description"] = desc
+            entry["parameters"] = params
+        matches.append(entry)
+    return {
+        "success": True,
+        "active_toolset": _ACTIVE_TOOLSET,
+        "filtered_toolset": selected,
+        "total_matching": len(matches),
+        "tools": matches[:cap],
+    }
+
+
+@mcp.tool(annotations=WHATSAPP_DESTRUCTIVE)
+async def invoke_governed_tool(
+    tool_name: str,
+    arguments: Optional[Dict[str, Any]] = None,
+    ctx: Optional[Context] = None,
+) -> Dict[str, Any]:
+    """Invoke any cataloged WhatsApp MCP tool while preserving all schema and confirm=true gates.
+
+    Args:
+        tool_name: Exact name of a tool returned by discover_whatsapp_tools
+        arguments: JSON object of arguments for the target tool (must include confirm=true when required)
+    """
+    target_name = (tool_name or "").strip()
+    if not target_name:
+        return {"success": False, "message": "tool_name is required"}
+    if target_name in {"invoke_governed_tool"}:
+        return {"success": False, "message": "Recursive invocation of invoke_governed_tool is not allowed"}
+    tool = _TOOL_CATALOG.get(target_name)
+    if tool is None:
+        return {
+            "success": False,
+            "message": f"Unknown tool {target_name!r}. Call discover_whatsapp_tools first.",
+        }
+    args = dict(arguments or {})
+    try:
+        result = await tool.run(args, context=ctx, convert_result=False)
+    except Exception as exc:
+        return {
+            "success": False,
+            "tool_name": target_name,
+            "message": f"Tool invocation failed: {exc}",
+        }
+    payload = _to_mcp_value(result)
+    if isinstance(payload, dict):
+        payload.setdefault("invoked_tool", target_name)
+        return payload
+    return {"success": True, "invoked_tool": target_name, "result": payload}
+
+
+_TOOL_CATALOG = {tool.name: tool for tool in getattr(mcp, "_tool_manager").list_tools()} if hasattr(mcp, "_tool_manager") else {}
+_ALL_REGISTERED_TOOLS = tuple(_TOOL_CATALOG.keys())
 
 
 def apply_toolset(toolset: str | None) -> str:
@@ -2290,10 +2428,19 @@ def apply_toolset(toolset: str | None) -> str:
     except RuntimeError:
         loop = None
     if loop is None:
-        current = [tool.name for tool in asyncio.run(mcp.list_tools())]
+        current_names = {tool.name for tool in asyncio.run(mcp.list_tools())}
     else:
-        current = list(_ALL_REGISTERED_TOOLS)
-    for name in tools_to_remove(current, normalized):
+        current_names = set(getattr(getattr(mcp, "_tool_manager", None), "_tools", {}).keys()) or set(_ALL_REGISTERED_TOOLS)
+
+    allowed = tools_for_toolset(normalized)
+    tool_manager = getattr(mcp, "_tool_manager", None)
+    if tool_manager is not None and hasattr(tool_manager, "_tools"):
+        for name in allowed - current_names:
+            catalog_tool = _TOOL_CATALOG.get(name)
+            if catalog_tool is not None:
+                tool_manager._tools[name] = catalog_tool
+
+    for name in tools_to_remove(allowed | current_names, normalized):
         try:
             mcp.remove_tool(name)
         except Exception:

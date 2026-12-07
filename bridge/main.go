@@ -765,6 +765,9 @@ func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time
 		 last_message_time = MAX(chats.last_message_time, excluded.last_message_time)`,
 		jid, name, lastMessageTime,
 	)
+	if err == nil && jid != "" && !strings.HasSuffix(jid, "@g.us") && !strings.HasSuffix(jid, "@broadcast") && !strings.HasSuffix(jid, "@newsletter") {
+		_ = store.upsertContactIdentity(jid, jid, classifyIdentityKind(jid), name)
+	}
 	return err
 }
 
@@ -2582,8 +2585,17 @@ func startRESTServer(client *whatsmeow.Client, messageStore *MessageStore, port 
 }
 
 func startRESTServerWithToken(client *whatsmeow.Client, messageStore *MessageStore, port int, bridgeToken string) (*http.Server, <-chan error, error) {
+	return startRESTServerWithUDS(client, messageStore, port, bridgeToken, "")
+}
+
+func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore, port int, bridgeToken, udsPath string) (*http.Server, <-chan error, error) {
 	listener, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
+		return nil, nil, err
+	}
+	udsListener, err := listenUDS(udsPath)
+	if err != nil {
+		_ = listener.Close()
 		return nil, nil, err
 	}
 	mux := http.NewServeMux()
@@ -2595,10 +2607,12 @@ func startRESTServerWithToken(client *whatsmeow.Client, messageStore *MessageSto
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"success":    true,
-			"connected":  client.IsConnected(),
-			"logged_in":  client.IsLoggedIn(),
-			"operations": messageStore.operationalSummary(),
+			"success":     true,
+			"connected":   client.IsConnected(),
+			"logged_in":   client.IsLoggedIn(),
+			"uds_enabled": udsListener != nil,
+			"operations":  messageStore.operationalSummary(),
+			"protocol":    whatsmeowProtocolHealth(messageStore),
 		})
 	})
 
@@ -4143,6 +4157,7 @@ func startRESTServerWithToken(client *whatsmeow.Client, messageStore *MessageSto
 	})
 
 	registerExtensionRoutes(mux, client, messageStore, waLog.Stdout("Extensions", "WARN", true))
+	registerReadRoutes(mux, client, messageStore)
 
 	server := &http.Server{
 		Addr:              listener.Addr().String(),
@@ -4153,8 +4168,15 @@ func startRESTServerWithToken(client *whatsmeow.Client, messageStore *MessageSto
 		IdleTimeout:       30 * time.Second,
 	}
 
-	serverExit := make(chan error, 1)
+	serverExit := make(chan error, 2)
 	go func() { serverExit <- server.Serve(listener) }()
+	if udsListener != nil {
+		go func() {
+			if err := server.Serve(udsListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serverExit <- err
+			}
+		}()
+	}
 	return server, serverExit, nil
 }
 
@@ -4188,6 +4210,29 @@ func runBridge() int {
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Invalid bridge configuration: %v\n", err)
 		return 2
+	}
+	if cfg.showHelp {
+		fmt.Print(bridgeUsageText())
+		return 0
+	}
+	if cfg.showVersion {
+		fmt.Printf("bob-whatsapp-bridge %s\n", bridgeVersion)
+		return 0
+	}
+	if cfg.printConfig {
+		encoded, _ := json.MarshalIndent(map[string]interface{}{
+			"bridge_version": bridgeVersion,
+			"store_dir":      cfg.storeDir,
+			"port":           cfg.port,
+			"uds_path":       cfg.udsPath,
+			"runtime_file":   cfg.runtimeFile,
+			"token_file":     cfg.tokenFile,
+			"proxy_url":      cfg.proxyURL,
+			"qr_web":         cfg.qrWeb,
+			"pair_only":      cfg.pairOnly,
+		}, "", "  ")
+		fmt.Println(string(encoded))
+		return 0
 	}
 
 	// Set up logger
@@ -4273,12 +4318,41 @@ func runBridge() int {
 	client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
+			rawChat, rawSender, rawSenderAlt, rawRecipientAlt := v.Info.Chat, v.Info.Sender, v.Info.SenderAlt, v.Info.RecipientAlt
 			canonicalizeMessageSource(context.Background(), client, &v.Info.MessageSource)
+			messageStore.recordMessageSourceIdentities(
+				v.Info.IsGroup, v.Info.IsFromMe,
+				v.Info.Chat, v.Info.Sender,
+				rawChat, rawSender, rawSenderAlt, rawRecipientAlt,
+				v.Info.PushName,
+			)
 			// Process regular messages
 			handleMessage(client, messageStore, v, logger)
 
 		case *events.HistorySync:
+			var rawConversationIDs []string
+			if v.Data != nil {
+				rawConversationIDs = make([]string, len(v.Data.Conversations))
+				for idx, conv := range v.Data.Conversations {
+					if conv != nil && conv.ID != nil {
+						rawConversationIDs[idx] = *conv.ID
+					}
+				}
+			}
 			canonicalizeHistorySync(context.Background(), client, v)
+			if v.Data != nil {
+				for idx, conv := range v.Data.Conversations {
+					if conv != nil && conv.ID != nil && *conv.ID != "" {
+						canonID := *conv.ID
+						if !strings.HasSuffix(canonID, "@g.us") && !strings.HasSuffix(canonID, "@broadcast") && !strings.HasSuffix(canonID, "@newsletter") {
+							_ = messageStore.upsertContactIdentity(canonID, canonID, classifyIdentityKind(canonID), "")
+							if idx < len(rawConversationIDs) && rawConversationIDs[idx] != "" && rawConversationIDs[idx] != canonID {
+								_ = messageStore.upsertContactIdentity(canonID, rawConversationIDs[idx], classifyIdentityKind(rawConversationIDs[idx]), "")
+							}
+						}
+					}
+				}
+			}
 			// Process history sync events
 			handleHistorySync(client, messageStore, v, logger)
 
@@ -4405,15 +4479,16 @@ func runBridge() int {
 		return 0
 	}
 
-	server, serverExit, err := startRESTServerWithToken(client, messageStore, cfg.port, loadBridgeToken(cfg.tokenFile))
+	server, serverExit, err := startRESTServerWithUDS(client, messageStore, cfg.port, loadBridgeToken(cfg.tokenFile), cfg.udsPath)
 	if err != nil {
 		logger.Errorf("Could not bind the loopback REST API: %v", err)
 		client.Disconnect()
 		return 1
 	}
 	defer server.Close()
+	defer removeUDSSocketFile(cfg.udsPath)
 
-	if err := writeRuntimeFile(cfg.runtimeFile, server.Addr, cfg.storeDir); err != nil {
+	if err := writeRuntimeFileWithUDS(cfg.runtimeFile, server.Addr, cfg.storeDir, cfg.udsPath); err != nil {
 		logger.Errorf("Failed to write bridge runtime metadata: %v", err)
 		client.Disconnect()
 		return 1

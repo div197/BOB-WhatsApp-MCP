@@ -5,11 +5,13 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
+import socketserver
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
+from urllib.parse import urlparse
 
 import anyio
 
@@ -201,11 +203,112 @@ async def test_sse_to_mcp_subscription_bus() -> None:
         server.server_close()
 
 
+def test_bridge_read_gateway_and_uds() -> None:
+    expected_token = "synthetic-bridge-read-token"
+
+    class _ReadHandler(BaseHTTPRequestHandler):
+        def address_string(self) -> str:
+            return "local"
+
+        def do_GET(self) -> None:
+            if self.headers.get("X-BOB-Bridge-Token") != expected_token:
+                self.send_response(401)
+                self.end_headers()
+                return
+            parsed = urlparse(self.path)
+            if parsed.path == "/api/reads/chats":
+                payload = {
+                    "success": True,
+                    "chats": [
+                        {
+                            "jid": "15551112222@s.whatsapp.net",
+                            "name": "Gateway Contact",
+                            "last_message_time": "2026-10-02T12:00:00Z",
+                            "last_message": "From bridge gateway",
+                            "last_sender": "15551112222",
+                            "last_is_from_me": False,
+                        }
+                    ],
+                }
+            elif parsed.path == "/api/reads/identities":
+                payload = {
+                    "success": True,
+                    "query": "@gateway.user",
+                    "resolved": True,
+                    "canonical_jid": "15551112222@s.whatsapp.net",
+                    "aliases": [
+                        {"alias_jid": "15551112222@s.whatsapp.net", "identity_kind": "pn", "display_label": "Gateway Contact"},
+                        {"alias_jid": "@gateway.user", "identity_kind": "username", "display_label": "Gateway Contact"},
+                    ],
+                    "chat": {"jid": "15551112222@s.whatsapp.net", "name": "Gateway Contact", "last_message_time": "2026-10-02T12:00:00Z"},
+                }
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args: object) -> None:
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _ReadHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    prev_url = whatsapp.WHATSAPP_API_BASE_URL
+    prev_flag = whatsapp.WHATSAPP_READ_VIA_BRIDGE
+    prev_uds = whatsapp.WHATSAPP_BRIDGE_UDS
+    prev_tok = os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN")
+    os.environ["BOB_WHATSAPP_BRIDGE_TOKEN"] = expected_token
+    whatsapp.WHATSAPP_API_BASE_URL = f"http://127.0.0.1:{port}/api"
+    whatsapp.WHATSAPP_READ_VIA_BRIDGE = True
+    try:
+        chats = whatsapp.list_chats()
+        assert len(chats) == 1 and chats[0].name == "Gateway Contact"
+        resolved = whatsapp.resolve_contact_identity("@gateway.user")
+        assert resolved["resolved"] is True and resolved["canonical_jid"] == "15551112222@s.whatsapp.net"
+
+        unix_server_cls = getattr(socketserver, "UnixStreamServer", None)
+        if unix_server_cls is not None:
+            with tempfile.TemporaryDirectory() as sock_dir:
+                sock_path = str(Path(sock_dir) / "b.sock")
+                if len(sock_path.encode("utf-8")) <= 95:
+                    uds_server = unix_server_cls(sock_path, _ReadHandler)
+                    uds_thread = threading.Thread(target=uds_server.serve_forever, daemon=True)
+                    uds_thread.start()
+                    whatsapp.WHATSAPP_BRIDGE_UDS = sock_path
+                    try:
+                        uds_chats = whatsapp.list_chats()
+                        assert len(uds_chats) == 1 and uds_chats[0].jid == "15551112222@s.whatsapp.net"
+                        uds_id = whatsapp.resolve_contact_identity("@gateway.user")
+                        assert uds_id["canonical_jid"] == "15551112222@s.whatsapp.net"
+                    finally:
+                        uds_server.shutdown()
+                        uds_server.server_close()
+    finally:
+        whatsapp.WHATSAPP_API_BASE_URL = prev_url
+        whatsapp.WHATSAPP_READ_VIA_BRIDGE = prev_flag
+        whatsapp.WHATSAPP_BRIDGE_UDS = prev_uds
+        if prev_tok is None:
+            os.environ.pop("BOB_WHATSAPP_BRIDGE_TOKEN", None)
+        else:
+            os.environ["BOB_WHATSAPP_BRIDGE_TOKEN"] = prev_tok
+        server.shutdown()
+        server.server_close()
+
+
 def main() -> None:
     test_smriti_hybrid_and_security()
     test_poll_aggregation_and_secrets_status()
+    test_bridge_read_gateway_and_uds()
     anyio.run(test_sse_to_mcp_subscription_bus)
-    print("PASS: Smriti hybrid retrieval, poll vote aggregation, secret store, and SSE->MCP subscription bus")
+    print("PASS: Smriti hybrid retrieval, poll vote aggregation, secret store, UDS read gateway, and SSE->MCP subscription bus")
 
 
 if __name__ == "__main__":

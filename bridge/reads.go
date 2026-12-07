@@ -1,0 +1,1276 @@
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.mau.fi/whatsmeow"
+)
+
+func writeReadJSON(w http.ResponseWriter, statusCode int, payload interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func parseReadIntParam(r *http.Request, name string, fallback, minVal, maxVal int) int {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil {
+		return fallback
+	}
+	if parsed < minVal {
+		return minVal
+	}
+	if parsed > maxVal {
+		return maxVal
+	}
+	return parsed
+}
+
+func parseReadBoolParam(r *http.Request, name string, fallback bool) bool {
+	raw := strings.TrimSpace(strings.ToLower(r.URL.Query().Get(name)))
+	switch raw {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
+}
+
+func formatDBTimestamp(value interface{}) string {
+	switch v := value.(type) {
+	case nil:
+		return ""
+	case time.Time:
+		if v.IsZero() {
+			return ""
+		}
+		return v.UTC().Format(time.RFC3339Nano)
+	case []byte:
+		return formatTimestampString(string(v))
+	case string:
+		return formatTimestampString(v)
+	default:
+		return formatTimestampString(fmt.Sprint(v))
+	}
+}
+
+func formatTimestampString(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999 -0700 MST",
+		"2006-01-02 15:04:05 -0700 MST",
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05.999999999-07:00",
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05",
+	} {
+		if parsed, err := time.Parse(layout, trimmed); err == nil {
+			return parsed.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	return trimmed
+}
+
+func decodeStructuredJSON(raw string) map[string]interface{} {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "{}" {
+		return map[string]interface{}{}
+	}
+	var decoded map[string]interface{}
+	if err := json.Unmarshal([]byte(trimmed), &decoded); err == nil && decoded != nil {
+		return decoded
+	}
+	return map[string]interface{}{}
+}
+
+func scanChatRecord(rows *sql.Rows) (map[string]interface{}, error) {
+	var (
+		jid          string
+		name         sql.NullString
+		lastTime     interface{}
+		lastMessage  sql.NullString
+		lastSender   sql.NullString
+		lastIsFromMe sql.NullBool
+	)
+	if err := rows.Scan(&jid, &name, &lastTime, &lastMessage, &lastSender, &lastIsFromMe); err != nil {
+		return nil, err
+	}
+	var nameVal interface{}
+	if name.Valid {
+		nameVal = name.String
+	}
+	var lastTimeVal interface{}
+	if formatted := formatDBTimestamp(lastTime); formatted != "" {
+		lastTimeVal = formatted
+	}
+	var lastMsgVal interface{}
+	if lastMessage.Valid {
+		lastMsgVal = lastMessage.String
+	}
+	var lastSenderVal interface{}
+	if lastSender.Valid {
+		lastSenderVal = lastSender.String
+	}
+	var lastFromMeVal interface{}
+	if lastIsFromMe.Valid {
+		lastFromMeVal = lastIsFromMe.Bool
+	}
+	return map[string]interface{}{
+		"jid":               jid,
+		"name":              nameVal,
+		"last_message_time": lastTimeVal,
+		"last_message":      lastMsgVal,
+		"last_sender":       lastSenderVal,
+		"last_is_from_me":   lastFromMeVal,
+	}, nil
+}
+
+type bridgeReadMessage struct {
+	payload   map[string]interface{}
+	chatJID   string
+	id        string
+	timestamp string
+	sortOrder float64
+}
+
+func timestampOrderFloat(iso string) float64 {
+	if parsed, err := time.Parse(time.RFC3339Nano, iso); err == nil {
+		return float64(parsed.UnixNano()) / 1e9
+	}
+	if parsed, err := time.Parse(time.RFC3339, iso); err == nil {
+		return float64(parsed.Unix())
+	}
+	return 0
+}
+
+func scanMessageRecord(rows *sql.Rows) (bridgeReadMessage, error) {
+	var (
+		tsRaw           interface{}
+		sender          sql.NullString
+		chatName        sql.NullString
+		content         sql.NullString
+		isFromMe        bool
+		chatJID         string
+		id              string
+		mediaType       sql.NullString
+		messageKind     sql.NullString
+		structuredRaw   sql.NullString
+		quotedMsgID     sql.NullString
+		quotedSenderJID sql.NullString
+		isForwarded     bool
+		forwardingScore int
+	)
+	if err := rows.Scan(
+		&tsRaw,
+		&sender,
+		&chatName,
+		&content,
+		&isFromMe,
+		&chatJID,
+		&id,
+		&mediaType,
+		&messageKind,
+		&structuredRaw,
+		&quotedMsgID,
+		&quotedSenderJID,
+		&isForwarded,
+		&forwardingScore,
+	); err != nil {
+		return bridgeReadMessage{}, err
+	}
+	tsISO := formatDBTimestamp(tsRaw)
+	var chatNameVal, mediaVal, kindVal, quotedIDVal, quotedSenderVal interface{}
+	if chatName.Valid {
+		chatNameVal = chatName.String
+	}
+	if mediaType.Valid && mediaType.String != "" {
+		mediaVal = mediaType.String
+	}
+	if messageKind.Valid && messageKind.String != "" {
+		kindVal = messageKind.String
+	}
+	if quotedMsgID.Valid && quotedMsgID.String != "" {
+		quotedIDVal = quotedMsgID.String
+	}
+	if quotedSenderJID.Valid && quotedSenderJID.String != "" {
+		quotedSenderVal = quotedSenderJID.String
+	}
+	record := map[string]interface{}{
+		"timestamp":         tsISO,
+		"sender":            sender.String,
+		"chat_name":         chatNameVal,
+		"content":           content.String,
+		"is_from_me":        isFromMe,
+		"chat_jid":          chatJID,
+		"id":                id,
+		"media_type":        mediaVal,
+		"message_kind":      kindVal,
+		"structured_data":   decodeStructuredJSON(structuredRaw.String),
+		"quoted_message_id": quotedIDVal,
+		"quoted_sender_jid": quotedSenderVal,
+		"is_forwarded":      isForwarded,
+		"forwarding_score":  forwardingScore,
+	}
+	return bridgeReadMessage{
+		payload:   record,
+		chatJID:   chatJID,
+		id:        id,
+		timestamp: tsISO,
+		sortOrder: timestampOrderFloat(tsISO),
+	}, nil
+}
+
+const messageTimestampJulianExpr = `COALESCE(julianday(messages.timestamp), julianday(substr(messages.timestamp, 1, 19)))`
+
+const readMessageSelectCols = `messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me,
+	chats.jid, messages.id, messages.media_type, COALESCE(messages.message_kind, ''),
+	COALESCE(messages.structured_data, '{}'), COALESCE(messages.quoted_message_id, ''),
+	COALESCE(messages.quoted_sender_jid, ''), COALESCE(messages.is_forwarded, 0),
+	COALESCE(messages.forwarding_score, 0)`
+
+func fetchMessageContextFromDB(db *sql.DB, messageID, chatJID string, before, after int) (bridgeReadMessage, []bridgeReadMessage, []bridgeReadMessage, int, error) {
+	filters := "messages.id = ?"
+	params := []interface{}{messageID}
+	if strings.TrimSpace(chatJID) != "" {
+		filters += " AND messages.chat_jid = ?"
+		params = append(params, chatJID)
+	}
+	targetRows, err := db.Query(
+		`SELECT `+readMessageSelectCols+` FROM messages JOIN chats ON messages.chat_jid = chats.jid WHERE `+filters+` ORDER BY messages.chat_jid LIMIT 2`,
+		params...,
+	)
+	if err != nil {
+		return bridgeReadMessage{}, nil, nil, http.StatusInternalServerError, err
+	}
+	var targets []bridgeReadMessage
+	for targetRows.Next() {
+		item, scanErr := scanMessageRecord(targetRows)
+		if scanErr != nil {
+			targetRows.Close()
+			return bridgeReadMessage{}, nil, nil, http.StatusInternalServerError, scanErr
+		}
+		targets = append(targets, item)
+	}
+	if err := targetRows.Close(); err != nil {
+		return bridgeReadMessage{}, nil, nil, http.StatusInternalServerError, err
+	}
+	if len(targets) == 0 {
+		return bridgeReadMessage{}, nil, nil, http.StatusNotFound, fmt.Errorf("Message with ID %s not found", messageID)
+	}
+	if len(targets) > 1 {
+		return bridgeReadMessage{}, nil, nil, http.StatusConflict, fmt.Errorf("Message ID %s exists in multiple chats; provide chat_jid", messageID)
+	}
+	target := targets[0]
+
+	beforeRows, err := db.Query(
+		`SELECT `+readMessageSelectCols+` FROM messages JOIN chats ON messages.chat_jid = chats.jid
+		 WHERE messages.chat_jid = ? AND (
+			`+messageTimestampJulianExpr+` < julianday(?) OR
+			(`+messageTimestampJulianExpr+` = julianday(?) AND messages.id < ?)
+		 )
+		 ORDER BY `+messageTimestampJulianExpr+` DESC, messages.id DESC LIMIT ?`,
+		target.chatJID, target.timestamp, target.timestamp, target.id, before,
+	)
+	if err != nil {
+		return bridgeReadMessage{}, nil, nil, http.StatusInternalServerError, err
+	}
+	var beforeList []bridgeReadMessage
+	for beforeRows.Next() {
+		item, scanErr := scanMessageRecord(beforeRows)
+		if scanErr == nil {
+			beforeList = append(beforeList, item)
+		}
+	}
+	_ = beforeRows.Close()
+	for i, j := 0, len(beforeList)-1; i < j; i, j = i+1, j-1 {
+		beforeList[i], beforeList[j] = beforeList[j], beforeList[i]
+	}
+
+	afterRows, err := db.Query(
+		`SELECT `+readMessageSelectCols+` FROM messages JOIN chats ON messages.chat_jid = chats.jid
+		 WHERE messages.chat_jid = ? AND (
+			`+messageTimestampJulianExpr+` > julianday(?) OR
+			(`+messageTimestampJulianExpr+` = julianday(?) AND messages.id > ?)
+		 )
+		 ORDER BY `+messageTimestampJulianExpr+` ASC, messages.id ASC LIMIT ?`,
+		target.chatJID, target.timestamp, target.timestamp, target.id, after,
+	)
+	if err != nil {
+		return bridgeReadMessage{}, nil, nil, http.StatusInternalServerError, err
+	}
+	var afterList []bridgeReadMessage
+	for afterRows.Next() {
+		item, scanErr := scanMessageRecord(afterRows)
+		if scanErr == nil {
+			afterList = append(afterList, item)
+		}
+	}
+	_ = afterRows.Close()
+
+	return target, beforeList, afterList, http.StatusOK, nil
+}
+
+func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *MessageStore) {
+	if mux == nil || messageStore == nil || messageStore.db == nil {
+		return
+	}
+
+	mux.HandleFunc("/api/reads/health", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var chatCount, msgCount, identityCount int
+		_ = messageStore.db.QueryRow(`SELECT COUNT(*) FROM chats`).Scan(&chatCount)
+		_ = messageStore.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&msgCount)
+		_ = messageStore.db.QueryRow(`SELECT COUNT(*) FROM contact_identities`).Scan(&identityCount)
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{
+			"success":                true,
+			"message_schema_version": messageSchemaVersion,
+			"fts5_enabled":           sqliteHasFTS5(messageStore.db),
+			"chat_count":             chatCount,
+			"message_count":          msgCount,
+			"contact_identity_count": identityCount,
+			"operations":             messageStore.operationalSummary(),
+			"protocol":               whatsmeowProtocolHealth(messageStore),
+		})
+	})
+
+	mux.HandleFunc("/api/reads/chats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		query := strings.TrimSpace(r.URL.Query().Get("query"))
+		limit := parseReadIntParam(r, "limit", 20, 1, 200)
+		page := parseReadIntParam(r, "page", 0, 0, 100000)
+		includeLast := parseReadBoolParam(r, "include_last_message", true)
+		sortBy := strings.TrimSpace(r.URL.Query().Get("sort_by"))
+		if sortBy == "" {
+			sortBy = "last_active"
+		}
+		if sortBy != "last_active" && sortBy != "name" {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "sort_by must be 'last_active' or 'name'"})
+			return
+		}
+		lastCols := "messages.content, messages.sender, messages.is_from_me"
+		joinClause := `LEFT JOIN messages ON chats.jid = messages.chat_jid AND messages.rowid = (
+			SELECT candidate.rowid FROM messages candidate
+			WHERE candidate.chat_jid = chats.jid
+			ORDER BY candidate.timestamp DESC, candidate.rowid DESC LIMIT 1
+		)`
+		if !includeLast {
+			lastCols = "NULL, NULL, NULL"
+			joinClause = ""
+		}
+		var whereParts []string
+		var params []interface{}
+		if query != "" {
+			whereParts = append(whereParts, "(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)")
+			params = append(params, "%"+query+"%", "%"+query+"%")
+		}
+		whereSQL := ""
+		if len(whereParts) > 0 {
+			whereSQL = " WHERE " + strings.Join(whereParts, " AND ")
+		}
+		orderSQL := "chats.last_message_time DESC"
+		if sortBy == "name" {
+			orderSQL = "chats.name"
+		}
+		params = append(params, limit, page*limit)
+		rows, err := messageStore.db.Query(
+			fmt.Sprintf(`SELECT chats.jid, chats.name, chats.last_message_time, %s FROM chats %s%s ORDER BY %s LIMIT ? OFFSET ?`,
+				lastCols, joinClause, whereSQL, orderSQL),
+			params...,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		defer rows.Close()
+		chats := make([]map[string]interface{}, 0)
+		for rows.Next() {
+			chat, scanErr := scanChatRecord(rows)
+			if scanErr == nil {
+				chats = append(chats, chat)
+			}
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "chats": chats})
+	})
+
+	mux.HandleFunc("/api/reads/chat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+		if chatJID == "" {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "chat_jid is required"})
+			return
+		}
+		includeLast := parseReadBoolParam(r, "include_last_message", true)
+		lastCols := "m.content, m.sender, m.is_from_me"
+		joinClause := `LEFT JOIN messages m ON c.jid = m.chat_jid AND m.rowid = (
+			SELECT candidate.rowid FROM messages candidate
+			WHERE candidate.chat_jid = c.jid
+			ORDER BY candidate.timestamp DESC, candidate.rowid DESC LIMIT 1
+		)`
+		if !includeLast {
+			lastCols = "NULL, NULL, NULL"
+			joinClause = ""
+		}
+		rows, err := messageStore.db.Query(
+			fmt.Sprintf(`SELECT c.jid, c.name, c.last_message_time, %s FROM chats c %s WHERE c.jid = ? LIMIT 1`, lastCols, joinClause),
+			chatJID,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			writeReadJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "message": "Chat not found"})
+			return
+		}
+		chat, scanErr := scanChatRecord(rows)
+		if scanErr != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": scanErr.Error()})
+			return
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "chat": chat})
+	})
+
+	mux.HandleFunc("/api/reads/direct-chat", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		target := strings.TrimSpace(r.URL.Query().Get("sender_phone_number"))
+		if target == "" {
+			target = strings.TrimSpace(r.URL.Query().Get("phone"))
+		}
+		if target == "" {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "sender_phone_number is required"})
+			return
+		}
+		bare := strings.SplitN(target, "@", 2)[0]
+		rows, err := messageStore.db.Query(
+			`SELECT c.jid, c.name, c.last_message_time, m.content, m.sender, m.is_from_me
+			 FROM chats c
+			 LEFT JOIN messages m ON c.jid = m.chat_jid AND m.rowid = (
+				SELECT candidate.rowid FROM messages candidate
+				WHERE candidate.chat_jid = c.jid
+				ORDER BY candidate.timestamp DESC, candidate.rowid DESC LIMIT 1
+			 )
+			 WHERE (
+				c.jid = ? OR c.jid LIKE ? OR c.jid IN (
+					SELECT canonical_jid FROM contact_identities WHERE alias_jid = ? OR canonical_jid = ? OR alias_jid LIKE ?
+				)
+			 ) AND c.jid NOT LIKE '%@g.us'
+			 ORDER BY CASE WHEN c.jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END, COALESCE(c.last_message_time, '') DESC
+			 LIMIT 1`,
+			target, bare+"@%", target, target, bare+"@%",
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		defer rows.Close()
+		if !rows.Next() {
+			writeReadJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "message": "Direct chat not found"})
+			return
+		}
+		chat, scanErr := scanChatRecord(rows)
+		if scanErr != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": scanErr.Error()})
+			return
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "chat": chat})
+	})
+
+	mux.HandleFunc("/api/reads/contacts/search", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		query := strings.TrimSpace(r.URL.Query().Get("query"))
+		pattern := "%" + query + "%"
+		rows, err := messageStore.db.Query(
+			`SELECT jid, name FROM (
+				SELECT DISTINCT jid, name FROM chats
+				WHERE (LOWER(COALESCE(name, '')) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+				  AND jid NOT LIKE '%@g.us'
+				UNION
+				SELECT DISTINCT c.jid, COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), c.jid) AS name
+				FROM contact_identities ci
+				JOIN chats c ON c.jid = ci.canonical_jid
+				WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) OR LOWER(ci.display_label) LIKE LOWER(?))
+				  AND c.jid NOT LIKE '%@g.us'
+			)
+			ORDER BY name, jid
+			LIMIT 50`,
+			pattern, pattern, pattern, pattern,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		defer rows.Close()
+		seen := make(map[string]bool)
+		contacts := make([]map[string]interface{}, 0)
+		for rows.Next() {
+			var jid string
+			var name sql.NullString
+			if scanErr := rows.Scan(&jid, &name); scanErr != nil || seen[jid] {
+				continue
+			}
+			seen[jid] = true
+			var nameVal interface{}
+			if name.Valid {
+				nameVal = name.String
+			}
+			contacts = append(contacts, map[string]interface{}{
+				"phone_number": strings.SplitN(jid, "@", 2)[0],
+				"name":         nameVal,
+				"jid":          jid,
+			})
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "contacts": contacts})
+	})
+
+	mux.HandleFunc("/api/reads/contact-chats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		jid := strings.TrimSpace(r.URL.Query().Get("jid"))
+		if jid == "" {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "jid is required"})
+			return
+		}
+		limit := parseReadIntParam(r, "limit", 20, 1, 200)
+		page := parseReadIntParam(r, "page", 0, 0, 100000)
+		bare := strings.SplitN(jid, "@", 2)[0]
+		rows, err := messageStore.db.Query(
+			`SELECT c.jid, c.name, c.last_message_time, latest.content, latest.sender, latest.is_from_me
+			 FROM chats c
+			 LEFT JOIN messages latest ON c.jid = latest.chat_jid AND latest.rowid = (
+				SELECT candidate.rowid FROM messages candidate
+				WHERE candidate.chat_jid = c.jid
+				ORDER BY candidate.timestamp DESC, candidate.rowid DESC LIMIT 1
+			 )
+			 WHERE c.jid = ? OR EXISTS (
+				SELECT 1 FROM messages participant
+				WHERE participant.chat_jid = c.jid AND participant.sender IN (?, ?)
+			 ) OR c.jid IN (
+				SELECT canonical_jid FROM contact_identities WHERE alias_jid = ? OR canonical_jid = ?
+			 )
+			 ORDER BY c.last_message_time DESC
+			 LIMIT ? OFFSET ?`,
+			jid, jid, bare, jid, jid, limit, page*limit,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		defer rows.Close()
+		chats := make([]map[string]interface{}, 0)
+		for rows.Next() {
+			chat, scanErr := scanChatRecord(rows)
+			if scanErr == nil {
+				chats = append(chats, chat)
+			}
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "chats": chats})
+	})
+
+	mux.HandleFunc("/api/reads/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		limit := parseReadIntParam(r, "limit", 20, 1, 200)
+		page := parseReadIntParam(r, "page", 0, 0, 100000)
+		includeContext := parseReadBoolParam(r, "include_context", true)
+		ctxBefore := parseReadIntParam(r, "context_before", 1, 0, 50)
+		ctxAfter := parseReadIntParam(r, "context_after", 1, 0, 50)
+
+		var where []string
+		var params []interface{}
+		if afterRaw := strings.TrimSpace(r.URL.Query().Get("after")); afterRaw != "" {
+			afterISO := formatTimestampString(afterRaw)
+			if _, err := time.Parse(time.RFC3339Nano, afterISO); err != nil {
+				writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": fmt.Sprintf("Invalid date format for 'after': %s", afterRaw)})
+				return
+			}
+			where = append(where, messageTimestampJulianExpr+" > julianday(?)")
+			params = append(params, afterISO)
+		}
+		if beforeRaw := strings.TrimSpace(r.URL.Query().Get("before")); beforeRaw != "" {
+			beforeISO := formatTimestampString(beforeRaw)
+			if _, err := time.Parse(time.RFC3339Nano, beforeISO); err != nil {
+				writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": fmt.Sprintf("Invalid date format for 'before': %s", beforeRaw)})
+				return
+			}
+			where = append(where, messageTimestampJulianExpr+" < julianday(?)")
+			params = append(params, beforeISO)
+		}
+		if senderRaw := strings.TrimSpace(r.URL.Query().Get("sender_phone_number")); senderRaw != "" {
+			bare := strings.SplitN(senderRaw, "@", 2)[0]
+			where = append(where, "messages.sender IN (?, ?)")
+			params = append(params, senderRaw, bare)
+		}
+		if chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid")); chatJID != "" {
+			where = append(where, "messages.chat_jid = ?")
+			params = append(params, chatJID)
+		}
+		if query := strings.TrimSpace(r.URL.Query().Get("query")); query != "" {
+			where = append(where, "LOWER(messages.content) LIKE LOWER(?)")
+			params = append(params, "%"+query+"%")
+		}
+		whereSQL := ""
+		if len(where) > 0 {
+			whereSQL = " WHERE " + strings.Join(where, " AND ")
+		}
+		params = append(params, limit, page*limit)
+		rows, err := messageStore.db.Query(
+			`SELECT `+readMessageSelectCols+` FROM messages JOIN chats ON messages.chat_jid = chats.jid`+whereSQL+
+				` ORDER BY `+messageTimestampJulianExpr+` DESC, messages.id DESC, messages.chat_jid DESC LIMIT ? OFFSET ?`,
+			params...,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		var baseList []bridgeReadMessage
+		for rows.Next() {
+			item, scanErr := scanMessageRecord(rows)
+			if scanErr == nil {
+				baseList = append(baseList, item)
+			}
+		}
+		_ = rows.Close()
+
+		if !includeContext || len(baseList) == 0 {
+			out := make([]map[string]interface{}, 0, len(baseList))
+			for _, item := range baseList {
+				out = append(out, item.payload)
+			}
+			writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "messages": out})
+			return
+		}
+
+		type msgKey struct{ chatJID, id string }
+		seen := make(map[msgKey]bool)
+		var expanded []bridgeReadMessage
+		for _, item := range baseList {
+			target, beforeList, afterList, _, ctxErr := fetchMessageContextFromDB(messageStore.db, item.id, item.chatJID, ctxBefore, ctxAfter)
+			if ctxErr != nil {
+				target = item
+				beforeList, afterList = nil, nil
+			}
+			for _, candidate := range append(append(beforeList, target), afterList...) {
+				key := msgKey{chatJID: candidate.chatJID, id: candidate.id}
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				expanded = append(expanded, candidate)
+			}
+		}
+		sort.Slice(expanded, func(i, j int) bool {
+			if math.Abs(expanded[i].sortOrder-expanded[j].sortOrder) > 1e-6 {
+				return expanded[i].sortOrder > expanded[j].sortOrder
+			}
+			if expanded[i].id != expanded[j].id {
+				return expanded[i].id > expanded[j].id
+			}
+			return expanded[i].chatJID > expanded[j].chatJID
+		})
+		out := make([]map[string]interface{}, 0, len(expanded))
+		for _, item := range expanded {
+			out = append(out, item.payload)
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "messages": out})
+	})
+
+	mux.HandleFunc("/api/reads/message-context", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		messageID := strings.TrimSpace(r.URL.Query().Get("message_id"))
+		if messageID == "" {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "message_id is required"})
+			return
+		}
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+		before := parseReadIntParam(r, "before", 5, 0, 50)
+		after := parseReadIntParam(r, "after", 5, 0, 50)
+
+		target, beforeList, afterList, statusCode, err := fetchMessageContextFromDB(messageStore.db, messageID, chatJID, before, after)
+		if err != nil {
+			writeReadJSON(w, statusCode, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		beforeOut := make([]map[string]interface{}, 0, len(beforeList))
+		for _, b := range beforeList {
+			beforeOut = append(beforeOut, b.payload)
+		}
+		afterOut := make([]map[string]interface{}, 0, len(afterList))
+		for _, a := range afterList {
+			afterOut = append(afterOut, a.payload)
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{
+			"success": true,
+			"message": target.payload,
+			"before":  beforeOut,
+			"after":   afterOut,
+		})
+	})
+
+	mux.HandleFunc("/api/reads/message-state", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		messageID := strings.TrimSpace(r.URL.Query().Get("message_id"))
+		if messageID == "" {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "message_id is required"})
+			return
+		}
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+
+		filters := "id = ?"
+		params := []interface{}{messageID}
+		if chatJID != "" {
+			filters += " AND chat_jid = ?"
+			params = append(params, chatJID)
+		}
+		rows, err := messageStore.db.Query(
+			`SELECT id, chat_jid, sender, content, timestamp, is_from_me, media_type, COALESCE(filename, ''),
+			        edited_at, deleted_at, COALESCE(message_kind, ''), COALESCE(structured_data, '{}'),
+			        COALESCE(quoted_message_id, ''), COALESCE(quoted_sender_jid, ''),
+			        COALESCE(is_forwarded, 0), COALESCE(forwarding_score, 0)
+			 FROM messages WHERE `+filters+` ORDER BY timestamp DESC`,
+			params...,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		var messages []map[string]interface{}
+		var targetChats []string
+		for rows.Next() {
+			var (
+				id, cJID, sender, content, mediaType, filename string
+				tsRaw, editedRaw, deletedRaw                   interface{}
+				isFromMe, isForwarded                          bool
+				kind, structRaw, qID, qSender                  string
+				fScore                                         int
+			)
+			if scanErr := rows.Scan(
+				&id, &cJID, &sender, &content, &tsRaw, &isFromMe, &mediaType, &filename,
+				&editedRaw, &deletedRaw, &kind, &structRaw, &qID, &qSender, &isForwarded, &fScore,
+			); scanErr != nil {
+				rows.Close()
+				writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": scanErr.Error()})
+				return
+			}
+			var editedVal, deletedVal interface{}
+			if formatted := formatDBTimestamp(editedRaw); formatted != "" {
+				editedVal = formatted
+			}
+			if formatted := formatDBTimestamp(deletedRaw); formatted != "" {
+				deletedVal = formatted
+			}
+			messages = append(messages, map[string]interface{}{
+				"id":                id,
+				"chat_jid":          cJID,
+				"sender":            sender,
+				"content":           content,
+				"timestamp":         formatDBTimestamp(tsRaw),
+				"is_from_me":        isFromMe,
+				"media_type":        mediaType,
+				"filename":          filename,
+				"edited_at":         editedVal,
+				"deleted_at":        deletedVal,
+				"message_kind":      kind,
+				"structured_data":   decodeStructuredJSON(structRaw),
+				"quoted_message_id": qID,
+				"quoted_sender_jid": qSender,
+				"is_forwarded":      isForwarded,
+				"forwarding_score":  fScore,
+			})
+			targetChats = append(targetChats, cJID)
+		}
+		_ = rows.Close()
+		if len(targetChats) == 0 {
+			targetChats = []string{chatJID}
+		}
+
+		states := make([]map[string]interface{}, 0, len(targetChats))
+		for _, tc := range targetChats {
+			var matchMsg interface{}
+			for _, msg := range messages {
+				if msg["chat_jid"] == tc {
+					matchMsg = msg
+					break
+				}
+			}
+			eventsOut := make([]map[string]interface{}, 0)
+			if evRows, evErr := messageStore.db.Query(
+				`SELECT event_kind, actor_jid, value, source_message_id, occurred_at
+				 FROM message_events WHERE target_message_id = ? AND (? = '' OR chat_jid = ?)
+				 ORDER BY occurred_at`,
+				messageID, tc, tc,
+			); evErr == nil {
+				for evRows.Next() {
+					var kind, actor, val, srcID string
+					var occRaw interface{}
+					if evRows.Scan(&kind, &actor, &val, &srcID, &occRaw) == nil {
+						eventsOut = append(eventsOut, map[string]interface{}{
+							"event_kind":        kind,
+							"actor_jid":         actor,
+							"value":             val,
+							"source_message_id": srcID,
+							"occurred_at":       formatDBTimestamp(occRaw),
+						})
+					}
+				}
+				_ = evRows.Close()
+			}
+			reactionsOut := make([]map[string]interface{}, 0)
+			if rxRows, rxErr := messageStore.db.Query(
+				`SELECT actor_jid, emoji, updated_at FROM message_reactions
+				 WHERE target_message_id = ? AND (? = '' OR chat_jid = ?) ORDER BY updated_at`,
+				messageID, tc, tc,
+			); rxErr == nil {
+				for rxRows.Next() {
+					var actor, emoji string
+					var updRaw interface{}
+					if rxRows.Scan(&actor, &emoji, &updRaw) == nil {
+						reactionsOut = append(reactionsOut, map[string]interface{}{
+							"actor_jid":  actor,
+							"emoji":      emoji,
+							"updated_at": formatDBTimestamp(updRaw),
+						})
+					}
+				}
+				_ = rxRows.Close()
+			}
+			receiptsOut := make([]map[string]interface{}, 0)
+			if rcRows, rcErr := messageStore.db.Query(
+				`SELECT receipt_type, receipt_timestamp, message_sender FROM message_receipts
+				 WHERE message_id = ? AND (? = '' OR chat_jid = ?) ORDER BY receipt_timestamp`,
+				messageID, tc, tc,
+			); rcErr == nil {
+				for rcRows.Next() {
+					var rType, mSender string
+					var rcRaw interface{}
+					if rcRows.Scan(&rType, &rcRaw, &mSender) == nil {
+						receiptsOut = append(receiptsOut, map[string]interface{}{
+							"receipt_type":      rType,
+							"receipt_timestamp": formatDBTimestamp(rcRaw),
+							"message_sender":    mSender,
+						})
+					}
+				}
+				_ = rcRows.Close()
+			}
+			outboundOut := make([]map[string]interface{}, 0)
+			if obRows, obErr := messageStore.db.Query(
+				`SELECT idempotency_key, operation, status, created_at, updated_at
+				 FROM bridge_operations WHERE whatsapp_message_id = ?`,
+				messageID,
+			); obErr == nil {
+				for obRows.Next() {
+					var key, op, status string
+					var cRaw, uRaw interface{}
+					if obRows.Scan(&key, &op, &status, &cRaw, &uRaw) == nil {
+						outboundOut = append(outboundOut, map[string]interface{}{
+							"idempotency_key": key,
+							"operation":       op,
+							"status":          status,
+							"created_at":      formatDBTimestamp(cRaw),
+							"updated_at":      formatDBTimestamp(uRaw),
+						})
+					}
+				}
+				_ = obRows.Close()
+			}
+			state := map[string]interface{}{
+				"chat_jid":            tc,
+				"message":             matchMsg,
+				"events":              eventsOut,
+				"reactions":           reactionsOut,
+				"receipts":            receiptsOut,
+				"outbound_operations": outboundOut,
+			}
+			if retryStatus, err := messageStore.getMediaRetryStatus(messageID, tc); err == nil {
+				if st, ok := retryStatus["status"].(string); ok && st != "none" {
+					state["media_retry"] = map[string]interface{}{
+						"status":     st,
+						"error_code": retryStatus["error_code"],
+						"updated_at": retryStatus["updated_at"],
+					}
+				}
+			}
+			states = append(states, state)
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{
+			"success":    true,
+			"message_id": messageID,
+			"states":     states,
+		})
+	})
+
+	mux.HandleFunc("/api/reads/events", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		afterCursor := parseReadIntParam(r, "after_cursor", 0, 0, math.MaxInt32)
+		limit := parseReadIntParam(r, "limit", 50, 1, 200)
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+		rawKinds := strings.TrimSpace(r.URL.Query().Get("event_kinds"))
+
+		allowed := map[string]bool{"message": true, "edit": true, "revoke": true, "reaction": true, "receipt": true}
+		var kinds []string
+		if rawKinds != "" {
+			for _, part := range strings.Split(rawKinds, ",") {
+				trimmed := strings.TrimSpace(part)
+				if trimmed == "" {
+					continue
+				}
+				if !allowed[trimmed] {
+					writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": fmt.Sprintf("Unsupported event kind: %s", trimmed)})
+					return
+				}
+				kinds = append(kinds, trimmed)
+			}
+		}
+
+		var oldest, newest int
+		_ = messageStore.db.QueryRow(`SELECT COALESCE(MIN(sequence), 0), COALESCE(MAX(sequence), 0) FROM agent_events`).Scan(&oldest, &newest)
+
+		var where []string
+		var params []interface{}
+		if chatJID != "" {
+			where = append(where, "chat_jid = ?")
+			params = append(params, chatJID)
+		}
+		if len(kinds) > 0 {
+			placeholders := strings.TrimRight(strings.Repeat("?,", len(kinds)), ",")
+			where = append(where, fmt.Sprintf("event_kind IN (%s)", placeholders))
+			for _, k := range kinds {
+				params = append(params, k)
+			}
+		}
+		orderDir := "DESC"
+		if afterCursor > 0 {
+			where = append(where, "sequence > ?")
+			params = append(params, afterCursor)
+			orderDir = "ASC"
+		}
+		clause := ""
+		if len(where) > 0 {
+			clause = " WHERE " + strings.Join(where, " AND ")
+		}
+		params = append(params, limit)
+		rows, err := messageStore.db.Query(
+			fmt.Sprintf(`SELECT sequence, event_kind, message_id, chat_jid, actor_jid, occurred_at FROM agent_events%s ORDER BY sequence %s LIMIT ?`, clause, orderDir),
+			params...,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		defer rows.Close()
+		eventsOut := make([]map[string]interface{}, 0)
+		for rows.Next() {
+			var seq int
+			var kind, msgID, cJID, actor string
+			var occRaw interface{}
+			if rows.Scan(&seq, &kind, &msgID, &cJID, &actor, &occRaw) == nil {
+				eventsOut = append(eventsOut, map[string]interface{}{
+					"sequence":    seq,
+					"event_kind":  kind,
+					"message_id":  msgID,
+					"chat_jid":    cJID,
+					"actor_jid":   actor,
+					"occurred_at": formatDBTimestamp(occRaw),
+				})
+			}
+		}
+		if afterCursor == 0 {
+			for i, j := 0, len(eventsOut)-1; i < j; i, j = i+1, j-1 {
+				eventsOut[i], eventsOut[j] = eventsOut[j], eventsOut[i]
+			}
+		}
+		nextCursor := afterCursor
+		if len(eventsOut) > 0 {
+			if seq, ok := eventsOut[len(eventsOut)-1]["sequence"].(int); ok {
+				nextCursor = seq
+			}
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{
+			"success":         true,
+			"available":       true,
+			"capture_scope":   "Live events observed after this ledger was installed; historical messages remain searchable separately.",
+			"retention_limit": 50000,
+			"oldest_cursor":   oldest,
+			"newest_cursor":   newest,
+			"next_cursor":     nextCursor,
+			"cursor_expired":  afterCursor > 0 && oldest > 0 && afterCursor < oldest-1,
+			"events":          eventsOut,
+		})
+	})
+
+	mux.HandleFunc("/api/reads/poll-results", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		pollID := strings.TrimSpace(r.URL.Query().Get("poll_message_id"))
+		if pollID == "" {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "poll_message_id is required"})
+			return
+		}
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+		query := `SELECT id, chat_jid, sender, timestamp, COALESCE(structured_data, '{}') FROM messages WHERE id = ? AND message_kind = 'poll' AND deleted_at IS NULL`
+		args := []interface{}{pollID}
+		if chatJID != "" {
+			query = `SELECT id, chat_jid, sender, timestamp, COALESCE(structured_data, '{}') FROM messages WHERE id = ? AND chat_jid = ? AND message_kind = 'poll' AND deleted_at IS NULL`
+			args = append(args, chatJID)
+		}
+		rows, err := messageStore.db.Query(query, args...)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		type pollMatch struct {
+			chatJID    string
+			structured map[string]interface{}
+		}
+		var matches []pollMatch
+		for rows.Next() {
+			var id, cJID, sender, structRaw string
+			var tsRaw interface{}
+			if rows.Scan(&id, &cJID, &sender, &tsRaw, &structRaw) == nil {
+				matches = append(matches, pollMatch{chatJID: cJID, structured: decodeStructuredJSON(structRaw)})
+			}
+		}
+		_ = rows.Close()
+		if len(matches) == 0 {
+			writeReadJSON(w, http.StatusNotFound, map[string]interface{}{"success": false, "message": "Poll message not found"})
+			return
+		}
+		if len(matches) > 1 {
+			chats := make([]string, 0, len(matches))
+			for _, m := range matches {
+				chats = append(chats, m.chatJID)
+			}
+			writeReadJSON(w, http.StatusConflict, map[string]interface{}{
+				"success":        false,
+				"message":        "Multiple chats match this poll_message_id; pass chat_jid explicitly",
+				"matching_chats": chats,
+			})
+			return
+		}
+		targetChat := matches[0].chatJID
+		meta := matches[0].structured
+		var options []string
+		counts := make(map[string]int)
+		if rawOpts, ok := meta["options"].([]interface{}); ok {
+			for _, opt := range rawOpts {
+				label := strings.TrimSpace(fmt.Sprint(opt))
+				if label != "" {
+					options = append(options, label)
+					counts[label] = 0
+				}
+			}
+		}
+		voteRows, err := messageStore.db.Query(
+			`SELECT id, sender, timestamp, COALESCE(structured_data, '{}') FROM messages
+			 WHERE chat_jid = ? AND message_kind = 'poll_vote' AND deleted_at IS NULL
+			 ORDER BY timestamp ASC, rowid ASC`,
+			targetChat,
+		)
+		if err != nil {
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		latestByVoter := make(map[string]map[string]interface{})
+		var voterOrder []string
+		undecrypted := 0
+		for voteRows.Next() {
+			var id, voter, structRaw string
+			var tsRaw interface{}
+			if voteRows.Scan(&id, &voter, &tsRaw, &structRaw) != nil {
+				continue
+			}
+			vdata := decodeStructuredJSON(structRaw)
+			if fmt.Sprint(vdata["poll_message_id"]) != pollID {
+				continue
+			}
+			dec, _ := vdata["decrypted"].(bool)
+			if !dec {
+				undecrypted++
+				continue
+			}
+			var selected []string
+			if rawSel, ok := vdata["selected_options"].([]interface{}); ok {
+				for _, item := range rawSel {
+					optStr := fmt.Sprint(item)
+					if _, exists := counts[optStr]; exists {
+						selected = append(selected, optStr)
+					}
+				}
+			}
+			if _, seen := latestByVoter[voter]; !seen {
+				voterOrder = append(voterOrder, voter)
+			}
+			latestByVoter[voter] = map[string]interface{}{
+				"voter":            voter,
+				"selected_options": selected,
+				"timestamp":        formatDBTimestamp(tsRaw),
+			}
+		}
+		_ = voteRows.Close()
+
+		votesOut := make([]map[string]interface{}, 0, len(voterOrder))
+		for _, voter := range voterOrder {
+			record := latestByVoter[voter]
+			votesOut = append(votesOut, record)
+			if selected, ok := record["selected_options"].([]string); ok {
+				for _, chosen := range selected {
+					counts[chosen]++
+				}
+			}
+		}
+		totalVoters := len(latestByVoter)
+		tally := make([]map[string]interface{}, 0, len(options))
+		for _, opt := range options {
+			share := 0.0
+			if totalVoters > 0 {
+				share = math.Round((float64(counts[opt])/float64(totalVoters))*10000) / 10000
+			}
+			tally = append(tally, map[string]interface{}{
+				"option": opt,
+				"votes":  counts[opt],
+				"share":  share,
+			})
+		}
+		question := fmt.Sprint(meta["question"])
+		if meta["question"] == nil {
+			question = ""
+		}
+		selectableCount := 0
+		if sc, ok := meta["selectable_count"].(float64); ok {
+			selectableCount = int(sc)
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{
+			"success":           true,
+			"untrusted_content": true,
+			"chat_jid":          targetChat,
+			"poll_message_id":   pollID,
+			"question":          question,
+			"selectable_count":  selectableCount,
+			"total_voters":      totalVoters,
+			"undecrypted_votes": undecrypted,
+			"options":           tally,
+			"votes":             votesOut,
+		})
+	})
+
+	mux.HandleFunc("/api/reads/identities", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		identifier := strings.TrimSpace(r.URL.Query().Get("identifier"))
+		result, err := resolveContactIdentities(messageStore.db, identifier)
+		if err != nil {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": err.Error()})
+			return
+		}
+		writeReadJSON(w, http.StatusOK, result)
+	})
+
+	mux.HandleFunc("/api/reads/fts", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		query := strings.TrimSpace(r.URL.Query().Get("query"))
+		if query == "" {
+			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "query is required"})
+			return
+		}
+		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
+		limit := parseReadIntParam(r, "limit", 20, 1, 200)
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if chatJID != "" {
+			rows, err = messageStore.db.Query(
+				`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ORDER BY timestamp DESC LIMIT ?`,
+				query, "%"+chatJID+"%", limit,
+			)
+		} else {
+			rows, err = messageStore.db.Query(
+				`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?`,
+				query, limit,
+			)
+		}
+		if err != nil {
+			status := http.StatusBadRequest
+			if !errors.Is(err, sql.ErrNoRows) && !strings.Contains(strings.ToLower(err.Error()), "fts") {
+				status = http.StatusInternalServerError
+			}
+			writeReadJSON(w, status, map[string]interface{}{"success": false, "message": err.Error(), "results": []interface{}{}})
+			return
+		}
+		defer rows.Close()
+		results := make([]map[string]interface{}, 0)
+		for rows.Next() {
+			var id, cJID, sender, content string
+			var tsRaw interface{}
+			if rows.Scan(&id, &cJID, &sender, &content, &tsRaw) == nil {
+				results = append(results, map[string]interface{}{
+					"id":        id,
+					"chat_jid":  cJID,
+					"sender":    sender,
+					"content":   content,
+					"timestamp": formatDBTimestamp(tsRaw),
+				})
+			}
+		}
+		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "results": results})
+	})
+}

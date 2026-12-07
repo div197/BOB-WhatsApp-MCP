@@ -74,6 +74,8 @@ MUTATING_TOOLS = {
 }
 READ_ONLY_TOOLS = {
     "search_contacts",
+    "resolve_contact_identity",
+    "discover_whatsapp_tools",
     "list_messages",
     "list_chats",
     "get_chat",
@@ -233,7 +235,7 @@ async def verify_mcp_contract() -> None:
             assert any(prompt.name == "review_whatsapp_context" for prompt in prompts.prompts)
             assert any(prompt.name == "operate_conversation_agent" for prompt in prompts.prompts)
 
-            assert len(tools) == 122, f"Expected 122 MCP tools, found {len(tools)}"
+            assert len(tools) == 125, f"Expected 125 MCP tools, found {len(tools)}"
             assert MUTATING_TOOLS <= tools.keys()
             assert ORCHESTRATION_WRITE_TOOLS <= tools.keys()
 
@@ -370,7 +372,7 @@ async def verify_mcp_contract() -> None:
             status_payload = json.loads(" ".join(item.text for item in status_resource.contents if hasattr(item, "text")))
             assert status_payload["message_schema_version"] == 2
             assert status_payload["typed_message_ingestion_ready"] is True
-            assert status_payload["tool_count"] == 122
+            assert status_payload["tool_count"] == 125
             assert status_payload["toolset"] == "full"
 
             chat_snap = await session.read_resource("whatsapp://chat/15555550123@s.whatsapp.net")
@@ -413,7 +415,7 @@ async def verify_mcp_contract() -> None:
             equivalent_payload = json.loads(" ".join(item.text for item in equivalent_offset.content if hasattr(item, "text")))
             assert [m["id"] for m in equivalent_payload["messages"]] == ["synthetic-message-after"]
 
-    print("PASS: cross-platform stdio, 122 tools, annotations, resources, completions, Smriti, and typed reads")
+    print("PASS: cross-platform stdio, 125 tools, annotations, resources, completions, Smriti, and typed reads")
     state_dir.cleanup()
 
 

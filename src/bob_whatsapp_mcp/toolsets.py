@@ -12,6 +12,7 @@ CORE_TOOLS: frozenset[str] = frozenset(
         "list_message_drafts",
         "approve_message_draft",
         "search_contacts",
+        "resolve_contact_identity",
         "list_messages",
         "list_chats",
         "get_chat",
@@ -142,13 +143,40 @@ ORCHESTRATOR_EXTRA_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+PROGRESSIVE_EXTRA_TOOLS: frozenset[str] = frozenset(
+    {
+        "discover_whatsapp_tools",
+        "invoke_governed_tool",
+    }
+)
+
+PROGRESSIVE_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_runtime_health",
+        "search_contacts",
+        "resolve_contact_identity",
+        "list_chats",
+        "list_messages",
+        "get_message_context",
+        "search_historical_messages",
+        "create_message_draft",
+        "send_message",
+        "reply_to_message",
+        "discover_whatsapp_tools",
+        "invoke_governed_tool",
+    }
+)
+
 SOCIAL_TOOLS: frozenset[str] = CORE_TOOLS | SOCIAL_EXTRA_TOOLS
 ORCHESTRATOR_TOOLS: frozenset[str] = CORE_TOOLS | ORCHESTRATOR_EXTRA_TOOLS
-FULL_TOOLS: frozenset[str] = SOCIAL_TOOLS | ORCHESTRATOR_EXTRA_TOOLS
+FULL_TOOLS: frozenset[str] = SOCIAL_TOOLS | ORCHESTRATOR_EXTRA_TOOLS | PROGRESSIVE_EXTRA_TOOLS
 
 TOOLSET_ALIASES = {
     "core": "core",
     "minimal": "core",
+    "progressive": "progressive",
+    "compact": "progressive",
+    "meta": "progressive",
     "social": "social",
     "whatsapp": "social",
     "orchestrator": "orchestrator",
@@ -158,10 +186,15 @@ TOOLSET_ALIASES = {
 
 TOOLSET_MAP = {
     "core": CORE_TOOLS,
+    "progressive": PROGRESSIVE_TOOLS,
     "social": SOCIAL_TOOLS,
     "orchestrator": ORCHESTRATOR_TOOLS,
     "full": FULL_TOOLS,
 }
+
+
+def toolset_tags(tool_name: str) -> list[str]:
+    return [profile for profile in ("progressive", "core", "social", "orchestrator", "full") if tool_name in TOOLSET_MAP[profile]]
 
 
 def normalize_toolset(name: str | None) -> str:
