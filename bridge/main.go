@@ -4385,6 +4385,7 @@ func runBridge() int {
 	defer messageStore.Close()
 
 	fatalExit := make(chan string, 1)
+	authConnected := make(chan struct{}, 1)
 
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
@@ -4432,6 +4433,10 @@ func runBridge() int {
 			logger.Infof("Connected to WhatsApp")
 			if err := messageStore.recordBridgeEvent("connected", ""); err != nil {
 				logger.Errorf("Failed to record connection event: %v", err)
+			}
+			select {
+			case authConnected <- struct{}{}:
+			default:
 			}
 
 		case *events.Disconnected:
@@ -4556,9 +4561,18 @@ func runBridge() int {
 	})
 
 	// Connect to WhatsApp
-	if client.Store.ID == nil {
-		if err := pairInTerminal(client, cfg.phone, cfg.qrWeb); err != nil {
-			logger.Errorf("WhatsApp pairing failed: %v", err)
+	var webQR *qrWebServer
+	defer func() {
+		if webQR != nil {
+			webQR.Close()
+		}
+	}()
+	justPaired := client.Store.ID == nil
+	if justPaired {
+		var pairErr error
+		webQR, pairErr = pairInTerminal(client, cfg.phone, cfg.qrWeb)
+		if pairErr != nil {
+			logger.Errorf("WhatsApp pairing failed: %v", pairErr)
 			client.Disconnect()
 			return 1
 		}
@@ -4570,10 +4584,23 @@ func runBridge() int {
 		}
 	}
 
-	if !client.WaitForConnection(30 * time.Second) {
-		logger.Errorf("Failed to establish an authenticated WhatsApp connection")
+	authTimeout := 30 * time.Second
+	if justPaired {
+		// Post-QR pairing always triggers a WhatsApp 515 stream restart before login completes.
+		authTimeout = 45 * time.Second
+	}
+	if err := waitForAuthenticatedSession(func() bool {
+		return client.IsConnected() && client.IsLoggedIn()
+	}, authConnected, fatalExit, authTimeout); err != nil {
+		logger.Errorf("Failed to establish an authenticated WhatsApp connection: %v", err)
 		client.Disconnect()
 		return 1
+	}
+	if webQR != nil {
+		webQR.MarkPaired()
+		webQR.WaitPairedScreenServed(2 * time.Second)
+		webQR.Close()
+		webQR = nil
 	}
 	if cfg.pairOnly {
 		fmt.Println("Pairing verified. The supervised bridge can now be started.")
@@ -4621,27 +4648,58 @@ func runBridge() int {
 	}
 }
 
-func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) error {
+func waitForAuthenticatedSession(
+	isReady func() bool,
+	authConnected <-chan struct{},
+	fatalExit <-chan string,
+	timeout time.Duration,
+) error {
+	if isReady() {
+		return nil
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-authConnected:
+			if isReady() {
+				return nil
+			}
+		case <-ticker.C:
+			if isReady() {
+				return nil
+			}
+		case reason := <-fatalExit:
+			return fmt.Errorf("session terminated during connect (%s)", reason)
+		case <-deadline.C:
+			return errors.New("timed out waiting for authenticated WhatsApp connection")
+		}
+	}
+}
+
+func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) (*qrWebServer, error) {
 	normalizedPhone, phoneErr := normalizePairingPhone(phone)
 	if phoneErr != nil {
-		return phoneErr
+		return nil, phoneErr
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	fmt.Println("Connecting to WhatsApp Web for device pairing (timeout: 3m)...")
 	updates, err := client.GetQRChannel(ctx)
 	if err != nil {
-		return errors.New("could not initialize the pairing channel")
+		return nil, errors.New("could not initialize the pairing channel")
 	}
 	if err := client.Connect(); err != nil {
-		return errors.New("could not connect to WhatsApp for pairing")
+		return nil, errors.New("could not connect to WhatsApp for pairing")
 	}
 	var webQR *qrWebServer
 	if qrWeb && normalizedPhone == "" {
 		var webErr error
 		webQR, webErr = startQRWebServer()
 		if webErr == nil {
-			defer webQR.Close()
 			if openBrowserURL(webQR.url) {
 				fmt.Printf("\nBrowser QR pairing page opened: %s\n", webQR.url)
 			} else {
@@ -4675,11 +4733,13 @@ func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) error {
 		}
 		return nil
 	})
-	if err == nil && webQR != nil {
-		webQR.MarkPaired()
-		webQR.WaitPairedScreenServed(1500 * time.Millisecond)
+	if err != nil {
+		if webQR != nil {
+			webQR.Close()
+		}
+		return nil, err
 	}
-	return err
+	return webQR, nil
 }
 
 func waitForPairing(ctx context.Context, updates <-chan whatsmeow.QRChannelItem, showCode func(string) error) error {

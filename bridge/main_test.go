@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1300,5 +1301,33 @@ func TestAnalyzeOggOpusHandlesTruncatedPagesAndShortHeaders(t *testing.T) {
 	duration, waveform, err = analyzeOggOpus(shortOpusHead)
 	if err != nil || duration < 1 || len(waveform) == 0 {
 		t.Fatalf("short OpusHead header failed unexpectedly: duration=%d len=%d err=%v", duration, len(waveform), err)
+	}
+}
+
+func TestWaitForAuthenticatedSession(t *testing.T) {
+	// Transitions through an initial disconnected/515 state to ready once Connected fires.
+	var ready atomic.Bool
+	authConnected := make(chan struct{}, 1)
+	fatalExit := make(chan string, 1)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		ready.Store(true)
+		authConnected <- struct{}{}
+	}()
+	if err := waitForAuthenticatedSession(ready.Load, authConnected, fatalExit, 2*time.Second); err != nil {
+		t.Fatalf("expected session to authenticate across 515 reconnect, got %v", err)
+	}
+
+	// Fails fast when a fatal logout occurs before authentication completes.
+	authConnected = make(chan struct{}, 1)
+	fatalExit = make(chan string, 1)
+	fatalExit <- "logged out"
+	if err := waitForAuthenticatedSession(func() bool { return false }, authConnected, fatalExit, 2*time.Second); err == nil {
+		t.Fatal("expected error when fatalExit fires during authentication wait")
+	}
+
+	// Times out cleanly if neither readiness nor fatalExit occurs within deadline.
+	if err := waitForAuthenticatedSession(func() bool { return false }, make(chan struct{}, 1), make(chan string, 1), 150*time.Millisecond); err == nil {
+		t.Fatal("expected timeout error when session never authenticates")
 	}
 }
