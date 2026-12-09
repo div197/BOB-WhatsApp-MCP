@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, time, timezone
 import hashlib
@@ -11,7 +12,7 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 import uuid
 
 from bob_whatsapp_mcp.paths import (
@@ -19,6 +20,7 @@ from bob_whatsapp_mcp.paths import (
     default_state_dir,
     ensure_private_dir,
     ensure_private_file,
+    sqlite_connection,
 )
 from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
@@ -295,11 +297,14 @@ class RuntimeControl:
             "audit_head": last_hash,
         }
 
-    def _audit_connection(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.control_path, timeout=10)
-        connection.execute("PRAGMA busy_timeout = 10000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        return connection
+    @contextmanager
+    def _audit_connection(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_connection(
+            self.control_path,
+            timeout=10,
+            pragmas=("PRAGMA busy_timeout = 10000", "PRAGMA journal_mode = WAL"),
+        ) as connection:
+            yield connection
 
     def _ensure_audit_schema(self) -> None:
         ensure_private_dir(self.state_dir)
@@ -395,12 +400,15 @@ class RuntimeControl:
 class DraftStore:
     """Local review queue plus durable at-most-once outbound state machine."""
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        return connection
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_connection(
+            self.path,
+            timeout=10,
+            row_factory=sqlite3.Row,
+            pragmas=("PRAGMA busy_timeout = 10000", "PRAGMA journal_mode = WAL"),
+        ) as connection:
+            yield connection
 
     def __init__(self, state_dir: Path):
         ensure_private_dir(state_dir)

@@ -25,6 +25,7 @@ from bob_whatsapp_mcp.paths import (
     find_bridge_binary,
     is_macos,
     is_windows,
+    sqlite_connection,
     sqlite_ro_uri,
 )
 from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
@@ -33,6 +34,78 @@ from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_se
 MACOS_LABEL = "com.bob.whatsapp-mcp.bridge"
 LINUX_UNIT = "bob-whatsapp-mcp-bridge.service"
 WINDOWS_TASK_NAME = "BOB-WhatsApp-MCP-Bridge"
+
+
+def _windows_descendant_pids(root_pid: int) -> set[int]:
+    """Return all descendant PIDs of `root_pid` using Win32 Toolhelp snapshots."""
+    if not is_windows() or root_pid <= 0:
+        return set()
+    import ctypes
+    from ctypes import wintypes
+
+    th32cs_snapprocess = 0x00000002
+    invalid_handle = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    snapshot = kernel32.CreateToolhelp32Snapshot(th32cs_snapprocess, 0)
+    if snapshot == invalid_handle:
+        return set()
+    children_by_parent: dict[int, list[int]] = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(snapshot, ctypes.byref(entry)):
+            while True:
+                children_by_parent.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
+                if not kernel32.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+    descendants: set[int] = set()
+    queue = list(children_by_parent.get(root_pid, []))
+    while queue:
+        current = queue.pop()
+        if current not in descendants:
+            descendants.add(current)
+            queue.extend(children_by_parent.get(current, []))
+    return descendants
+
+
+def _terminate_windows_pid(pid: int) -> None:
+    """Terminate a Windows process handle synchronously so file locks are released."""
+    if not is_windows() or pid <= 0:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    process_terminate = 0x0001
+    synchronize = 0x00100000
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(process_terminate | synchronize, False, pid)
+    if not handle:
+        return
+    try:
+        kernel32.TerminateProcess(handle, 1)
+        kernel32.WaitForSingleObject(handle, 3000)
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 @dataclass
@@ -48,6 +121,12 @@ class ManagedBridge:
     def stop(self) -> None:
         if not self.started_by_us or self.process is None:
             return
+        if is_windows():
+            target_pids = list(_windows_descendant_pids(self.process.pid))
+            if self.pid and self.pid != self.process.pid and self.pid not in target_pids:
+                target_pids.append(self.pid)
+            for child_pid in target_pids:
+                _terminate_windows_pid(child_pid)
         if self.process.poll() is None:
             try:
                 self.process.terminate()
@@ -107,8 +186,12 @@ def is_session_paired(state_dir: Path) -> bool:
     if not session_db.is_file():
         return False
     try:
-        with sqlite3.connect(sqlite_ro_uri(session_db), uri=True, timeout=2) as conn:
-            conn.execute("PRAGMA busy_timeout = 2000")
+        with sqlite_connection(
+            sqlite_ro_uri(session_db),
+            uri=True,
+            timeout=2,
+            pragmas=("PRAGMA busy_timeout = 2000",),
+        ) as conn:
             has_device_table = (
                 conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='whatsmeow_device'"
@@ -275,6 +358,7 @@ def ensure_bridge_running(
         if is_windows():
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+        runtime_file.unlink(missing_ok=True)
         try:
             proc = subprocess.Popen(cmd, **popen_kwargs)
         finally:
@@ -282,25 +366,34 @@ def ensure_bridge_running(
             stderr_stream.close()
 
         deadline = time.monotonic() + wait_seconds
+        managed_pid: int | None = proc.pid
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 return None
             meta = read_runtime_metadata(state_dir)
-            if meta and int(meta.get("pid", -1)) == proc.pid:
-                live_url = str(meta["api_base_url"]).rstrip("/")
-                if probe_bridge_status(live_url, timeout=1.0) is not None:
-                    return ManagedBridge(
-                        api_base_url=live_url,
-                        port=int(meta.get("port", 0)),
-                        pid=proc.pid,
-                        started_by_us=True,
-                        process=proc,
-                        runtime_file=runtime_file,
-                        uds_path=str(meta.get("uds_path", "")).strip(),
-                    )
+            if meta:
+                meta_pid = int(meta.get("pid", -1))
+                pid_matches = meta_pid == proc.pid or (
+                    is_windows()
+                    and bridge_bin.suffix.lower() in {".bat", ".cmd"}
+                    and meta_pid in _windows_descendant_pids(proc.pid)
+                )
+                if pid_matches:
+                    managed_pid = meta_pid
+                    live_url = str(meta["api_base_url"]).rstrip("/")
+                    if probe_bridge_status(live_url, timeout=1.0) is not None:
+                        return ManagedBridge(
+                            api_base_url=live_url,
+                            port=int(meta.get("port", 0)),
+                            pid=meta_pid,
+                            started_by_us=True,
+                            process=proc,
+                            runtime_file=runtime_file,
+                            uds_path=str(meta.get("uds_path", "")).strip(),
+                        )
             time.sleep(0.25)
 
-        ManagedBridge(api_base_url="", port=0, pid=proc.pid, started_by_us=True, process=proc, runtime_file=runtime_file).stop()
+        ManagedBridge(api_base_url="", port=0, pid=managed_pid, started_by_us=True, process=proc, runtime_file=runtime_file).stop()
         return None
 
 

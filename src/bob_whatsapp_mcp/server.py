@@ -14,7 +14,7 @@ from mcp.server.subscriptions import ResourceUpdated
 from mcp.types import Completion, PromptReference, ResourceTemplateReference, ToolAnnotations
 from bob_whatsapp_mcp import __version__
 from bob_whatsapp_mcp.bridge_manager import ManagedBridge, ensure_bridge_running
-from bob_whatsapp_mcp.paths import sqlite_ro_uri
+from bob_whatsapp_mcp.paths import sqlite_connection, sqlite_ro_uri
 from bob_whatsapp_mcp.runtime_control import DraftStore, RuntimeControl
 from bob_whatsapp_mcp.orchestration import OrchestrationStore
 from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
@@ -294,8 +294,12 @@ def whatsapp_status() -> str:
         "runtime": RUNTIME.public_status(),
     }
     try:
-        with sqlite3.connect(sqlite_ro_uri(MESSAGES_DB_PATH), uri=True, timeout=5) as connection:
-            connection.execute("PRAGMA busy_timeout = 5000")
+        with sqlite_connection(
+            sqlite_ro_uri(MESSAGES_DB_PATH),
+            uri=True,
+            timeout=5,
+            pragmas=("PRAGMA busy_timeout = 5000",),
+        ) as connection:
             status["chat_count"] = connection.execute("SELECT COUNT(*) FROM chats").fetchone()[0]
             status["message_count"] = connection.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
             status.update(message_schema_status(connection))
@@ -506,8 +510,12 @@ def get_runtime_health() -> Dict[str, Any]:
         return blocked
     database = {"available": False, "messages": 0, "latest_message": None}
     try:
-        with sqlite3.connect(sqlite_ro_uri(MESSAGES_DB_PATH), uri=True, timeout=5) as connection:
-            connection.execute("PRAGMA busy_timeout = 5000")
+        with sqlite_connection(
+            sqlite_ro_uri(MESSAGES_DB_PATH),
+            uri=True,
+            timeout=5,
+            pragmas=("PRAGMA busy_timeout = 5000",),
+        ) as connection:
             row = connection.execute("SELECT COUNT(*), MAX(timestamp) FROM messages").fetchone()
             database = {"available": True, "messages": row[0], "latest_message": row[1]}
     except sqlite3.Error as error:
@@ -846,8 +854,7 @@ def _reconcile_outbox_delivery(delivery: Dict[str, Any], result_prefixes: tuple[
         return delivery
     try:
         source_uri = sqlite_ro_uri(RUNTIME.profile.messages_db)
-        with sqlite3.connect(source_uri, uri=True, timeout=5) as connection:
-            connection.row_factory = sqlite3.Row
+        with sqlite_connection(source_uri, uri=True, timeout=5, row_factory=sqlite3.Row) as connection:
             operation = connection.execute(
                 """SELECT status, COALESCE(result_message, '') AS result_message,
                 COALESCE(whatsapp_message_id, '') AS whatsapp_message_id
@@ -1301,10 +1308,28 @@ def set_group_description(group_jid: str, description: str, operation_id: str = 
     return _group_mutation("set_group_description", "set_description", operation_id, confirm, group_jid, group_jid=group_jid, description=description)
 
 
+def _expand_optional_path(path_value: str) -> str:
+    """Expand a leading `~` in optional user-supplied local paths without touching other strings."""
+    if not path_value:
+        return ""
+    import os
+
+    return os.path.expanduser(path_value)
+
+
 @mcp.tool(annotations=WHATSAPP_WRITE)
 def set_group_photo(group_jid: str, photo_path: str = "", operation_id: str = "", confirm: bool = False) -> Dict[str, Any]:
     """Set a JPEG group photo from an absolute local path, or remove it with an empty path."""
-    return _group_mutation("set_group_photo", "set_photo", operation_id, confirm, group_jid, group_jid=group_jid, photo_path=photo_path)
+    resolved_photo_path = _expand_optional_path(photo_path)
+    return _group_mutation(
+        "set_group_photo",
+        "set_photo",
+        operation_id,
+        confirm,
+        group_jid,
+        group_jid=group_jid,
+        photo_path=resolved_photo_path,
+    )
 
 
 @mcp.tool(annotations=WHATSAPP_WRITE)
@@ -1592,7 +1617,16 @@ def send_sticker(
     confirm: bool = False,
 ) -> Dict[str, Any]:
     """Send an absolute local WebP file up to 1 MiB as a native sticker."""
-    return _rich_message("send_sticker", "sticker", recipient, operation_id, confirm, sticker_path=sticker_path, animated=animated)
+    resolved_sticker_path = _expand_optional_path(sticker_path)
+    return _rich_message(
+        "send_sticker",
+        "sticker",
+        recipient,
+        operation_id,
+        confirm,
+        sticker_path=resolved_sticker_path,
+        animated=animated,
+    )
 
 
 @mcp.tool(annotations=WHATSAPP_WRITE)
@@ -2522,19 +2556,23 @@ def apply_toolset(toolset: str | None) -> str:
     """Filter registered MCP tools on `mcp` to match the selected toolset profile."""
     global _ACTIVE_TOOLSET
     normalized = normalize_toolset(toolset)
-    import asyncio
-
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    if loop is None:
-        current_names = {tool.name for tool in asyncio.run(mcp.list_tools())}
+    tool_manager = getattr(mcp, "_tool_manager", None)
+    managed_tools = getattr(tool_manager, "_tools", None) if tool_manager is not None else None
+    if isinstance(managed_tools, dict):
+        current_names = set(managed_tools.keys())
     else:
-        current_names = set(getattr(getattr(mcp, "_tool_manager", None), "_tools", {}).keys()) or set(_ALL_REGISTERED_TOOLS)
+        import asyncio
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is None:
+            current_names = {tool.name for tool in asyncio.run(mcp.list_tools())}
+        else:
+            current_names = set(_ALL_REGISTERED_TOOLS)
 
     allowed = tools_for_toolset(normalized)
-    tool_manager = getattr(mcp, "_tool_manager", None)
     if tool_manager is not None and hasattr(tool_manager, "_tools"):
         for name in allowed - current_names:
             catalog_tool = _TOOL_CATALOG.get(name)

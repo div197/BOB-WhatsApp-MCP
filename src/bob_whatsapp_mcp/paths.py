@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import platform
 import shutil
+import sqlite3
 import sys
+from typing import Any, Iterator, Sequence
 
 
 APP_NAME = "bob-whatsapp-mcp"
@@ -86,6 +89,28 @@ def sqlite_ro_uri(database_path: str | Path) -> str:
     """Build a cross-platform SQLite read-only URI safe for Windows drive paths."""
     resolved = Path(database_path).expanduser().resolve()
     return f"{resolved.as_uri()}?mode=ro"
+
+
+@contextmanager
+def sqlite_connection(
+    database_path: str | Path,
+    *,
+    uri: bool = False,
+    timeout: float = 5.0,
+    row_factory: Any = None,
+    pragmas: Sequence[str] = (),
+) -> Iterator[sqlite3.Connection]:
+    """Open a SQLite connection, commit/rollback transactions, and close deterministically."""
+    conn = sqlite3.connect(database_path, uri=uri, timeout=timeout)
+    try:
+        if row_factory is not None:
+            conn.row_factory = row_factory
+        for pragma in pragmas:
+            conn.execute(pragma)
+        with conn:
+            yield conn
+    finally:
+        conn.close()
 
 
 def bridge_binary_name() -> str:

@@ -12,6 +12,8 @@ import json
 import sys
 import zlib
 
+from contextlib import closing
+
 from bob_whatsapp_mcp import audio
 from bob_whatsapp_mcp.paths import default_state_dir, sqlite_ro_uri
 from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
@@ -217,7 +219,7 @@ def list_agent_events(
         return {"success": False, "message": f"Unsupported event kinds: {', '.join(invalid)}"}
 
     try:
-        with _connect_db() as connection:
+        with closing(_connect_db()) as connection:
             exists = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_events'"
             ).fetchone()
@@ -1107,19 +1109,19 @@ def get_last_interaction(jid: str) -> Optional[Message]:
         if not msg_data:
             return None
             
-            message = Message(
-                timestamp=datetime.fromisoformat(msg_data[0]),
-                sender=msg_data[1],
-                chat_name=msg_data[2],
-                content=msg_data[3],
-                is_from_me=msg_data[4],
-                chat_jid=msg_data[5],
-                id=msg_data[6],
-                media_type=msg_data[7],
-                **_message_semantics(msg_data, 8),
-            )
-            _attach_sender_names(conn, [message])
-            return message
+        message = Message(
+            timestamp=datetime.fromisoformat(msg_data[0]),
+            sender=msg_data[1],
+            chat_name=msg_data[2],
+            content=msg_data[3],
+            is_from_me=msg_data[4],
+            chat_jid=msg_data[5],
+            id=msg_data[6],
+            media_type=msg_data[7],
+            **_message_semantics(msg_data, 8),
+        )
+        _attach_sender_names(conn, [message])
+        return message
         
     except sqlite3.Error as e:
         _diagnostic(f"Database error: {e}")
@@ -1335,9 +1337,12 @@ def _post_governed_mutation(path: str, payload: Dict[str, Any], timeout: int = 2
         try:
             result = response.json()
         except json.JSONDecodeError:
-            result = {"success": False, "message": "Bridge returned an invalid response"}
+            result = {
+                "success": False,
+                "message": "Bridge returned an invalid response",
+                **({"delivery_status": "ambiguous", "reconciliation_required": True} if response.status_code >= 500 else {}),
+            }
         result.setdefault("success", False)
-        result.setdefault("delivery_status", "sent" if result["success"] else "failed")
         if response.status_code == 409:
             result.update(
                 success=False,
@@ -1345,8 +1350,15 @@ def _post_governed_mutation(path: str, payload: Dict[str, Any], timeout: int = 2
                 reconciliation_required=True,
                 message="Prior operation outcome is ambiguous; automatic retry blocked",
             )
+        elif response.status_code >= 500 and result.get("delivery_status") not in {"failed", "ambiguous"}:
+            result.update(
+                success=False,
+                delivery_status="ambiguous",
+                reconciliation_required=True,
+            )
         elif response.status_code >= 400:
             result["success"] = False
+        result.setdefault("delivery_status", "sent" if result["success"] else "failed")
         return result
     except requests.RequestException:
         return {
@@ -1517,7 +1529,7 @@ def list_call_events(after_cursor: int = 0, limit: int = 50, event_types: str = 
     if invalid:
         return {"success": False, "message": f"Unsupported call event types: {', '.join(invalid)}"}
     try:
-        with _connect_db() as connection:
+        with closing(_connect_db()) as connection:
             exists = connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='call_events'"
             ).fetchone()
@@ -1726,6 +1738,16 @@ def revoke_message(chat_jid: str, message_id: str, idempotency_key: str) -> Tupl
             return res.get("success", False), res.get("message", "Message revoked"), res.get("delivery_status", "revoked")
         if response.status_code == 409:
             return False, "Revocation outcome is ambiguous; automatic retry blocked", "ambiguous"
+        if response.status_code >= 500:
+            try:
+                res = response.json()
+                status = res.get("delivery_status", "ambiguous")
+                if status not in {"failed", "ambiguous"}:
+                    status = "ambiguous"
+                message = res.get("message") or f"HTTP Error {response.status_code}: {response.text}"
+                return False, message, status
+            except Exception:
+                return False, f"HTTP Error {response.status_code}: {response.text}", "ambiguous"
         return False, f"HTTP Error {response.status_code}: {response.text}", "failed"
     except Exception as e:
         return False, str(e), "ambiguous"
@@ -1771,6 +1793,7 @@ def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) 
         return True, list(bridge_data.get("results", []))
     if not os.path.exists(MESSAGES_DB_PATH):
         return False, []
+    conn = None
     try:
         conn = _connect_db()
         cur = conn.cursor()
@@ -1781,11 +1804,13 @@ def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) 
             sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?;"
             cur.execute(sql, (query, limit))
         rows = cur.fetchall()
-        conn.close()
         results = [{"id": r[0], "chat_jid": r[1], "sender": r[2], "content": r[3], "timestamp": r[4]} for r in rows]
         return True, results
     except Exception as e:
         return False, []
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def request_media_retry(message_id: str, chat_jid: str, operation_id: str) -> Dict[str, Any]:
@@ -1832,7 +1857,7 @@ def get_poll_results(poll_message_id: str, chat_jid: str = "") -> Dict[str, Any]
     if bridge_data is not None and status_code in {200, 404, 409}:
         return bridge_data
     try:
-        with _connect_db() as conn:
+        with closing(_connect_db()) as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
             if "message_kind" not in cols or "structured_data" not in cols:
                 return {"success": False, "message": "Poll schema columns require bridge schema v2"}
@@ -1931,7 +1956,7 @@ def resolve_contact_identity(identifier: str) -> Dict[str, Any]:
         candidates.extend([f"{digits}@s.whatsapp.net", f"{digits}@lid"])
 
     try:
-        with _connect_db() as conn:
+        with closing(_connect_db()) as conn:
             has_identities = conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_identities'"
             ).fetchone() is not None
@@ -2029,7 +2054,7 @@ def get_pending_replies(
 
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=since_hours)).isoformat()
     try:
-        with _connect_db() as conn:
+        with closing(_connect_db()) as conn:
             msg_cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
             deleted_filter = "AND deleted_at IS NULL" if "deleted_at" in msg_cols else ""
             cand_deleted = "AND candidate.deleted_at IS NULL" if "deleted_at" in msg_cols else ""
@@ -2178,7 +2203,7 @@ def read_downloaded_media(
         return {"success": False, "message": "message_id and chat_jid are required"}
     max_chars = max(200, min(max_chars, 32000))
     try:
-        with _connect_db() as conn:
+        with closing(_connect_db()) as conn:
             row = conn.execute(
                 "SELECT COALESCE(media_type, ''), COALESCE(filename, '') FROM messages WHERE id = ? AND chat_jid = ? LIMIT 1",
                 (message_id, chat_jid),

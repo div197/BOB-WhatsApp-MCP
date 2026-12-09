@@ -6,6 +6,7 @@ not load a model, index messages, retrieve content, or expose an MCP tool.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import hmac
 import os
@@ -13,10 +14,10 @@ from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any
+from typing import Any, Iterator
 
 
-from bob_whatsapp_mcp.paths import ensure_private_dir, ensure_private_file
+from bob_whatsapp_mcp.paths import ensure_private_dir, ensure_private_file, sqlite_connection
 
 
 PROTOCOL_VERSION = "bob-smriti-registry/v1"
@@ -84,13 +85,15 @@ class SmritiRegistry:
             )
         ensure_private_file(self.database)
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        return connection
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_connection(
+            self.database,
+            timeout=5,
+            row_factory=sqlite3.Row,
+            pragmas=("PRAGMA foreign_keys = ON", "PRAGMA busy_timeout = 5000", "PRAGMA journal_mode = WAL"),
+        ) as connection:
+            yield connection
 
     def _safe_index_path(self, value: Path) -> Path:
         resolved = value.resolve()
