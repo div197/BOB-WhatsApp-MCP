@@ -1274,3 +1274,31 @@ func TestFinishRevokedBridgeMessageUpdatesTimelineAndRollsBackSafely(t *testing.
 		t.Fatalf("revoke transaction incomplete: deleted=%t status=%q operationID=%q messageEvents=%d agentEvents=%d", deletedAt.Valid, status, operationMessageID, messageEvents, agentEvents)
 	}
 }
+
+func TestAnalyzeOggOpusHandlesTruncatedPagesAndShortHeaders(t *testing.T) {
+	// Missing OggS header must fail cleanly.
+	if _, _, err := analyzeOggOpus([]byte("not-ogg")); err == nil {
+		t.Fatal("expected error for non-Ogg input")
+	}
+
+	// Page claiming 1 segment of 255 bytes when data ends right after the segment table.
+	truncatedPage := make([]byte, 29)
+	copy(truncatedPage[0:4], "OggS")
+	truncatedPage[26] = 1
+	truncatedPage[27] = 255
+	duration, waveform, err := analyzeOggOpus(truncatedPage)
+	if err != nil || duration < 1 || len(waveform) == 0 {
+		t.Fatalf("truncated Ogg page failed unexpectedly: duration=%d len=%d err=%v", duration, len(waveform), err)
+	}
+
+	// Page with OpusHead marker where header ends after +12 bytes (between +12 and +16).
+	shortOpusHead := make([]byte, 27+1+22)
+	copy(shortOpusHead[0:4], "OggS")
+	shortOpusHead[26] = 1
+	shortOpusHead[27] = 22
+	copy(shortOpusHead[28:], "OpusHead123456789012")
+	duration, waveform, err = analyzeOggOpus(shortOpusHead)
+	if err != nil || duration < 1 || len(waveform) == 0 {
+		t.Fatalf("short OpusHead header failed unexpectedly: duration=%d len=%d err=%v", duration, len(waveform), err)
+	}
+}
