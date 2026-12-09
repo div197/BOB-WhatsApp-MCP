@@ -4593,6 +4593,10 @@ func runBridge() int {
 		return client.IsConnected() && client.IsLoggedIn()
 	}, authConnected, fatalExit, authTimeout); err != nil {
 		logger.Errorf("Failed to establish an authenticated WhatsApp connection: %v", err)
+		if webQR != nil {
+			webQR.MarkFailed(err.Error())
+			webQR.WaitFailedScreenServed(1500 * time.Millisecond)
+		}
 		client.Disconnect()
 		return 1
 	}
@@ -4680,21 +4684,25 @@ func waitForAuthenticatedSession(
 	}
 }
 
+var errQRBatchExpired = errors.New("pairing code expired; retry in the terminal")
+
+func shouldRenewQRBatch(err error, qrWeb bool, phone string, now time.Time, deadline time.Time) bool {
+	return qrWeb && strings.TrimSpace(phone) == "" && errors.Is(err, errQRBatchExpired) && now.Add(5*time.Second).Before(deadline)
+}
+
 func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) (*qrWebServer, error) {
 	normalizedPhone, phoneErr := normalizePairingPhone(phone)
 	if phoneErr != nil {
 		return nil, phoneErr
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	fmt.Println("Connecting to WhatsApp Web for device pairing (timeout: 3m)...")
-	updates, err := client.GetQRChannel(ctx)
-	if err != nil {
-		return nil, errors.New("could not initialize the pairing channel")
+	pairingWindow := 3 * time.Minute
+	if qrWeb && normalizedPhone == "" {
+		// Keep browser QR pairing open across WhatsApp's ~2m QR batch resets.
+		pairingWindow = 10 * time.Minute
 	}
-	if err := client.Connect(); err != nil {
-		return nil, errors.New("could not connect to WhatsApp for pairing")
-	}
+	overallDeadline := time.Now().Add(pairingWindow)
+	fmt.Printf("Connecting to WhatsApp Web for device pairing (timeout: %s)...\n", pairingWindow)
+
 	var webQR *qrWebServer
 	if qrWeb && normalizedPhone == "" {
 		var webErr error
@@ -4707,39 +4715,74 @@ func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) (*qrWebS
 			}
 		}
 	}
+
 	phoneCodeShown := false
 	qrAttempt := 0
-	err = waitForPairing(ctx, updates, func(code string) error {
-		if normalizedPhone == "" {
-			qrAttempt++
-			if webQR != nil {
-				_ = webQR.UpdateCode(code)
-			}
-			fmt.Printf("\n[Attempt %d] Scan this QR with WhatsApp → Settings → Linked Devices → Link a device:\n", qrAttempt)
-			qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
-			if webQR != nil {
-				fmt.Printf("Prefer browser QR? Open: %s\n", webQR.url)
-			} else {
-				fmt.Println("Tip: if terminal blocks look misaligned, re-run with `--web` or `--phone <E164>`.")
-			}
-		} else if !phoneCodeShown {
-			pairingCode, err := client.PairPhone(ctx, normalizedPhone, true, whatsmeow.PairClientChrome, defaultCompanionDisplayName())
-			if err != nil {
-				return errors.New("could not generate a phone pairing code")
-			}
-			fmt.Println("\nWhatsApp → Settings → Linked Devices → Link a device → Link with phone number instead")
-			fmt.Printf("Enter pairing code: %s\n", pairingCode)
-			phoneCodeShown = true
+	for batch := 1; ; batch++ {
+		if client.Store.ID != nil {
+			return webQR, nil
 		}
-		return nil
-	})
-	if err != nil {
+		batchCtx, batchCancel := context.WithDeadline(context.Background(), overallDeadline)
+		updates, err := client.GetQRChannel(batchCtx)
+		if err != nil {
+			batchCancel()
+			if webQR != nil {
+				webQR.MarkFailed("could not initialize the pairing channel")
+				webQR.WaitFailedScreenServed(1500 * time.Millisecond)
+				webQR.Close()
+			}
+			return nil, errors.New("could not initialize the pairing channel")
+		}
+		if err := client.Connect(); err != nil {
+			batchCancel()
+			if webQR != nil {
+				webQR.MarkFailed("could not connect to WhatsApp for pairing")
+				webQR.WaitFailedScreenServed(1500 * time.Millisecond)
+				webQR.Close()
+			}
+			return nil, errors.New("could not connect to WhatsApp for pairing")
+		}
+		err = waitForPairing(batchCtx, updates, func(code string) error {
+			if normalizedPhone == "" {
+				qrAttempt++
+				if webQR != nil {
+					_ = webQR.UpdateCode(code)
+				}
+				fmt.Printf("\n[Attempt %d] Scan this QR with WhatsApp → Settings → Linked Devices → Link a device:\n", qrAttempt)
+				qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
+				if webQR != nil {
+					fmt.Printf("Prefer browser QR? Open: %s\n", webQR.url)
+				} else {
+					fmt.Println("Tip: if terminal blocks look misaligned, re-run with `--web` or `--phone <E164>`.")
+				}
+			} else if !phoneCodeShown {
+				pairingCode, err := client.PairPhone(batchCtx, normalizedPhone, true, whatsmeow.PairClientChrome, defaultCompanionDisplayName())
+				if err != nil {
+					return errors.New("could not generate a phone pairing code")
+				}
+				fmt.Println("\nWhatsApp → Settings → Linked Devices → Link a device → Link with phone number instead")
+				fmt.Printf("Enter pairing code: %s\n", pairingCode)
+				phoneCodeShown = true
+			}
+			return nil
+		})
+		batchCancel()
+		if err == nil {
+			return webQR, nil
+		}
+		if shouldRenewQRBatch(err, qrWeb, normalizedPhone, time.Now(), overallDeadline) {
+			client.Disconnect()
+			fmt.Printf("QR batch %d expired; renewing browser QR automatically (window remaining: %s)...\n", batch, time.Until(overallDeadline).Round(time.Second))
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
 		if webQR != nil {
+			webQR.MarkFailed(err.Error())
+			webQR.WaitFailedScreenServed(1500 * time.Millisecond)
 			webQR.Close()
 		}
 		return nil, err
 	}
-	return webQR, nil
 }
 
 func waitForPairing(ctx context.Context, updates <-chan whatsmeow.QRChannelItem, showCode func(string) error) error {
@@ -4759,7 +4802,7 @@ func waitForPairing(ctx context.Context, updates <-chan whatsmeow.QRChannelItem,
 			case whatsmeow.QRChannelSuccess.Event:
 				return nil
 			case whatsmeow.QRChannelTimeout.Event:
-				return errors.New("pairing code expired; retry in the terminal")
+				return errQRBatchExpired
 			case whatsmeow.QRChannelClientOutdated.Event:
 				return errors.New("WhatsApp rejected the bridge version")
 			default:

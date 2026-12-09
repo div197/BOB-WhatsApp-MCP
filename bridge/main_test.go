@@ -1331,3 +1331,19 @@ func TestWaitForAuthenticatedSession(t *testing.T) {
 		t.Fatal("expected timeout error when session never authenticates")
 	}
 }
+
+func TestShouldRenewQRBatch(t *testing.T) {
+	now := time.Now()
+	if !shouldRenewQRBatch(errQRBatchExpired, true, "", now, now.Add(2*time.Minute)) {
+		t.Fatal("expected web QR batch expiration before deadline to renew")
+	}
+	if shouldRenewQRBatch(errQRBatchExpired, true, "", now, now.Add(2*time.Second)) {
+		t.Fatal("expected batch expiration inside final 5s margin not to renew")
+	}
+	if shouldRenewQRBatch(errQRBatchExpired, false, "", now, now.Add(2*time.Minute)) {
+		t.Fatal("expected non-web pairing not to auto-renew QR batches")
+	}
+	if shouldRenewQRBatch(errors.New("outdated"), true, "", now, now.Add(2*time.Minute)) {
+		t.Fatal("expected non-timeout errors not to renew QR batches")
+	}
+}
