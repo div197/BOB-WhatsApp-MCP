@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Focused contracts for Python-to-bridge calls that do not contact WhatsApp."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -73,6 +74,15 @@ class ExpiredDownloadResponse(SuccessfulResponse):
             "error_code": "media_expired_or_unavailable",
             "retryable": False,
         }
+
+
+class BadGatewayTextResponse:
+    status_code = 502
+    text = "Bad Gateway"
+
+    @staticmethod
+    def json() -> dict[str, object]:
+        raise json.JSONDecodeError("Expecting value", "Bad Gateway", 0)
 
 
 class PlainTextRejectedReadResponse:
@@ -244,7 +254,7 @@ def main() -> None:
 
         previous_database = whatsapp.MESSAGES_DB_PATH
         call_database = Path(directory) / "call-events.db"
-        with sqlite3.connect(call_database) as connection:
+        with closing(sqlite3.connect(call_database)) as connection, connection:
             connection.executescript(
                 """
                 CREATE TABLE call_events (
@@ -291,6 +301,22 @@ def main() -> None:
         assert expired["error_code"] == "media_expired_or_unavailable"
         assert expired["retryable"] is False
         assert "private" not in expired["message"].lower()
+
+        with patch.object(whatsapp.requests, "post", return_value=BadGatewayTextResponse()):
+            ambiguous_mutation = whatsapp._post_governed_mutation(
+                "/chat/mute",
+                {"chat_jid": "15555550123@s.whatsapp.net", "idempotency_key": "mute-502"},
+            )
+            assert ambiguous_mutation["success"] is False
+            assert ambiguous_mutation["delivery_status"] == "ambiguous"
+            assert ambiguous_mutation["reconciliation_required"] is True
+
+            revoked_ok, _, revoked_status = whatsapp.revoke_message(
+                "15555550123@s.whatsapp.net",
+                "synthetic-message-id",
+                "revoke-502",
+            )
+            assert revoked_ok is False and revoked_status == "ambiguous"
 
     print("PASS: bridge query encoding, governed message/chat/rich/channel/Status/call contracts, media outcomes, and temporary audio cleanup")
 

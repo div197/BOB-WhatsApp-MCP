@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify bridge sidecar discovery/spawn lifecycle and Streamable HTTP bearer gate."""
 
+import atexit
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
@@ -13,6 +15,10 @@ import threading
 import anyio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+_TEST_STATE_DIR = tempfile.TemporaryDirectory()
+atexit.register(_TEST_STATE_DIR.cleanup)
+os.environ.setdefault("BOB_WHATSAPP_HOME", _TEST_STATE_DIR.name)
 
 from bob_whatsapp_mcp.bridge_manager import (
     ensure_bridge_running,
@@ -92,10 +98,10 @@ def main() -> None:
             incomplete_state = Path(directory) / "incomplete-pair"
             incomplete_store = incomplete_state / "bridge" / "store"
             incomplete_store.mkdir(parents=True)
-            with sqlite3.connect(incomplete_store / "whatsapp.db") as wa_conn:
+            with closing(sqlite3.connect(incomplete_store / "whatsapp.db")) as wa_conn, wa_conn:
                 wa_conn.execute("CREATE TABLE whatsmeow_device (jid TEXT)")
             assert is_session_paired(incomplete_state) is False
-            with sqlite3.connect(incomplete_store / "whatsapp.db") as wa_conn:
+            with closing(sqlite3.connect(incomplete_store / "whatsapp.db")) as wa_conn, wa_conn:
                 wa_conn.execute("INSERT INTO whatsmeow_device VALUES ('15550001111:1@s.whatsapp.net')")
             assert is_session_paired(incomplete_state) is True
 
@@ -125,6 +131,8 @@ def main() -> None:
             mock_bin.write_text(
                 f"""import json, sys, time
 from pathlib import Path
+import atexit
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 args = sys.argv[1:]
 rt = Path(args[args.index('--runtime-file') + 1])
@@ -154,14 +162,18 @@ s.serve_forever()
 
             prev_bin = os.environ.get("BOB_WHATSAPP_BRIDGE_BIN")
             os.environ["BOB_WHATSAPP_BRIDGE_BIN"] = str(wrapper)
+            spawned = None
             try:
                 spawned = ensure_bridge_running(mock_state, configured_url="http://127.0.0.1:0/api", auto_start=True)
                 assert spawned is not None and spawned.started_by_us is True
                 assert (mock_state / "bridge.runtime.json").is_file()
                 assert probe_bridge_status(spawned.api_base_url)["connected"] is True
                 spawned.stop()
+                spawned = None
                 assert not (mock_state / "bridge.runtime.json").exists()
             finally:
+                if spawned is not None:
+                    spawned.stop()
                 if prev_bin is None:
                     os.environ.pop("BOB_WHATSAPP_BRIDGE_BIN", None)
                 else:

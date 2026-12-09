@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify Smriti hybrid search, poll vote aggregation, secrets backend, and SSE subscription push."""
 
+import atexit
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
 import json
@@ -20,8 +22,12 @@ import anyio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+_TEST_STATE_DIR = tempfile.TemporaryDirectory()
+atexit.register(_TEST_STATE_DIR.cleanup)
+os.environ.setdefault("BOB_WHATSAPP_HOME", _TEST_STATE_DIR.name)
+
 from bob_whatsapp_mcp import secrets_store, whatsapp
-from bob_whatsapp_mcp.server import _watch_bridge_events_sse, mcp
+from bob_whatsapp_mcp.server import _expand_optional_path, _watch_bridge_events_sse, mcp
 from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
 
 
@@ -29,7 +35,7 @@ def test_smriti_hybrid_and_security() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         messages_db = root / "messages.db"
-        with sqlite3.connect(messages_db) as conn:
+        with closing(sqlite3.connect(messages_db)) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -62,7 +68,7 @@ def test_smriti_hybrid_and_security() -> None:
         assert denied["available"] is False and denied["error_code"] == "scope.not_authorized"
 
         # Soft-delete / revoke live verification drops revoked messages
-        with sqlite3.connect(messages_db) as conn:
+        with closing(sqlite3.connect(messages_db)) as conn, conn:
             conn.execute("UPDATE messages SET deleted_at = '2026-10-01T11:00:00Z' WHERE id = 'm1'")
         revoked = engine.search_chat(chat_jid="15550001111@s.whatsapp.net", query="architecture")
         assert revoked["results"] == []
@@ -91,7 +97,7 @@ def test_poll_aggregation_and_secrets_status() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         db = root / "messages.db"
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE messages (
@@ -134,7 +140,7 @@ def test_poll_aggregation_and_secrets_status() -> None:
             assert counts == {"Mon": 0, "Tue": 2, "Fri": 0}
 
             # Verify @lid / BSUID sender and direct chat lookup parity
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -316,7 +322,7 @@ def test_personal_edge_cases() -> None:
         store_dir.mkdir(parents=True)
         db = store_dir / "messages.db"
         now_iso = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(db) as conn:
+        with closing(sqlite3.connect(db)) as conn, conn:
             conn.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -373,6 +379,14 @@ def test_personal_edge_cases() -> None:
             assert pending["success"] is True and pending["count"] == 1
             assert pending["pending"][0]["chat_jid"] == "120363001@g.us"
             assert pending["pending"][0]["sender_name"] == "Mom"
+
+            # 3b. get_last_interaction returns latest matching message with resolved sender_name
+            last_msg = whatsapp.get_last_interaction("120363001@g.us")
+            assert last_msg is not None
+            assert last_msg.chat_jid == "120363001@g.us"
+            assert last_msg.sender_name == "Mom"
+            assert _expand_optional_path("") == ""
+            assert _expand_optional_path("~/avatar.jpg") == os.path.expanduser("~/avatar.jpg")
 
             # 4. read_downloaded_media requires download_media first when file not present
             missing_media = whatsapp.read_downloaded_media("MSG_PDF_1", "120363001@g.us")

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify the model-neutral Smriti lifecycle and authorization registry."""
 
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
@@ -71,7 +72,7 @@ def main() -> None:
         except ValueError:
             pass
 
-        with sqlite3.connect(root / "control.sqlite3") as connection:
+        with closing(sqlite3.connect(root / "control.sqlite3")) as connection, connection:
             assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             stored = connection.execute(
                 "SELECT chat_fingerprint FROM smriti_chat_scopes"

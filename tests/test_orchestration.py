@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic lifecycle proof for the vendor-neutral conversation control plane."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -14,7 +15,7 @@ from bob_whatsapp_mcp.orchestration import OrchestrationStore
 
 
 def add_event(database: Path, sequence: int, chat: str, kind: str = "message") -> None:
-    with sqlite3.connect(database) as connection:
+    with closing(sqlite3.connect(database)) as connection, connection:
         connection.execute(
             "INSERT INTO agent_events VALUES (?, ?, ?, ?, ?, ?)",
             (
@@ -32,7 +33,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         messages = root / "messages.db"
-        with sqlite3.connect(messages) as connection:
+        with closing(sqlite3.connect(messages)) as connection, connection:
             connection.execute(
                 """CREATE TABLE agent_events(
                 sequence INTEGER PRIMARY KEY, event_kind TEXT, message_id TEXT,
@@ -114,7 +115,7 @@ def main() -> None:
             "synthetic_expiry", {"value": "expires"}, "medium",
         )
         store.decide_approval(expiring["approval_id"], True, "Synthetic expiry proof")
-        with sqlite3.connect(store.path) as connection:
+        with closing(sqlite3.connect(store.path)) as connection, connection:
             connection.execute(
                 "UPDATE approvals SET expires_at=? WHERE approval_id=?",
                 ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), expiring["approval_id"]),
@@ -173,7 +174,7 @@ def main() -> None:
 
         add_event(messages, 3, "recovery@s.whatsapp.net")
         recovery = store.claim(a_id, a_token)["work"]
-        with sqlite3.connect(store.path) as connection:
+        with closing(sqlite3.connect(store.path)) as connection, connection:
             connection.execute(
                 "UPDATE work_items SET lease_expires_at=? WHERE work_id=?",
                 ((datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(), recovery["work_id"]),

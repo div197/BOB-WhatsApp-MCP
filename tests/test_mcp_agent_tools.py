@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Safe cross-platform end-to-end stdio MCP contract test for BOB WhatsApp MCP."""
 
+from contextlib import closing
 import hashlib
 import json
 import os
@@ -159,7 +160,7 @@ def model_field(value, snake_name: str, json_name: str):
 async def verify_mcp_contract() -> None:
     state_dir = tempfile.TemporaryDirectory()
     database_path = Path(state_dir.name) / "messages.db"
-    with sqlite3.connect(database_path) as connection:
+    with closing(sqlite3.connect(database_path)) as connection, connection:
         connection.executescript(
             """
             CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -335,7 +336,7 @@ async def verify_mcp_contract() -> None:
             recovery_draft_id = created_payload["draft"]["id"]
             recovery_message_id = "synthetic-reconciled-outbound"
             recovery_message = "Local draft safety test"
-            with sqlite3.connect(Path(state_dir.name) / "control.db") as connection:
+            with closing(sqlite3.connect(Path(state_dir.name) / "control.db")) as connection, connection:
                 connection.execute(
                     "UPDATE message_drafts SET status='consumed', consumed_at=CURRENT_TIMESTAMP WHERE id=?",
                     (recovery_draft_id,),
@@ -348,7 +349,7 @@ async def verify_mcp_contract() -> None:
                             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
                     (recovery_draft_id, recovery_draft_id, hashlib.sha256(recovery_message.encode()).hexdigest()),
                 )
-            with sqlite3.connect(database_path) as connection:
+            with closing(sqlite3.connect(database_path)) as connection, connection:
                 connection.execute(
                     """INSERT INTO messages
                     (timestamp, sender, content, is_from_me, chat_jid, id, media_type)

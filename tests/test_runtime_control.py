@@ -2,6 +2,7 @@
 """Isolated tests for owner policy and chained audit behavior."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -94,7 +95,7 @@ def main() -> None:
         valid, count, _ = runtime.verify_audit()
         assert valid and count == 25
 
-        with sqlite3.connect(runtime.control_path) as connection:
+        with closing(sqlite3.connect(runtime.control_path)) as connection, connection:
             event_json = connection.execute(
                 "SELECT event_json FROM audit_events WHERE sequence = 2"
             ).fetchone()[0]

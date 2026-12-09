@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify cross-platform LID chat unification and WhatsApp chat export importers."""
 
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
@@ -18,11 +19,11 @@ def main() -> None:
         store = state / "bridge" / "store"
         store.mkdir(parents=True)
 
-        with sqlite3.connect(store / "whatsapp.db") as wa:
+        with closing(sqlite3.connect(store / "whatsapp.db")) as wa, wa:
             wa.execute("CREATE TABLE whatsmeow_lid_map(lid TEXT, pn TEXT)")
             wa.execute("INSERT INTO whatsmeow_lid_map VALUES ('10000001', '15550001111')")
 
-        with sqlite3.connect(store / "messages.db") as msg:
+        with closing(sqlite3.connect(store / "messages.db")) as msg, msg:
             msg.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -61,7 +62,7 @@ def main() -> None:
         merged = unify_lid_chats(state, dry_run=False)
         assert merged == {"chats": 1, "duplicates_removed": 1, "messages_moved": 1}
 
-        with sqlite3.connect(store / "messages.db") as msg:
+        with closing(sqlite3.connect(store / "messages.db")) as msg, msg:
             assert msg.execute("SELECT COUNT(*) FROM chats").fetchone()[0] == 1
             assert msg.execute("SELECT COUNT(*) FROM messages WHERE chat_jid='15550001111@s.whatsapp.net'").fetchone()[0] == 2
             assert msg.execute("SELECT edited_at FROM messages WHERE id='m1'").fetchone()[0] == "2026-08-15T10:01:00Z"

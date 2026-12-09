@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify read-only message reconciliation using synthetic local state."""
 
+from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         database = Path(directory) / "messages.db"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             connection.executescript(
                 """
                 CREATE TABLE messages(

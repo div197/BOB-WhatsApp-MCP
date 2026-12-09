@@ -45,7 +45,17 @@ def main() -> None:
         antigravity_cfg.parent.mkdir(parents=True)
         antigravity_cfg.write_text('{"mcpServers":{"existing-tool":{"command":"echo"}}}\n', encoding="utf-8")
 
-        with patch.object(Path, "home", return_value=fake_home):
+        with (
+            patch.object(Path, "home", return_value=fake_home),
+            patch.dict(
+                os.environ,
+                {
+                    "APPDATA": str(fake_home / "AppData" / "Roaming"),
+                    "LOCALAPPDATA": str(fake_home / "AppData" / "Local"),
+                    "CODEX_HOME": str(fake_home / ".codex"),
+                },
+            ),
+        ):
             clients.setup_client("antigravity", toolset="core")
             clients.setup_client("antigravity", toolset="full")
             clients.setup_client("cursor", toolset="social")

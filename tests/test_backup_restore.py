@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify cross-platform built-in AES-256-GCM encrypted backup, verification, and restore activation."""
 
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
@@ -21,7 +22,7 @@ def main() -> None:
         messages_db = store / "messages.db"
         session_db = store / "whatsapp.db"
         for db, table in ((messages_db, "messages"), (session_db, "whatsmeow_device")):
-            with sqlite3.connect(db) as conn:
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute(f"CREATE TABLE {table}(id TEXT PRIMARY KEY)")
                 conn.execute(f"INSERT INTO {table} VALUES ('row-1')")
 

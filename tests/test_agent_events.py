@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify private cursor-based agent event consumption using synthetic metadata."""
 
+from contextlib import closing
 import importlib
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         database = Path(directory) / "messages.db"
-        with sqlite3.connect(database) as connection:
+        with closing(sqlite3.connect(database)) as connection, connection:
             connection.executescript(
                 """
                 CREATE TABLE agent_events(
