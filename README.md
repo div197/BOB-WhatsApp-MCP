@@ -151,4 +151,4 @@ bob-whatsapp import-export ./WhatsApp-Chat.zip --chat-jid 15550001111@s.whatsapp
 - **No Call Media**: Call tools expose signalling metadata (`list_call_events`) and exact incoming offer rejection (`reject_incoming_call`)—no WebRTC audio/video calling or recording.
 - **Untrusted Inbound Content**: All inbound messages are treated as untrusted data. Outbound sends never run automatically on incoming messages; text sends/replies/edits require approved single-use drafts plus `confirm=true`.
 
-See [docs/README.md](docs/README.md) for architecture, capability matrix, security policy, and connector contracts.
+See [docs/README.md](docs/README.md) and [docs/RESILIENCE.md](docs/RESILIENCE.md) for architecture, capability matrix, security policy, Murphy's-Law resilience hardening, and connector contracts.

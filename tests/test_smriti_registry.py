@@ -9,6 +9,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from bob_whatsapp_mcp import smriti_registry as smriti
+from bob_whatsapp_mcp.paths import connect_sqlite
 
 
 def main() -> None:
@@ -71,7 +72,7 @@ def main() -> None:
         except ValueError:
             pass
 
-        with sqlite3.connect(root / "control.sqlite3") as connection:
+        with connect_sqlite(root / "control.sqlite3") as connection:
             assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
             stored = connection.execute(
                 "SELECT chat_fingerprint FROM smriti_chat_scopes"

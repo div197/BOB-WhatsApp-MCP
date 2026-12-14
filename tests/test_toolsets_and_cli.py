@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
 sys.path.insert(0, str(SRC_DIR))
 
+from bob_whatsapp_mcp.paths import connect_sqlite
 from bob_whatsapp_mcp.toolsets import (
     CORE_TOOLS,
     FULL_TOOLS,
@@ -31,7 +32,7 @@ from bob_whatsapp_mcp.toolsets import (
 async def verify_core_stdio_toolset() -> None:
     with tempfile.TemporaryDirectory() as directory:
         db = Path(directory) / "messages.db"
-        with sqlite3.connect(db) as conn:
+        with connect_sqlite(db) as conn:
             conn.execute("CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT)")
             conn.execute("CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TEXT, is_from_me INTEGER, media_type TEXT)")
 
@@ -64,7 +65,7 @@ async def verify_core_stdio_toolset() -> None:
 async def verify_progressive_stdio_toolset() -> None:
     with tempfile.TemporaryDirectory() as directory:
         db = Path(directory) / "messages.db"
-        with sqlite3.connect(db) as conn:
+        with connect_sqlite(db) as conn:
             conn.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);

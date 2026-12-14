@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import secrets
 import shutil
 import sqlite3
@@ -21,14 +21,17 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
-from bob_whatsapp_mcp.bridge_manager import probe_bridge_status, read_runtime_metadata
+from bob_whatsapp_mcp.bridge_manager import bridge_matches_state, probe_bridge_status, read_runtime_metadata
 from bob_whatsapp_mcp.paths import (
+    connect_sqlite,
     default_recovery_dir,
     default_state_dir,
     ensure_private_dir,
     ensure_private_file,
+    resolve_system_binary,
     sqlite_ro_uri,
 )
+from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
 
 CONFIRMATION = "RESTORE_VERIFIED_RUNTIME_BACKUP"
@@ -39,7 +42,7 @@ PBKDF2_ITERATIONS = 310_000
 
 
 def sqlite_snapshot(source: Path, target: Path) -> None:
-    with sqlite3.connect(source) as src, sqlite3.connect(target) as dst:
+    with connect_sqlite(source) as src, connect_sqlite(target) as dst:
         src.backup(dst)
 
 
@@ -114,7 +117,8 @@ def create_backup(
     use_gpg = bool(gpg_recipient)
     if not use_gpg and not passphrase:
         raise ValueError("Provide either passphrase (AES-256-GCM) or gpg_recipient.")
-    if use_gpg and shutil.which("gpg") is None:
+    gpg_bin = resolve_system_binary("gpg") if use_gpg else None
+    if use_gpg and not gpg_bin:
         raise RuntimeError("gpg binary is not installed; omit --gpg-recipient to use built-in AES-256-GCM encryption.")
 
     ext = ".tar.gpg" if use_gpg else ".tar.bobenc"
@@ -140,13 +144,22 @@ def create_backup(
             (resolved_state / "bridge.token", "bridge.token", False),
         ]
         for source, name, is_database in sources:
-            if not source.exists():
-                continue
             target = staging / name
-            if is_database:
-                sqlite_snapshot(source, target)
+            if source.exists():
+                if is_database:
+                    sqlite_snapshot(source, target)
+                else:
+                    shutil.copy2(source, target)
+            elif name in {"audit.key", "bridge.token"} and detect_secret_backend() != "private_file":
+                try:
+                    sealed_val = load_native_secret(resolved_state, name)
+                except Exception:
+                    sealed_val = ""
+                if not sealed_val:
+                    continue
+                target.write_text(sealed_val + "\n", encoding="utf-8")
             else:
-                shutil.copy2(source, target)
+                continue
             digest = hashlib.sha256(target.read_bytes()).hexdigest()
             manifest["files"].append({"name": name, "bytes": target.stat().st_size, "sha256": digest})
         (staging / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -156,10 +169,10 @@ def create_backup(
             bundle.add(staging, arcname="runtime", recursive=True)
 
         if use_gpg:
-            assert gpg_recipient is not None
+            assert gpg_recipient is not None and gpg_bin is not None
             subprocess.run(
                 [
-                    "gpg", "--batch", "--yes", "--trust-model", "always",
+                    gpg_bin, "--batch", "--yes", "--trust-model", "always",
                     "--output", str(dest), "--encrypt", "--recipient", gpg_recipient, str(archive),
                 ],
                 check=True,
@@ -175,23 +188,42 @@ def create_backup(
 def safe_members(bundle: tarfile.TarFile) -> list[tarfile.TarInfo]:
     members = bundle.getmembers()
     for member in members:
-        path = Path(member.name)
-        if path.is_absolute() or ".." in path.parts or member.issym() or member.islnk():
-            raise ValueError(f"unsafe archive member: {member.name}")
+        raw_name = member.name
+        if not raw_name or "\\" in raw_name or member.issym() or member.islnk():
+            raise ValueError(f"unsafe archive member: {raw_name}")
+        if not (member.isfile() or member.isdir()):
+            raise ValueError(f"unsupported archive entry type: {raw_name}")
+        posix_path = PurePosixPath(raw_name)
+        win_path = PureWindowsPath(raw_name)
+        if (
+            posix_path.is_absolute()
+            or win_path.is_absolute()
+            or bool(win_path.drive)
+            or ".." in posix_path.parts
+            or ".." in win_path.parts
+        ):
+            raise ValueError(f"unsafe archive member: {raw_name}")
     return members
 
 
 def verify_staging(staging: Path) -> dict[str, Any]:
-    manifest = json.loads((staging / "manifest.json").read_text(encoding="utf-8"))
+    staging_root = staging.resolve()
+    manifest = json.loads((staging_root / "manifest.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("files"), list):
+        raise ValueError("invalid backup manifest structure")
     for item in manifest["files"]:
-        path = staging / item["name"]
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise ValueError("invalid backup manifest file entry")
+        path = (staging_root / item["name"]).resolve()
+        if not path.is_relative_to(staging_root):
+            raise ValueError(f"manifest path escapes staging directory: {item['name']}")
         if not path.is_file():
             raise ValueError(f"backup file missing: {item['name']}")
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         if digest != item["sha256"] or path.stat().st_size != item["bytes"]:
             raise ValueError(f"backup integrity failure: {item['name']}")
         if path.suffix == ".db":
-            with sqlite3.connect(sqlite_ro_uri(path), uri=True) as connection:
+            with connect_sqlite(sqlite_ro_uri(path), uri=True) as connection:
                 result = connection.execute("PRAGMA integrity_check").fetchone()[0]
                 if result != "ok":
                     raise ValueError(f"SQLite integrity failure for {item['name']}: {result}")
@@ -215,10 +247,11 @@ def decrypt_and_stage(
                 raise ValueError("Passphrase is required to decrypt a .bobenc backup archive.")
             decrypt_archive_aes(archive, decrypted, passphrase)
         else:
-            if shutil.which("gpg") is None:
+            gpg_bin = resolve_system_binary("gpg")
+            if not gpg_bin:
                 raise RuntimeError("gpg is required to decrypt a GPG backup archive.")
             subprocess.run(
-                ["gpg", "--batch", "--yes", "--output", str(decrypted), "--decrypt", str(archive)],
+                [gpg_bin, "--batch", "--yes", "--output", str(decrypted), "--decrypt", str(archive)],
                 check=True,
                 capture_output=True,
             )
@@ -232,8 +265,11 @@ def decrypt_and_stage(
 
 def bridge_is_running(state_dir: Path) -> bool:
     meta = read_runtime_metadata(state_dir)
-    if meta and meta.get("api_base_url") and probe_bridge_status(str(meta["api_base_url"])) is not None:
-        return True
+    if meta and meta.get("api_base_url"):
+        live_url = str(meta["api_base_url"])
+        status = probe_bridge_status(live_url)
+        if bridge_matches_state(live_url, state_dir, status, from_runtime_file=True):
+            return True
     explicit_status_url = (
         os.environ.get("BOB_WHATSAPP_BRIDGE_STATUS_URL", "").strip()
         or os.environ.get("WHATSAPP_BRIDGE_STATUS_URL", "").strip()
@@ -245,9 +281,12 @@ def bridge_is_running(state_dir: Path) -> bool:
     if profile_path.is_file():
         try:
             profile = json.loads(profile_path.read_text(encoding="utf-8"))
-            configured_url = str(profile.get("bridge_api_base_url", "")).strip()
-            if configured_url and probe_bridge_status(configured_url, timeout=1.0) is not None:
-                return True
+            if isinstance(profile, dict):
+                configured_url = str(profile.get("bridge_api_base_url", "")).strip()
+            if configured_url:
+                status = probe_bridge_status(configured_url, timeout=1.0)
+                if bridge_matches_state(configured_url, state_dir, status, from_runtime_file=False):
+                    return True
         except (OSError, ValueError, TypeError):
             pass
     return False

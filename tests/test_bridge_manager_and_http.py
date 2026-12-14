@@ -20,6 +20,7 @@ from bob_whatsapp_mcp.bridge_manager import (
     probe_bridge_status,
     service_status,
 )
+from bob_whatsapp_mcp.paths import connect_sqlite
 from bob_whatsapp_mcp.server import _BearerAuthASGI, run_server
 
 
@@ -76,6 +77,25 @@ async def verify_bearer_asgi_gate() -> None:
     status, body = await call_with_headers([(b"origin", b"https://trusted.local"), (b"authorization", b"Bearer synthetic-http-secret")])
     assert status == 200 and body == b"ok"
 
+    # Default allowlist still rejects untrusted external browser origins while permitting loopback browsers
+    default_gated = _BearerAuthASGI(ok_app, "synthetic-http-secret")
+
+    async def call_default(headers: list[tuple[bytes, bytes]]) -> int:
+        captured: dict[str, object] = {}
+
+        async def receive() -> dict[str, object]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message: dict[str, object]) -> None:
+            if message["type"] == "http.response.start":
+                captured["status"] = message["status"]
+
+        await default_gated({"type": "http", "headers": headers}, receive, send)
+        return int(captured["status"])
+
+    assert await call_default([(b"origin", b"https://evil.example"), (b"authorization", b"Bearer synthetic-http-secret")]) == 403
+    assert await call_default([(b"origin", b"http://localhost:3000"), (b"authorization", b"Bearer synthetic-http-secret")]) == 200
+
 
 def main() -> None:
     server = HTTPServer(("127.0.0.1", 0), _FakeStatusHandler)
@@ -92,10 +112,10 @@ def main() -> None:
             incomplete_state = Path(directory) / "incomplete-pair"
             incomplete_store = incomplete_state / "bridge" / "store"
             incomplete_store.mkdir(parents=True)
-            with sqlite3.connect(incomplete_store / "whatsapp.db") as wa_conn:
+            with connect_sqlite(incomplete_store / "whatsapp.db") as wa_conn:
                 wa_conn.execute("CREATE TABLE whatsmeow_device (jid TEXT)")
             assert is_session_paired(incomplete_state) is False
-            with sqlite3.connect(incomplete_store / "whatsapp.db") as wa_conn:
+            with connect_sqlite(incomplete_store / "whatsapp.db") as wa_conn:
                 wa_conn.execute("INSERT INTO whatsmeow_device VALUES ('15550001111:1@s.whatsapp.net')")
             assert is_session_paired(incomplete_state) is True
 

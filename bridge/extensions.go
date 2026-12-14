@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -26,6 +27,7 @@ import (
 
 // agentEventFrame carries bounded metadata over SSE without message bodies or secrets.
 type agentEventFrame struct {
+	Sequence   int64  `json:"sequence,omitempty"`
 	Kind       string `json:"event_kind"`
 	MessageID  string `json:"message_id"`
 	ChatJID    string `json:"chat_jid"`
@@ -76,6 +78,10 @@ func (b *eventBroker) Publish(frame agentEventFrame) {
 }
 
 func (store *MessageStore) publishAgentEvent(kind, messageID, chatJID, actorJID string, occurredAt time.Time) {
+	store.publishAgentEventWithSeq(kind, messageID, chatJID, actorJID, occurredAt, 0)
+}
+
+func (store *MessageStore) publishAgentEventWithSeq(kind, messageID, chatJID, actorJID string, occurredAt time.Time, seq int64) {
 	if store == nil || store.events == nil {
 		return
 	}
@@ -83,6 +89,7 @@ func (store *MessageStore) publishAgentEvent(kind, messageID, chatJID, actorJID 
 		occurredAt = time.Now().UTC()
 	}
 	store.events.Publish(agentEventFrame{
+		Sequence:   seq,
 		Kind:       kind,
 		MessageID:  messageID,
 		ChatJID:    chatJID,
@@ -144,7 +151,14 @@ func normalizeNonADJIDString(jid types.JID) string {
 	return jid.ToNonAD().String()
 }
 
-func upsertContactIdentity(db *sql.DB, canonicalJID, aliasJID, kind, label string) error {
+type sqlExecutor interface {
+	Exec(query string, args ...interface{}) (sql.Result, error)
+}
+
+func upsertContactIdentity(exec sqlExecutor, canonicalJID, aliasJID, kind, label string) error {
+	if exec == nil {
+		return nil
+	}
 	canonical := strings.TrimSpace(canonicalJID)
 	alias := strings.TrimSpace(aliasJID)
 	if canonical == "" || alias == "" {
@@ -153,7 +167,7 @@ func upsertContactIdentity(db *sql.DB, canonicalJID, aliasJID, kind, label strin
 	if strings.TrimSpace(kind) == "" {
 		kind = classifyIdentityKind(alias)
 	}
-	_, err := db.Exec(
+	_, err := exec.Exec(
 		`INSERT INTO contact_identities(canonical_jid, alias_jid, identity_kind, display_label, updated_at)
 		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
 		 ON CONFLICT(canonical_jid, alias_jid) DO UPDATE SET
@@ -673,8 +687,72 @@ func registerExtensionRoutes(mux *http.ServeMux, client *whatsmeow.Client, messa
 		_, _ = w.Write([]byte(": connected\n\n"))
 		flusher.Flush()
 
+		writeSSEFrame := func(frame agentEventFrame) bool {
+			encoded, err := json.Marshal(frame)
+			if err != nil {
+				return true
+			}
+			if frame.Sequence > 0 {
+				if _, err := fmt.Fprintf(w, "id: %d\n", frame.Sequence); err != nil {
+					return false
+				}
+			}
+			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", frame.Kind, encoded); err != nil {
+				return false
+			}
+			flusher.Flush()
+			return true
+		}
+
+		// Subscribe before replaying persisted agent_events so concurrent commits aren't missed.
 		sub, unsubscribe := messageStore.events.Subscribe()
 		defer unsubscribe()
+
+		var lastSentSeq int64
+		rawLastEventID := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+		if rawLastEventID == "" {
+			rawLastEventID = strings.TrimSpace(r.URL.Query().Get("last_event_id"))
+		}
+		if rawLastEventID != "" && messageStore.db != nil {
+			if sinceSeq, parseErr := strconv.ParseInt(rawLastEventID, 10, 64); parseErr == nil && sinceSeq >= 0 {
+				replayRows, queryErr := messageStore.db.Query(
+					`SELECT sequence, event_kind, message_id, chat_jid, actor_jid, occurred_at
+					 FROM agent_events
+					 WHERE sequence > ?
+					 ORDER BY sequence ASC
+					 LIMIT 200`,
+					sinceSeq,
+				)
+				if queryErr == nil {
+					var replayFrames []agentEventFrame
+					for replayRows.Next() {
+						var seq int64
+						var kind, msgID, cJID, aJID string
+						var tsRaw interface{}
+						if replayRows.Scan(&seq, &kind, &msgID, &cJID, &aJID, &tsRaw) == nil {
+							replayFrames = append(replayFrames, agentEventFrame{
+								Sequence:   seq,
+								Kind:       kind,
+								MessageID:  msgID,
+								ChatJID:    cJID,
+								ActorJID:   aJID,
+								OccurredAt: formatDBTimestamp(tsRaw),
+							})
+						}
+					}
+					replayRows.Close()
+					for _, frame := range replayFrames {
+						if !writeSSEFrame(frame) {
+							return
+						}
+						if frame.Sequence > lastSentSeq {
+							lastSentSeq = frame.Sequence
+						}
+					}
+				}
+			}
+		}
+
 		ticker := time.NewTicker(25 * time.Second)
 		defer ticker.Stop()
 
@@ -686,14 +764,15 @@ func registerExtensionRoutes(mux *http.ServeMux, client *whatsmeow.Client, messa
 				if !open {
 					return
 				}
-				encoded, err := json.Marshal(frame)
-				if err != nil {
+				if frame.Sequence > 0 && frame.Sequence <= lastSentSeq {
 					continue
 				}
-				if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", frame.Kind, encoded); err != nil {
+				if frame.Sequence > lastSentSeq {
+					lastSentSeq = frame.Sequence
+				}
+				if !writeSSEFrame(frame) {
 					return
 				}
-				flusher.Flush()
 			case <-ticker.C:
 				if _, err := w.Write([]byte(": keepalive\n\n")); err != nil {
 					return

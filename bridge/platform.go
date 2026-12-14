@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -27,18 +30,19 @@ const (
 )
 
 type bridgeConfig struct {
-	storeDir    string
-	port        int
-	udsPath     string
-	runtimeFile string
-	tokenFile   string
-	proxyURL    string
-	phone       string
-	pairOnly    bool
-	qrWeb       bool
-	showVersion bool
-	showHelp    bool
-	printConfig bool
+	storeDir     string
+	port         int
+	udsPath      string
+	runtimeFile  string
+	tokenFile    string
+	proxyURL     string
+	phone        string
+	pairOnly     bool
+	pairSyncWait time.Duration
+	qrWeb        bool
+	showVersion  bool
+	showHelp     bool
+	printConfig  bool
 }
 
 func bridgeUsageText() string {
@@ -58,6 +62,7 @@ Flags:
   --phone <number>        Pair via 8-digit phone link code instead of QR
   --qr-web                Serve local pairing QR web page on loopback
   --pair-only             Exit cleanly after pairing succeeds
+  --pair-sync-wait <dur>  Optional post-pair initial sync wait window (e.g. 8s; env: BOB_WHATSAPP_PAIR_SYNC_WAIT)
   --print-config          Print resolved bridge configuration as JSON and exit
   --version, -v           Print bridge version and exit
   --help, -h              Show this help text and exit
@@ -77,6 +82,64 @@ func defaultStoreDir(getenv func(string) string) string {
 	return "store"
 }
 
+func parseBoundedDuration(raw string, maxDur time.Duration) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	var parsed time.Duration
+	var err error
+	if secs, intErr := strconv.Atoi(trimmed); intErr == nil {
+		parsed = time.Duration(secs) * time.Second
+	} else {
+		parsed, err = time.ParseDuration(trimmed)
+		if err != nil {
+			return 0, err
+		}
+	}
+	if parsed < 0 {
+		parsed = 0
+	}
+	if maxDur > 0 && parsed > maxDur {
+		parsed = maxDur
+	}
+	return parsed, nil
+}
+
+func extractConversationDisplayName(conversation interface{}) string {
+	if conversation == nil {
+		return ""
+	}
+	v := reflect.ValueOf(conversation)
+	if v.Kind() == reflect.Ptr {
+		if v.IsNil() {
+			return ""
+		}
+		v = v.Elem()
+	}
+	if v.Kind() != reflect.Struct {
+		return ""
+	}
+	for _, fieldName := range []string{"DisplayName", "Name", "Username"} {
+		field := v.FieldByName(fieldName)
+		if !field.IsValid() {
+			continue
+		}
+		var candidate string
+		if field.Kind() == reflect.Ptr {
+			if !field.IsNil() && field.Elem().Kind() == reflect.String {
+				candidate = field.Elem().String()
+			}
+		} else if field.Kind() == reflect.String {
+			candidate = field.String()
+		}
+		if cleaned := strings.TrimSpace(candidate); cleaned != "" {
+			return cleaned
+		}
+	}
+	return ""
+}
+
 func parseBridgeConfig(args []string, getenv func(string) string) (bridgeConfig, error) {
 	cfg := bridgeConfig{
 		storeDir:    defaultStoreDir(getenv),
@@ -87,6 +150,13 @@ func parseBridgeConfig(args []string, getenv func(string) string) (bridgeConfig,
 		proxyURL:    strings.TrimSpace(getenv("BOB_WHATSAPP_PROXY")),
 		phone:       strings.TrimSpace(getenv("PHONE_NUMBER")),
 		qrWeb:       strings.TrimSpace(getenv("BOB_WHATSAPP_QR_WEB")) == "1",
+	}
+	if rawWait := strings.TrimSpace(getenv("BOB_WHATSAPP_PAIR_SYNC_WAIT")); rawWait != "" {
+		dur, err := parseBoundedDuration(rawWait, 60*time.Second)
+		if err != nil {
+			return cfg, fmt.Errorf("invalid BOB_WHATSAPP_PAIR_SYNC_WAIT %q", rawWait)
+		}
+		cfg.pairSyncWait = dur
 	}
 	if cfg.tokenFile == "" {
 		cfg.tokenFile = strings.TrimSpace(getenv("WHATSAPP_BRIDGE_TOKEN_FILE"))
@@ -120,6 +190,23 @@ func parseBridgeConfig(args []string, getenv func(string) string) (bridgeConfig,
 			cfg.printConfig = true
 		case arg == "--pair-only":
 			cfg.pairOnly = true
+		case arg == "--pair-sync-wait":
+			val, err := readValue(&i, arg)
+			if err != nil {
+				return cfg, err
+			}
+			dur, err := parseBoundedDuration(val, 60*time.Second)
+			if err != nil {
+				return cfg, fmt.Errorf("invalid --pair-sync-wait %q", val)
+			}
+			cfg.pairSyncWait = dur
+		case strings.HasPrefix(arg, "--pair-sync-wait="):
+			val := strings.TrimSpace(strings.TrimPrefix(arg, "--pair-sync-wait="))
+			dur, err := parseBoundedDuration(val, 60*time.Second)
+			if err != nil {
+				return cfg, fmt.Errorf("invalid --pair-sync-wait %q", val)
+			}
+			cfg.pairSyncWait = dur
 		case arg == "--qr-web":
 			cfg.qrWeb = true
 		case arg == "--uds":
@@ -229,6 +316,7 @@ func sqliteFileDSN(dbPath string, wal bool, busyTimeoutMS int) (string, error) {
 		Path:   slashed,
 	}
 	query := uri.Query()
+	query.Add("_time_format", "sqlite")
 	query.Add("_pragma", "foreign_keys(1)")
 	if busyTimeoutMS > 0 {
 		query.Add("_pragma", fmt.Sprintf("busy_timeout(%d)", busyTimeoutMS))
@@ -245,6 +333,7 @@ func sqliteMemoryDSN(name string, foreignKeys bool) string {
 	query := urlpkg.Values{}
 	query.Set("mode", "memory")
 	query.Set("cache", "shared")
+	query.Set("_time_format", "sqlite")
 	if foreignKeys {
 		query.Add("_pragma", "foreign_keys(1)")
 	}
@@ -304,6 +393,36 @@ func loadBridgeToken(tokenFileFlag string) string {
 	return ""
 }
 
+func normalizeStorePath(storeDir string) string {
+	trimmed := strings.TrimSpace(storeDir)
+	if trimmed == "" {
+		return ""
+	}
+	resolved := trimmed
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		resolved = abs
+	}
+	if evaluated, err := filepath.EvalSymlinks(resolved); err == nil {
+		resolved = evaluated
+	} else if parentEval, perr := filepath.EvalSymlinks(filepath.Dir(resolved)); perr == nil {
+		resolved = filepath.Join(parentEval, filepath.Base(resolved))
+	}
+	normalized := filepath.ToSlash(filepath.Clean(resolved))
+	if runtime.GOOS == "windows" {
+		normalized = strings.ToLower(normalized)
+	}
+	return normalized
+}
+
+func bridgeStoreFingerprint(storeDir string) string {
+	normalized := normalizeStorePath(storeDir)
+	if normalized == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(normalized))
+	return hex.EncodeToString(sum[:8])
+}
+
 func writeRuntimeFile(path, addr, storeDir string) error {
 	return writeRuntimeFileWithUDS(path, addr, storeDir, "")
 }
@@ -333,6 +452,8 @@ func writeRuntimeFileWithUDS(path, addr, storeDir, udsPath string) error {
 		"port":           port,
 		"api_base_url":   fmt.Sprintf("http://%s/api", addr),
 		"store_dir":      absStore,
+		"store_id":       bridgeStoreFingerprint(absStore),
+		"bridge":         "bob-whatsapp-mcp",
 		"bridge_version": bridgeVersion,
 		"started_at":     time.Now().UTC().Format(time.RFC3339),
 	}

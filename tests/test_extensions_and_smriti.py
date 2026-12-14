@@ -21,6 +21,7 @@ import anyio
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from bob_whatsapp_mcp import secrets_store, whatsapp
+from bob_whatsapp_mcp.paths import connect_sqlite
 from bob_whatsapp_mcp.server import _watch_bridge_events_sse, mcp
 from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
 
@@ -29,7 +30,7 @@ def test_smriti_hybrid_and_security() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         messages_db = root / "messages.db"
-        with sqlite3.connect(messages_db) as conn:
+        with connect_sqlite(messages_db) as conn:
             conn.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -62,7 +63,7 @@ def test_smriti_hybrid_and_security() -> None:
         assert denied["available"] is False and denied["error_code"] == "scope.not_authorized"
 
         # Soft-delete / revoke live verification drops revoked messages
-        with sqlite3.connect(messages_db) as conn:
+        with connect_sqlite(messages_db) as conn:
             conn.execute("UPDATE messages SET deleted_at = '2026-10-01T11:00:00Z' WHERE id = 'm1'")
         revoked = engine.search_chat(chat_jid="15550001111@s.whatsapp.net", query="architecture")
         assert revoked["results"] == []
@@ -91,7 +92,7 @@ def test_poll_aggregation_and_secrets_status() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         db = root / "messages.db"
-        with sqlite3.connect(db) as conn:
+        with connect_sqlite(db) as conn:
             conn.executescript(
                 """
                 CREATE TABLE messages (
@@ -134,7 +135,7 @@ def test_poll_aggregation_and_secrets_status() -> None:
             assert counts == {"Mon": 0, "Tue": 2, "Fri": 0}
 
             # Verify @lid / BSUID sender and direct chat lookup parity
-            with sqlite3.connect(db) as conn:
+            with connect_sqlite(db) as conn:
                 conn.executescript(
                     """
                     CREATE TABLE IF NOT EXISTS chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -316,7 +317,7 @@ def test_personal_edge_cases() -> None:
         store_dir.mkdir(parents=True)
         db = store_dir / "messages.db"
         now_iso = datetime.now(timezone.utc).isoformat()
-        with sqlite3.connect(db) as conn:
+        with connect_sqlite(db) as conn:
             conn.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);

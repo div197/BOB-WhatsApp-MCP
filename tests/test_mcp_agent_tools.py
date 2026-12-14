@@ -156,10 +156,15 @@ def model_field(value, snake_name: str, json_name: str):
     return getattr(value, json_name)
 
 
+sys.path.insert(0, str(SRC_DIR))
+
+from bob_whatsapp_mcp.paths import connect_sqlite
+
+
 async def verify_mcp_contract() -> None:
     state_dir = tempfile.TemporaryDirectory()
     database_path = Path(state_dir.name) / "messages.db"
-    with sqlite3.connect(database_path) as connection:
+    with connect_sqlite(database_path) as connection:
         connection.executescript(
             """
             CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -335,7 +340,7 @@ async def verify_mcp_contract() -> None:
             recovery_draft_id = created_payload["draft"]["id"]
             recovery_message_id = "synthetic-reconciled-outbound"
             recovery_message = "Local draft safety test"
-            with sqlite3.connect(Path(state_dir.name) / "control.db") as connection:
+            with connect_sqlite(Path(state_dir.name) / "control.db") as connection:
                 connection.execute(
                     "UPDATE message_drafts SET status='consumed', consumed_at=CURRENT_TIMESTAMP WHERE id=?",
                     (recovery_draft_id,),
@@ -348,7 +353,7 @@ async def verify_mcp_contract() -> None:
                             CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)""",
                     (recovery_draft_id, recovery_draft_id, hashlib.sha256(recovery_message.encode()).hexdigest()),
                 )
-            with sqlite3.connect(database_path) as connection:
+            with connect_sqlite(database_path) as connection:
                 connection.execute(
                     """INSERT INTO messages
                     (timestamp, sender, content, is_from_me, chat_jid, id, media_type)
@@ -412,6 +417,26 @@ async def verify_mcp_contract() -> None:
             )
             search_payload = json.loads(" ".join(item.text for item in search_res.content if hasattr(item, "text")))
             assert search_payload["available"] is True and search_payload["results"][0]["source_message_id"] == "synthetic-message-1"
+
+            batch_blocked = await session.call_tool(
+                "index_chat_memory", {"chat_jid": "*", "confirm": False}
+            )
+            batch_blocked_payload = json.loads(" ".join(item.text for item in batch_blocked.content if hasattr(item, "text")))
+            assert batch_blocked_payload["success"] is False
+
+            batch_idx = await session.call_tool(
+                "index_chat_memory", {"chat_jid": "*", "confirm": True}
+            )
+            batch_idx_payload = json.loads(" ".join(item.text for item in batch_idx.content if hasattr(item, "text")))
+            assert batch_idx_payload["success"] is True and batch_idx_payload["indexed_chats"] >= 1
+
+            batch_search = await session.call_tool(
+                "search_chat_memory", {"chat_jid": "*", "query": "fixture"}
+            )
+            batch_search_payload = json.loads(" ".join(item.text for item in batch_search.content if hasattr(item, "text")))
+            assert batch_search_payload["available"] is True and any(
+                item.get("source_message_id") == "synthetic-message-1" for item in batch_search_payload["results"]
+            )
 
             ordered_context = await session.call_tool(
                 "get_message_context", {"message_id": "synthetic-message-1", "before": 1, "after": 1}

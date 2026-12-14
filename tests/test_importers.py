@@ -10,6 +10,7 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from bob_whatsapp_mcp.importers import import_whatsapp_export, unify_lid_chats
+from bob_whatsapp_mcp.paths import connect_sqlite
 
 
 def main() -> None:
@@ -18,11 +19,11 @@ def main() -> None:
         store = state / "bridge" / "store"
         store.mkdir(parents=True)
 
-        with sqlite3.connect(store / "whatsapp.db") as wa:
+        with connect_sqlite(store / "whatsapp.db") as wa:
             wa.execute("CREATE TABLE whatsmeow_lid_map(lid TEXT, pn TEXT)")
             wa.execute("INSERT INTO whatsmeow_lid_map VALUES ('10000001', '15550001111')")
 
-        with sqlite3.connect(store / "messages.db") as msg:
+        with connect_sqlite(store / "messages.db") as msg:
             msg.executescript(
                 """
                 CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
@@ -61,7 +62,7 @@ def main() -> None:
         merged = unify_lid_chats(state, dry_run=False)
         assert merged == {"chats": 1, "duplicates_removed": 1, "messages_moved": 1}
 
-        with sqlite3.connect(store / "messages.db") as msg:
+        with connect_sqlite(store / "messages.db") as msg:
             assert msg.execute("SELECT COUNT(*) FROM chats").fetchone()[0] == 1
             assert msg.execute("SELECT COUNT(*) FROM messages WHERE chat_jid='15550001111@s.whatsapp.net'").fetchone()[0] == 2
             assert msg.execute("SELECT edited_at FROM messages WHERE id='m1'").fetchone()[0] == "2026-08-15T10:01:00Z"

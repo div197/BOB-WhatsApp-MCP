@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -206,5 +207,114 @@ func TestExtensionSSEEventStream(t *testing.T) {
 	}
 	if frame.MessageID != "SSE_MSG_1" || frame.ChatJID != "15550002222@s.whatsapp.net" {
 		t.Fatalf("unexpected SSE metadata frame: %+v", frame)
+	}
+}
+
+func TestSSEResumableLastEventIDAndIndexes(t *testing.T) {
+	storeDir := t.TempDir()
+	ms, err := NewMessageStoreAt(storeDir)
+	if err != nil {
+		t.Fatalf("NewMessageStoreAt failed: %v", err)
+	}
+	defer ms.Close()
+
+	// Verify high-throughput composite & partial SQLite indexes exist on chats and messages.
+	expectedIndexes := []string{
+		"idx_chats_last_message_time",
+		"idx_messages_chat_timestamp",
+		"idx_messages_timestamp",
+		"idx_messages_sender",
+		"idx_messages_chat_from_me_ts",
+		"idx_messages_media_type_ts",
+	}
+	for _, idxName := range expectedIndexes {
+		var count int
+		if err := ms.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idxName).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("expected SQLite index %s to exist (count=%d err=%v)", idxName, count, err)
+		}
+	}
+
+	container, err := sqlstore.New(t.Context(), sqliteDriverName, sqliteMemoryDSN("sse_replay_test", true), waLog.Noop)
+	if err != nil {
+		t.Fatalf("sqlstore.New failed: %v", err)
+	}
+	defer container.Close()
+	client := whatsmeow.NewClient(container.NewDevice(), waLog.Noop)
+
+	const token = "synthetic-replay-token"
+	server, _, err := startRESTServerWithToken(client, ms, 0, token)
+	if err != nil {
+		t.Fatalf("startRESTServerWithToken failed: %v", err)
+	}
+	defer server.Close()
+
+	chatJID := "15550003333@s.whatsapp.net"
+	_ = ms.StoreChat(chatJID, "Replay Contact", time.Now().UTC())
+	_ = ms.StoreMessage("SSE_HIST_1", chatJID, chatJID, "History one", time.Now().UTC(), false, "", "", "", nil, nil, nil, 0, MessageSemantics{Kind: "text", PayloadJSON: "{}"}, true)
+	_ = ms.StoreMessage("SSE_HIST_2", chatJID, chatJID, "History two", time.Now().UTC().Add(time.Second), false, "", "", "", nil, nil, nil, 0, MessageSemantics{Kind: "text", PayloadJSON: "{}"}, true)
+
+	var seq1, seq2 int64
+	if err := ms.db.QueryRow(`SELECT sequence FROM agent_events WHERE message_id = 'SSE_HIST_1'`).Scan(&seq1); err != nil || seq1 <= 0 {
+		t.Fatalf("expected agent_events sequence for SSE_HIST_1, got seq=%d err=%v", seq1, err)
+	}
+	if err := ms.db.QueryRow(`SELECT sequence FROM agent_events WHERE message_id = 'SSE_HIST_2'`).Scan(&seq2); err != nil || seq2 <= seq1 {
+		t.Fatalf("expected increasing sequence for SSE_HIST_2, got seq1=%d seq2=%d err=%v", seq1, seq2, err)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+server.Addr+"/api/events/stream", nil)
+	req.Header.Set("X-BOB-Bridge-Token", token)
+	req.Header.Set("Last-Event-ID", strconv.FormatInt(seq1, 10))
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("replay SSE request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 SSE stream, got %d", resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	if !scanner.Scan() || scanner.Text() != ": connected" {
+		t.Fatalf("expected connected comment, got %q (err=%v)", scanner.Text(), scanner.Err())
+	}
+
+	readNextFrame := func() (string, string, agentEventFrame) {
+		var idLine, eventLine, dataLine string
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				if dataLine != "" {
+					break
+				}
+				continue
+			}
+			switch {
+			case strings.HasPrefix(line, "id: "):
+				idLine = strings.TrimPrefix(line, "id: ")
+			case strings.HasPrefix(line, "event: "):
+				eventLine = strings.TrimPrefix(line, "event: ")
+			case strings.HasPrefix(line, "data: "):
+				dataLine = strings.TrimPrefix(line, "data: ")
+			}
+		}
+		var parsed agentEventFrame
+		if err := json.Unmarshal([]byte(dataLine), &parsed); err != nil {
+			t.Fatalf("failed parsing SSE data %q: %v", dataLine, err)
+		}
+		return idLine, eventLine, parsed
+	}
+
+	// First event delivered after Last-Event-ID=seq1 must be replayed SSE_HIST_2 with id=seq2.
+	gotID, gotEvent, gotFrame := readNextFrame()
+	if gotID != strconv.FormatInt(seq2, 10) || gotEvent != "message" || gotFrame.MessageID != "SSE_HIST_2" {
+		t.Fatalf("expected replayed SSE_HIST_2 (id=%d), got id=%q event=%q frame=%+v", seq2, gotID, gotEvent, gotFrame)
+	}
+
+	// Subsequent live message arrives with id=seq3 > seq2.
+	_ = ms.StoreMessage("SSE_LIVE_3", chatJID, chatJID, "Live three", time.Now().UTC().Add(2*time.Second), false, "", "", "", nil, nil, nil, 0, MessageSemantics{Kind: "text", PayloadJSON: "{}"}, true)
+	liveID, liveEvent, liveFrame := readNextFrame()
+	if liveEvent != "message" || liveFrame.MessageID != "SSE_LIVE_3" || liveFrame.Sequence <= seq2 || liveID != strconv.FormatInt(liveFrame.Sequence, 10) {
+		t.Fatalf("expected live SSE_LIVE_3 with sequence > %d, got id=%q event=%q frame=%+v", seq2, liveID, liveEvent, liveFrame)
 	}
 }

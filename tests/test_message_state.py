@@ -9,11 +9,13 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from bob_whatsapp_mcp.paths import connect_sqlite
+
 
 def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         database = Path(directory) / "messages.db"
-        with sqlite3.connect(database) as connection:
+        with connect_sqlite(database) as connection:
             connection.executescript(
                 """
                 CREATE TABLE messages(

@@ -27,14 +27,34 @@ func TestParseBridgeConfigFlagsAndEnv(t *testing.T) {
 		t.Fatalf("unexpected bridge config: %+v", cfg)
 	}
 
-	overrideCfg, err := parseBridgeConfig([]string{"--data-dir=/custom/data", "--port=0", "--phone=15559998888"}, getenv)
+	overrideCfg, err := parseBridgeConfig([]string{"--data-dir=/custom/data", "--port=0", "--phone=15559998888", "--pair-sync-wait=8s"}, getenv)
 	if err != nil {
 		t.Fatalf("override parse failed: %v", err)
 	}
-	if overrideCfg.storeDir != filepath.Join("/custom/data", "store") || overrideCfg.port != 0 || overrideCfg.phone != "15559998888" {
+	if overrideCfg.storeDir != filepath.Join("/custom/data", "store") || overrideCfg.port != 0 || overrideCfg.phone != "15559998888" || overrideCfg.pairSyncWait.Seconds() != 8 {
 		t.Fatalf("unexpected override config: %+v", overrideCfg)
 	}
+
+	envWaitCfg, err := parseBridgeConfig(nil, func(key string) string {
+		if key == "BOB_WHATSAPP_PAIR_SYNC_WAIT" {
+			return "120" // must clamp to 60s
+		}
+		return ""
+	})
+	if err != nil || envWaitCfg.pairSyncWait.Seconds() != 60 {
+		t.Fatalf("expected clamped 60s pairSyncWait from env, got %+v err=%v", envWaitCfg, err)
+	}
+
+	conv := struct {
+		DisplayName *string
+		Name        *string
+	}{Name: protoStrPtr("Direct Friend")}
+	if got := extractConversationDisplayName(&conv); got != "Direct Friend" {
+		t.Fatalf("unexpected extracted conversation name: %q", got)
+	}
 }
+
+func protoStrPtr(s string) *string { return &s }
 
 func TestSQLiteFileDSNHandlesPathsAndPragmas(t *testing.T) {
 	tempFile := filepath.Join(t.TempDir(), "messages.db")
@@ -66,6 +86,10 @@ func TestWriteRuntimeFileAndRemove(t *testing.T) {
 	}
 	if payload["api_base_url"] != "http://127.0.0.1:43210/api" || int(payload["port"].(float64)) != 43210 {
 		t.Fatalf("unexpected runtime payload: %+v", payload)
+	}
+	wantStoreID := bridgeStoreFingerprint(filepath.Join(dir, "store"))
+	if payload["bridge"] != "bob-whatsapp-mcp" || payload["store_id"] != wantStoreID || len(wantStoreID) != 16 {
+		t.Fatalf("unexpected runtime bridge identity: got=(%v, %v) want=%q", payload["bridge"], payload["store_id"], wantStoreID)
 	}
 	removeRuntimeFile(runtimePath)
 	if _, err := os.Stat(runtimePath); !os.IsNotExist(err) {

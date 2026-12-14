@@ -9,6 +9,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from bob_whatsapp_mcp.backup import CONFIRMATION, activate_restore, create_backup, decrypt_and_stage
+from bob_whatsapp_mcp.paths import connect_sqlite
 
 
 def main() -> None:
@@ -21,7 +22,7 @@ def main() -> None:
         messages_db = store / "messages.db"
         session_db = store / "whatsapp.db"
         for db, table in ((messages_db, "messages"), (session_db, "whatsmeow_device")):
-            with sqlite3.connect(db) as conn:
+            with connect_sqlite(db) as conn:
                 conn.execute(f"CREATE TABLE {table}(id TEXT PRIMARY KEY)")
                 conn.execute(f"INSERT INTO {table} VALUES ('row-1')")
 

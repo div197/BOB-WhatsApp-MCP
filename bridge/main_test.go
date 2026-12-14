@@ -344,9 +344,11 @@ func TestBridgeIngestionSearchAndLoopbackHealth(t *testing.T) {
 	}
 	defer response.Body.Close()
 	var health struct {
-		Success    bool `json:"success"`
-		Connected  bool `json:"connected"`
-		LoggedIn   bool `json:"logged_in"`
+		Success    bool   `json:"success"`
+		Bridge     string `json:"bridge"`
+		StoreID    string `json:"store_id"`
+		Connected  bool   `json:"connected"`
+		LoggedIn   bool   `json:"logged_in"`
 		Operations struct {
 			Storage struct {
 				Healthy    bool   `json:"healthy"`
@@ -357,9 +359,53 @@ func TestBridgeIngestionSearchAndLoopbackHealth(t *testing.T) {
 	if err := json.NewDecoder(response.Body).Decode(&health); err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusOK || !health.Success || health.Connected || health.LoggedIn ||
+	if response.StatusCode != http.StatusOK || !health.Success || health.Bridge != "bob-whatsapp-mcp" ||
+		health.StoreID != bridgeStoreFingerprint(store.storeDir) || health.Connected || health.LoggedIn ||
 		!health.Operations.Storage.Healthy || health.Operations.Storage.LastStored == "" {
 		t.Fatalf("unexpected synthetic bridge health: HTTP %d, %+v", response.StatusCode, health)
+	}
+
+	unauthResp, err := httpClient.Get("http://" + server.Addr + "/api/bridge-identity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode == http.StatusOK {
+		t.Fatalf("expected /api/bridge-identity to require token authentication")
+	}
+
+	authedStoreDir := t.TempDir()
+	authedStore, err := NewMessageStoreAt(authedStoreDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer authedStore.Close()
+	authedServer, authedExit, err := startRESTServerWithToken(nil, authedStore, 0, "identity-secret")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		authedServer.Close()
+		<-authedExit
+	})
+	idReq, _ := http.NewRequest(http.MethodGet, "http://"+authedServer.Addr+"/api/bridge-identity", nil)
+	idReq.Header.Set("X-BOB-Bridge-Token", "identity-secret")
+	idResp, err := httpClient.Do(idReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idResp.Body.Close()
+	var idPayload struct {
+		Success bool   `json:"success"`
+		Bridge  string `json:"bridge"`
+		StoreID string `json:"store_id"`
+	}
+	if err := json.NewDecoder(idResp.Body).Decode(&idPayload); err != nil {
+		t.Fatal(err)
+	}
+	if idResp.StatusCode != http.StatusOK || !idPayload.Success || idPayload.Bridge != "bob-whatsapp-mcp" ||
+		idPayload.StoreID != bridgeStoreFingerprint(authedStoreDir) {
+		t.Fatalf("unexpected authenticated bridge identity: HTTP %d, %+v", idResp.StatusCode, idPayload)
 	}
 }
 

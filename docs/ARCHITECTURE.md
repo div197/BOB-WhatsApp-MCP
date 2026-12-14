@@ -98,6 +98,8 @@ unanswered experimental WhatsApp IQ cannot leave an abandoned handler running.
 
 `list_agent_events` returns bounded metadata for live messages, edits, revocations, reactions, and receipts. Agents retain `next_cursor` and request later events with `after_cursor`. A reported expired cursor requires reconciliation through ordinary message/state reads. History replay never enters the live inbox.
 
+Live `/api/events/stream` SSE subscribers receive monotonic `id: <sequence>` frames backed by `agent_events` and resume seamlessly via `Last-Event-ID` across transient reconnects. Hot message/chat queries use composite and partial SQLite indexes plus `PRAGMA optimize`, Python bridge reads/mutations reuse persistent TCP/UDS connection pools (`reset_bridge_http_clients`), and `read_downloaded_media` extracts text cleanly via bounded stdlib parsers for `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.html`, and `.ics`. See [Resilience & Murphy Hardening](RESILIENCE.md) for the complete cross-platform invariant list.
+
 The inbox does not trigger automatic replies. An agent may read, reason, create a local draft, and request human approval; sending remains a distinct governed action.
 
 Conversation understanding follows [progressive context retrieval](CONTEXT_RETRIEVAL.md): a bounded recent window first, targeted full-history search second, selected surrounding context and durable memory when justified, and whole-history scans only for explicit longitudinal or audit work.

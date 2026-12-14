@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+from bob_whatsapp_mcp.paths import resolve_system_binary
+
 
 def ffmpeg_install_hint() -> str:
     if sys.platform == "win32":
@@ -35,7 +37,7 @@ def convert_to_opus_ogg(
     if output_dir and not os.path.exists(output_dir):
         os.makedirs(output_dir, exist_ok=True)
 
-    ffmpeg_bin = shutil.which("ffmpeg")
+    ffmpeg_bin = resolve_system_binary("ffmpeg")
     if not ffmpeg_bin:
         raise RuntimeError(f"ffmpeg is required to transcode {Path(input_file).suffix or 'audio'} to Ogg/Opus. {ffmpeg_install_hint()}")
 
@@ -62,7 +64,15 @@ def convert_to_opus_ogg(
     ]
 
     try:
-        subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
+        subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
         return output_file
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"Failed to convert audio with ffmpeg: {exc.stderr}") from exc
@@ -83,7 +93,7 @@ def convert_to_opus_ogg_temp(
     temp_file.close()
 
     try:
-        if suffix in {".ogg", ".opus"} and shutil.which("ffmpeg") is None:
+        if suffix in {".ogg", ".opus"} and resolve_system_binary("ffmpeg") is None:
             shutil.copy2(input_file, temp_path)
             return temp_path
         convert_to_opus_ogg(input_file, temp_path, bitrate, sample_rate)

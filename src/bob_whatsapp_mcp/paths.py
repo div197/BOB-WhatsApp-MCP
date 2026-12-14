@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import sqlite3
 import sys
+from typing import Any
 
 
 APP_NAME = "bob-whatsapp-mcp"
@@ -21,13 +23,8 @@ def is_macos() -> bool:
     return sys.platform == "darwin"
 
 
-def default_state_dir() -> Path:
-    """Return the OS-native private state directory for BOB WhatsApp MCP."""
-    for env_key in ("BOB_WHATSAPP_HOME", "BOB_WHATSAPP_STATE_DIR"):
-        override = os.environ.get(env_key, "").strip()
-        if override:
-            return Path(override).expanduser()
-
+def native_default_state_dir() -> Path:
+    """Return the OS-native private state directory ignoring environment overrides."""
     home = Path.home()
     if is_windows():
         local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
@@ -39,6 +36,16 @@ def default_state_dir() -> Path:
     xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
     base = Path(xdg_state) if xdg_state else (home / ".local" / "state")
     return base / APP_NAME
+
+
+def default_state_dir() -> Path:
+    """Return the OS-native private state directory for BOB WhatsApp MCP."""
+    for env_key in ("BOB_WHATSAPP_HOME", "BOB_WHATSAPP_STATE_DIR"):
+        override = os.environ.get(env_key, "").strip()
+        if override:
+            return Path(override).expanduser()
+
+    return native_default_state_dir()
 
 
 def default_recovery_dir(state_dir: Path) -> Path:
@@ -88,6 +95,26 @@ def sqlite_ro_uri(database_path: str | Path) -> str:
     return f"{resolved.as_uri()}?mode=ro"
 
 
+class ClosingSQLiteConnection(sqlite3.Connection):
+    """SQLite connection whose context manager closes its OS handle on exit."""
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+        try:
+            return bool(super().__exit__(exc_type, exc_val, exc_tb))
+        finally:
+            self.close()
+
+
+def connect_sqlite(
+    database: str | Path,
+    *,
+    uri: bool = False,
+    timeout: float = 5.0,
+) -> ClosingSQLiteConnection:
+    """Open SQLite using ClosingSQLiteConnection to avoid Windows WinError 32 file locks."""
+    return sqlite3.connect(database, uri=uri, timeout=timeout, factory=ClosingSQLiteConnection)
+
+
 def bridge_binary_name() -> str:
     return "bob-whatsapp-bridge.exe" if is_windows() else "bob-whatsapp-bridge"
 
@@ -123,6 +150,52 @@ def find_bridge_binary(state_dir: Path | None = None) -> Path | None:
                     pass
             return candidate
     return None
+
+
+def default_system_bin_dirs() -> tuple[Path, ...]:
+    """Return common package-manager binary dirs omitted by macOS/Windows GUI app PATHs."""
+    home = Path.home()
+    if is_windows():
+        local_app_data = Path(os.environ.get("LOCALAPPDATA", "") or (home / "AppData" / "Local"))
+        program_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+        program_files = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        return (
+            local_app_data / "Microsoft" / "WinGet" / "Links",
+            home / "scoop" / "shims",
+            program_data / "chocolatey" / "bin",
+            program_files / "Gpg4win" / "bin",
+            Path(r"C:\ffmpeg\bin"),
+        )
+    if is_macos():
+        return (
+            Path("/opt/homebrew/bin"),
+            Path("/usr/local/bin"),
+            Path("/opt/local/bin"),
+            home / ".local" / "bin",
+        )
+    return (
+        Path("/usr/local/bin"),
+        Path("/home/linuxbrew/.linuxbrew/bin"),
+        Path("/snap/bin"),
+        home / ".local" / "bin",
+    )
+
+
+def resolve_system_binary(name: str, extra_dirs: tuple[Path, ...] | None = None) -> str | None:
+    """Resolve an external tool on PATH or standard OS package-manager bin dirs."""
+    found = shutil.which(name)
+    if found:
+        return found
+    search_dirs = extra_dirs if extra_dirs is not None else default_system_bin_dirs()
+    current_path = os.environ.get("PATH", "")
+    parts = [p for p in current_path.split(os.pathsep) if p]
+    for directory in search_dirs:
+        candidate = str(directory)
+        if directory.is_dir() and candidate not in parts:
+            parts.append(candidate)
+    if not parts:
+        return None
+    return shutil.which(name, path=os.pathsep.join(parts))
 
 
 def platform_summary() -> dict[str, str]:

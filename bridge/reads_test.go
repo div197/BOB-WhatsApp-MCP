@@ -5,15 +5,22 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.mau.fi/whatsmeow"
 	waProto "go.mau.fi/whatsmeow/binary/proto"
+	waCommon "go.mau.fi/whatsmeow/proto/waCommon"
+	waHistorySync "go.mau.fi/whatsmeow/proto/waHistorySync"
+	waWeb "go.mau.fi/whatsmeow/proto/waWeb"
 	"go.mau.fi/whatsmeow/store/sqlstore"
 	"go.mau.fi/whatsmeow/types"
+	events "go.mau.fi/whatsmeow/types/events"
 	waLog "go.mau.fi/whatsmeow/util/log"
 	"google.golang.org/protobuf/proto"
 )
@@ -385,5 +392,516 @@ func TestEphemeralViewOnceAndMediaHelpers(t *testing.T) {
 	mkvDesc, err := describeOutboundMedia("/tmp/clip.mkv")
 	if err != nil || mkvDesc.MIMEType != "video/x-matroska" {
 		t.Fatalf("unexpected MKV descriptor: %+v err=%v", mkvDesc, err)
+	}
+}
+
+func TestPostScanHistorySyncAndSafeFTS(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), "store")
+	ms, err := NewMessageStoreAt(storeDir)
+	if err != nil {
+		t.Fatalf("NewMessageStoreAt failed: %v", err)
+	}
+	defer ms.Close()
+
+	// Verify initial operationalSummary reports syncing_history before initial sync lands.
+	preOps := ms.operationalSummary()
+	preSync := preOps["sync"].(map[string]interface{})
+	if preSync["stage"] != "syncing_history" || preSync["offline_sync_completed"] != false {
+		t.Fatalf("expected pre-sync stage syncing_history, got %#v", preSync)
+	}
+
+	groupJID := "120363000999888@g.us"
+	oldTS := uint64(1730000000)
+	newTS := uint64(1730005000)
+	// Supply oldest-first messages to verify newest timestamp wins, and AD-suffixed group participant + PushName.
+	historyEvt := &events.HistorySync{
+		Data: &waHistorySync.HistorySync{
+			Conversations: []*waHistorySync.Conversation{
+				{
+					ID:   proto.String(groupJID),
+					Name: proto.String("Founders Thread"),
+					Messages: []*waHistorySync.HistorySyncMsg{
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									RemoteJID:   proto.String(groupJID),
+									FromMe:      proto.Bool(false),
+									ID:          proto.String("H1"),
+									Participant: proto.String("15558881111:12@s.whatsapp.net"),
+								},
+								PushName:         proto.String("Rohan Mehta"),
+								MessageTimestamp: proto.Uint64(oldTS),
+								Message:          &waProto.Message{Conversation: proto.String("Email alice@example.com for follow-up")},
+							},
+						},
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									RemoteJID:   proto.String(groupJID),
+									FromMe:      proto.Bool(false),
+									ID:          proto.String("H2"),
+									Participant: proto.String("15558881111:12@s.whatsapp.net"),
+								},
+								PushName:         proto.String("Rohan Mehta"),
+								MessageTimestamp: proto.Uint64(newTS),
+								Message:          &waProto.Message{Conversation: proto.String("C++ & follow-up status confirmed")},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	logger := waLog.Noop
+	handleHistorySync(nil, ms, historyEvt, logger)
+
+	var storedChatTimeRaw interface{}
+	if err := ms.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, groupJID).Scan(&storedChatTimeRaw); err != nil {
+		t.Fatalf("failed to query imported group chat: %v", err)
+	}
+	wantISO := time.Unix(int64(newTS), 0).UTC().Format(time.RFC3339Nano)
+	if got := formatDBTimestamp(storedChatTimeRaw); got != wantISO {
+		t.Fatalf("expected newest timestamp %s from history sync, got %s", wantISO, got)
+	}
+
+	var storedSender string
+	if err := ms.db.QueryRow(`SELECT sender FROM messages WHERE id = 'H1' AND chat_jid = ?`, groupJID).Scan(&storedSender); err != nil {
+		t.Fatalf("failed to query H1 sender: %v", err)
+	}
+	if storedSender != "15558881111" {
+		t.Fatalf("expected stripped participant sender 15558881111, got %q", storedSender)
+	}
+
+	// Verify AD-suffixed sender resolves display name cleanly via resolveSenderDisplayNames.
+	records := []map[string]interface{}{{"sender": "15558881111:12@s.whatsapp.net"}}
+	resolveSenderDisplayNames(ms.db, records)
+	if records[0]["sender_name"] != "Rohan Mehta" {
+		t.Fatalf("expected resolved sender_name Rohan Mehta for AD-suffixed sender, got %#v", records[0])
+	}
+
+	// Verify FTS special characters (@, -, ++) do not fail on /api/reads/fts and include sender_name.
+	token := "post-scan-fts-secret"
+	server, _, err := startRESTServerWithToken(nil, ms, 0, token)
+	if err != nil {
+		t.Fatalf("startRESTServerWithToken failed: %v", err)
+	}
+	t.Cleanup(func() { server.Close() })
+	client := &http.Client{Timeout: 5 * time.Second}
+	doAuthGet := func(rawQuery string) (int, map[string]interface{}) {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+server.Addr+"/api/reads/fts?query="+url.QueryEscape(rawQuery), nil)
+		req.Header.Set("X-BOB-Bridge-Token", token)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var out map[string]interface{}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	for _, special := range []string{"follow-up", "alice@example.com", "C++"} {
+		code, payload := doAuthGet(special)
+		if code != http.StatusOK || payload["success"] != true {
+			t.Fatalf("expected safe FTS fallback HTTP 200 for %q, got %d %#v", special, code, payload)
+		}
+		hits := payload["results"].([]interface{})
+		if len(hits) == 0 {
+			t.Fatalf("expected at least 1 hit for %q, got %#v", special, payload)
+		}
+		first := hits[0].(map[string]interface{})
+		if first["sender_name"] != "Rohan Mehta" {
+			t.Fatalf("expected sender_name on FTS result for %q, got %#v", special, first)
+		}
+	}
+}
+
+func TestCanonicalTimestampStorageAndChronologicalChatOrder(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), "store")
+	ms, err := NewMessageStoreAt(storeDir)
+	if err != nil {
+		t.Fatalf("NewMessageStoreAt failed: %v", err)
+	}
+	defer ms.Close()
+
+	// Seed an imported ISO-'T' timestamp at 08:00Z, then overwrite via StoreChat with a newer
+	// UTC time converted from a non-UTC zone (15:30+05:30 == 10:00Z). Even though 'T' > ' '
+	// lexically, julianday ordering must pick 10:00Z and keep it when an older 07:00Z arrives.
+	chatMixed := "15550001001@s.whatsapp.net"
+	if _, err := ms.db.Exec(
+		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)`,
+		chatMixed, "Mixed Format Chat", "2026-05-01T08:00:00Z",
+	); err != nil {
+		t.Fatalf("failed to seed ISO chat: %v", err)
+	}
+	istLoc := time.FixedZone("IST", 5*3600+30*60)
+	newerLocal := time.Date(2026, 5, 1, 15, 30, 0, 0, istLoc) // 2026-05-01 10:00:00+00:00
+	if err := ms.StoreChat(chatMixed, "Mixed Format Chat", newerLocal); err != nil {
+		t.Fatalf("StoreChat newer failed: %v", err)
+	}
+	olderUTC := time.Date(2026, 5, 1, 7, 0, 0, 0, time.UTC)
+	if err := ms.StoreChat(chatMixed, "Mixed Format Chat", olderUTC); err != nil {
+		t.Fatalf("StoreChat older failed: %v", err)
+	}
+
+	var rawStored string
+	if err := ms.db.QueryRow(`SELECT CAST(last_message_time AS TEXT) FROM chats WHERE jid = ?`, chatMixed).Scan(&rawStored); err != nil {
+		t.Fatalf("query stored timestamp failed: %v", err)
+	}
+	if rawStored != "2026-05-01 10:00:00+00:00" {
+		t.Fatalf("expected canonical UTC sqlite format 2026-05-01 10:00:00+00:00, got %q", rawStored)
+	}
+
+	// Seed two additional chats at 09:00Z ('T' ISO) and 07:00Z (' ' sqlite) and verify
+	// /api/reads/chats?sort_by=last_active orders true UTC descending: 10:00 > 09:00 > 07:00.
+	chatISO := "15550001002@s.whatsapp.net"
+	if _, err := ms.db.Exec(
+		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)`,
+		chatISO, "ISO Nine AM", "2026-05-01T09:00:00Z",
+	); err != nil {
+		t.Fatalf("failed to seed ISO nine AM chat: %v", err)
+	}
+	chatOlder := "15550001003@s.whatsapp.net"
+	if err := ms.StoreChat(chatOlder, "SQLite Seven AM", olderUTC); err != nil {
+		t.Fatalf("StoreChat seven AM failed: %v", err)
+	}
+
+	token := "canonical-time-token"
+	server, _, err := startRESTServerWithToken(nil, ms, 0, token)
+	if err != nil {
+		t.Fatalf("startRESTServerWithToken failed: %v", err)
+	}
+	t.Cleanup(func() { server.Close() })
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+server.Addr+"/api/reads/chats?sort_by=last_active&limit=10", nil)
+	req.Header.Set("X-BOB-Bridge-Token", token)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/reads/chats failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected HTTP 200 for /api/reads/chats, got %d", resp.StatusCode)
+	}
+	var chatsPayload map[string]interface{}
+	if err := json.NewDecoder(resp.Body).Decode(&chatsPayload); err != nil {
+		t.Fatalf("decode chats response failed: %v", err)
+	}
+	rows := chatsPayload["chats"].([]interface{})
+	if len(rows) < 3 {
+		t.Fatalf("expected 3 chats, got %d", len(rows))
+	}
+	gotOrder := []string{
+		rows[0].(map[string]interface{})["jid"].(string),
+		rows[1].(map[string]interface{})["jid"].(string),
+		rows[2].(map[string]interface{})["jid"].(string),
+	}
+	if gotOrder[0] != chatMixed || gotOrder[1] != chatISO || gotOrder[2] != chatOlder {
+		t.Fatalf("expected chronological order [%s, %s, %s], got %v", chatMixed, chatISO, chatOlder, gotOrder)
+	}
+
+	// Verify batch per-conversation HistorySync transactions commit multiple chats/messages without deadlocking MaxOpenConns(1).
+	convA := "15550002001@s.whatsapp.net"
+	convB := "15550002002@s.whatsapp.net"
+	batchEvt := &events.HistorySync{
+		Data: &waHistorySync.HistorySync{
+			Conversations: []*waHistorySync.Conversation{
+				{
+					ID:   proto.String(convA),
+					Name: proto.String("Batch Alpha"),
+					Messages: []*waHistorySync.HistorySyncMsg{
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									RemoteJID: proto.String(convA),
+									FromMe:    proto.Bool(false),
+									ID:        proto.String("BA-1"),
+								},
+								PushName:         proto.String("Alpha Sender"),
+								MessageTimestamp: proto.Uint64(1777630000),
+								Message:          &waProto.Message{Conversation: proto.String("Batch alpha message one")},
+							},
+						},
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									RemoteJID: proto.String(convA),
+									FromMe:    proto.Bool(false),
+									ID:        proto.String("BA-2"),
+								},
+								PushName:         proto.String("Alpha Sender"),
+								MessageTimestamp: proto.Uint64(1777630100),
+								Message:          &waProto.Message{Conversation: proto.String("Batch alpha message two")},
+							},
+						},
+					},
+				},
+				{
+					ID:   proto.String(convB),
+					Name: proto.String("Batch Beta"),
+					Messages: []*waHistorySync.HistorySyncMsg{
+						{
+							Message: &waWeb.WebMessageInfo{
+								Key: &waCommon.MessageKey{
+									RemoteJID:   proto.String(convB),
+									FromMe:      proto.Bool(false),
+									ID:          proto.String("BB-1"),
+									Participant: proto.String("15550002002:4@s.whatsapp.net"),
+								},
+								PushName:         proto.String("Beta Sender"),
+								MessageTimestamp: proto.Uint64(1777630200),
+								Message:          &waProto.Message{Conversation: proto.String("Batch beta message one")},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	handleHistorySync(nil, ms, batchEvt, waLog.Noop)
+
+	var msgCount int
+	if err := ms.db.QueryRow(`SELECT COUNT(*) FROM messages WHERE id IN ('BA-1', 'BA-2', 'BB-1')`).Scan(&msgCount); err != nil {
+		t.Fatalf("query batch synced messages failed: %v", err)
+	}
+	if msgCount != 3 {
+		t.Fatalf("expected 3 batch-synced messages committed, got %d", msgCount)
+	}
+	var convBTimeRaw interface{}
+	if err := ms.db.QueryRow(`SELECT last_message_time FROM chats WHERE jid = ?`, convB).Scan(&convBTimeRaw); err != nil {
+		t.Fatalf("query Batch Beta chat failed: %v", err)
+	}
+	if got := formatDBTimestamp(convBTimeRaw); got != time.Unix(1777630200, 0).UTC().Format(time.RFC3339Nano) {
+		t.Fatalf("unexpected Batch Beta timestamp %q", got)
+	}
+
+	// Verify /api/reads/messages and /api/reads/contact-chats match AD-suffixed (:device) senders.
+	if _, err := ms.db.Exec(
+		`INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, ?)`,
+		"BA-AD", convA, "15550009999:7@s.whatsapp.net", "Device-suffixed sender ping", "2026-05-01 11:00:00+00:00", 0,
+	); err != nil {
+		t.Fatalf("failed to seed AD-suffixed sender message: %v", err)
+	}
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	msgReq, _ := http.NewRequest(http.MethodGet, "http://"+server.Addr+"/api/reads/messages?sender_phone_number=15550009999@s.whatsapp.net&include_context=false", nil)
+	msgReq.Header.Set("X-BOB-Bridge-Token", token)
+	msgResp, err := httpClient.Do(msgReq)
+	if err != nil {
+		t.Fatalf("GET /api/reads/messages failed: %v", err)
+	}
+	defer msgResp.Body.Close()
+	var msgPayload map[string]interface{}
+	if err := json.NewDecoder(msgResp.Body).Decode(&msgPayload); err != nil {
+		t.Fatalf("decode messages payload failed: %v", err)
+	}
+	matchedMsgs := msgPayload["messages"].([]interface{})
+	if len(matchedMsgs) != 1 || matchedMsgs[0].(map[string]interface{})["id"] != "BA-AD" {
+		t.Fatalf("expected AD-suffixed sender message BA-AD, got %#v", msgPayload)
+	}
+
+	ccReq, _ := http.NewRequest(http.MethodGet, "http://"+server.Addr+"/api/reads/contact-chats?jid=15550009999:3@s.whatsapp.net", nil)
+	ccReq.Header.Set("X-BOB-Bridge-Token", token)
+	ccResp, err := httpClient.Do(ccReq)
+	if err != nil {
+		t.Fatalf("GET /api/reads/contact-chats failed: %v", err)
+	}
+	defer ccResp.Body.Close()
+	var ccPayload map[string]interface{}
+	if err := json.NewDecoder(ccResp.Body).Decode(&ccPayload); err != nil {
+		t.Fatalf("decode contact-chats payload failed: %v", err)
+	}
+	ccChats := ccPayload["chats"].([]interface{})
+	if len(ccChats) != 1 || ccChats[0].(map[string]interface{})["jid"] != convA {
+		t.Fatalf("expected contact-chats to find %s via AD-suffixed sender, got %#v", convA, ccPayload)
+	}
+
+	adPN, err := parseOutboundRecipientJID("15550001111:14@s.whatsapp.net")
+	if err != nil || adPN.String() != "15550001111@s.whatsapp.net" {
+		t.Fatalf("expected AD-stripped PN JID, got %q (err=%v)", adPN.String(), err)
+	}
+	adLID, err := parseOutboundRecipientJID("987654321:2@lid")
+	if err != nil || adLID.String() != "987654321@lid" {
+		t.Fatalf("expected AD-stripped LID JID, got %q (err=%v)", adLID.String(), err)
+	}
+
+	// Verify Windows/POSIX forbidden filename characters & separators are sanitized cleanly.
+	sanitizedName := safeMediaFilename(`sub\dir/report:2026?v=1*.pdf`, "M-FN", "document")
+	if sanitizedName != "report_2026_v=1_.pdf" {
+		t.Fatalf("unexpected sanitized media filename: %q", sanitizedName)
+	}
+	fallbackName := safeMediaFilename("...", "M-DOTS", "image")
+	if len(fallbackName) == 0 || fallbackName == "." || fallbackName == ".." {
+		t.Fatalf("expected hash fallback for dot-only filename, got %q", fallbackName)
+	}
+
+	// Verify /api/reads/direct-chat matches formatted international phone strings cleanly.
+	dcReq, _ := http.NewRequest(http.MethodGet, "http://"+server.Addr+"/api/reads/direct-chat?sender_phone_number=%2B1%20(555)%20000-1001", nil)
+	dcReq.Header.Set("X-BOB-Bridge-Token", token)
+	dcResp, err := httpClient.Do(dcReq)
+	if err != nil {
+		t.Fatalf("GET /api/reads/direct-chat failed: %v", err)
+	}
+	defer dcResp.Body.Close()
+	var dcPayload map[string]interface{}
+	if err := json.NewDecoder(dcResp.Body).Decode(&dcPayload); err != nil {
+		t.Fatalf("decode direct-chat payload failed: %v", err)
+	}
+	if dcResp.StatusCode != http.StatusOK || dcPayload["chat"].(map[string]interface{})["jid"] != chatMixed {
+		t.Fatalf("expected formatted phone lookup to find %s, got (%d) %#v", chatMixed, dcResp.StatusCode, dcPayload)
+	}
+}
+
+func TestMurphyFTSPunctuationWildcardsAndChronology(t *testing.T) {
+	storeDir := filepath.Join(t.TempDir(), "store")
+	ms, err := NewMessageStoreAt(storeDir)
+	if err != nil {
+		t.Fatalf("NewMessageStoreAt failed: %v", err)
+	}
+	defer ms.Close()
+
+	chatJID := "15557770000@s.whatsapp.net"
+	if err := ms.StoreChat(chatJID, "Murphy Chaos", time.Date(2026, 12, 3, 8, 30, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("StoreChat failed: %v", err)
+	}
+
+	// Mix legacy Go .String(), ISO-'T', and SQLite space timestamps in out-of-lexical order.
+	rowsToSeed := []struct {
+		id      string
+		content string
+		ts      string
+	}{
+		{"M-OLD-ISO", "murphy earliest ISO message", "2026-12-01T12:00:00Z"},
+		{"M-MID-SQL", "murphy middle SQLite message", "2026-12-02 09:00:00+00:00"},
+		{"M-NEW-GO", "murphy newest legacy go string message", "2026-12-03 08:30:00 +0000 UTC"},
+		{"M-DASHES", "Separator marker --- confirmed", "2026-12-03 09:00:00+00:00"},
+		{"M-PLUSES", "Boost signal +++ acknowledged", "2026-12-03 09:05:00+00:00"},
+		{"M-PERCENT", "Discount 100% applied cleanly", "2026-12-03 09:10:00+00:00"},
+		{"M-OTHER-NUM", "Count 1000 applied cleanly", "2026-12-03 09:11:00+00:00"},
+	}
+	for _, row := range rowsToSeed {
+		if _, err := ms.db.Exec(
+			`INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me) VALUES (?, ?, ?, ?, ?, ?)`,
+			row.id, chatJID, chatJID, row.content, row.ts, 0,
+		); err != nil {
+			t.Fatalf("insert message %s failed: %v", row.id, err)
+		}
+	}
+
+	token := "murphy-fts-secret"
+	server, _, err := startRESTServerWithToken(nil, ms, 0, token)
+	if err != nil {
+		t.Fatalf("startRESTServerWithToken failed: %v", err)
+	}
+	t.Cleanup(func() { server.Close() })
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	doFTS := func(rawQuery string) (int, map[string]interface{}) {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+server.Addr+"/api/reads/fts?query="+url.QueryEscape(rawQuery), nil)
+		req.Header.Set("X-BOB-Bridge-Token", token)
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("FTS GET %q failed: %v", rawQuery, err)
+		}
+		defer resp.Body.Close()
+		var out map[string]interface{}
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+
+	// 1) Chronological descending order across mixed timestamp formats: NEW > MID > OLD.
+	code, murphyRes := doFTS("murphy")
+	if code != http.StatusOK || murphyRes["success"] != true {
+		t.Fatalf("expected 200 on murphy FTS query, got %d %#v", code, murphyRes)
+	}
+	hits := murphyRes["results"].([]interface{})
+	if len(hits) != 3 {
+		t.Fatalf("expected 3 hits for murphy, got %d (%#v)", len(hits), hits)
+	}
+	gotOrder := []string{
+		hits[0].(map[string]interface{})["id"].(string),
+		hits[1].(map[string]interface{})["id"].(string),
+		hits[2].(map[string]interface{})["id"].(string),
+	}
+	wantOrder := []string{"M-NEW-GO", "M-MID-SQL", "M-OLD-ISO"}
+	for idx := range wantOrder {
+		if gotOrder[idx] != wantOrder[idx] {
+			t.Fatalf("unexpected chronological FTS order %v, want %v", gotOrder, wantOrder)
+		}
+	}
+
+	// 2) Pure punctuation must route safely to escaped LIKE and return real hits.
+	for _, tc := range []struct {
+		query  string
+		wantID string
+	}{
+		{"---", "M-DASHES"},
+		{"+++", "M-PLUSES"},
+	} {
+		code, res := doFTS(tc.query)
+		if code != http.StatusOK || res["success"] != true {
+			t.Fatalf("expected HTTP 200 for punctuation query %q, got %d %#v", tc.query, code, res)
+		}
+		items := res["results"].([]interface{})
+		if len(items) != 1 || items[0].(map[string]interface{})["id"] != tc.wantID {
+			t.Fatalf("expected %s for punctuation query %q, got %#v", tc.wantID, tc.query, items)
+		}
+	}
+
+	// 3) Adversarial / broken FTS5 operator expressions must never return HTTP 500.
+	for _, adversarial := range []string{`"""`, `OR`, `AND (()`, `NOT *`, `"'--`, `%_%`} {
+		code, res := doFTS(adversarial)
+		if code != http.StatusOK || res["success"] != true {
+			t.Fatalf("adversarial FTS input %q crashed with %d: %#v", adversarial, code, res)
+		}
+		if adversarial == `%_%` && len(res["results"].([]interface{})) != 0 {
+			t.Fatalf("expected escaped wildcard %%_%% not to match ordinary rows, got %#v", res["results"])
+		}
+	}
+}
+
+func TestMurphySafeMediaFilenameAndNilProto(t *testing.T) {
+	// Windows DOS reserved names (with or without extensions/trailing space) must be neutralized.
+	reservedInputs := []string{
+		"CON", "prn", "Aux.txt", "nul.pdf", "COM1.log", "com9.tar.gz", "LPT1", "lpt9.bin", "con .pdf", `..\..\dir\NUL.pdf`,
+	}
+	for _, input := range reservedInputs {
+		got := safeMediaFilename(input, "M-RESERVED", "document")
+		stem := got
+		if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+			stem = stem[:dot]
+		}
+		if isWindowsReservedDeviceName(stem) || got == "" || !strings.HasPrefix(got, "_") {
+			t.Fatalf("safeMediaFilename(%q) left unsafe DOS stem: %q", input, got)
+		}
+	}
+
+	// Overlong UTF-8 filename + huge extension must stay strictly bounded & valid UTF-8.
+	hugeName := strings.Repeat("अ", 140) + "." + strings.Repeat("x", 90)
+	bounded := safeMediaFilename(hugeName, "M-LONG", "document")
+	if len(bounded) > 205 || !utf8.ValidString(bounded) {
+		t.Fatalf("expected bounded valid UTF-8 filename <= 205 bytes, got len=%d valid=%v (%q)", len(bounded), utf8.ValidString(bounded), bounded)
+	}
+	scoped := messageScopedMediaFilename(hugeName, "M-LONG", "document")
+	if len(scoped) > 64 {
+		t.Fatalf("expected bounded message-scoped filename <= 64 bytes, got len=%d (%q)", len(scoped), scoped)
+	}
+
+	// Nil / empty wrapped WhatsApp protobuf containers must never panic.
+	if inner, eph, vo := unwrapWhatsAppMessage(nil); inner != nil || eph || vo {
+		t.Fatalf("expected nil unwrap result, got %v %v %v", inner, eph, vo)
+	}
+	deepNil := &waProto.Message{
+		EphemeralMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				ViewOnceMessageV2: &waProto.FutureProofMessage{},
+			},
+		},
+	}
+	if text := extractTextContent(deepNil); text != "" {
+		t.Fatalf("expected empty text for partially nil nested wrapper, got %q", text)
+	}
+	if ctx := messageContextInfo(nil); ctx != nil {
+		t.Fatalf("expected nil context info for nil proto, got %#v", ctx)
 	}
 }

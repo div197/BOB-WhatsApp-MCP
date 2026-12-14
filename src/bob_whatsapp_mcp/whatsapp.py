@@ -1,19 +1,27 @@
+import atexit
 import base64
 import hashlib
+from html.parser import HTMLParser
+import io
+import json
+import os
+from pathlib import Path
 import re
 import sqlite3
+import sys
+import threading
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional, List, Tuple, Any, Dict
-import os
-import requests
-import json
-import sys
+import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 
+import requests
+from requests.adapters import HTTPAdapter
+
 from bob_whatsapp_mcp import audio
-from bob_whatsapp_mcp.paths import default_state_dir, sqlite_ro_uri
+from bob_whatsapp_mcp.paths import connect_sqlite, default_state_dir, sqlite_ro_uri
 from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
 _DEFAULT_STATE_DIR = default_state_dir()
@@ -54,6 +62,70 @@ def _should_read_via_bridge() -> bool:
     )
 
 
+_ORIGINAL_REQUESTS_GET = requests.get
+_ORIGINAL_REQUESTS_POST = requests.post
+_HTTP_CLIENT_LOCK = threading.Lock()
+_UDS_CLIENTS: Dict[str, Any] = {}
+_TCP_SESSION: Optional[requests.Session] = None
+
+
+def reset_bridge_http_clients() -> None:
+    """Close and clear pooled loopback TCP and Unix socket HTTP clients."""
+    global _TCP_SESSION
+    with _HTTP_CLIENT_LOCK:
+        for client in _UDS_CLIENTS.values():
+            try:
+                client.close()
+            except Exception:
+                pass
+        _UDS_CLIENTS.clear()
+        if _TCP_SESSION is not None:
+            try:
+                _TCP_SESSION.close()
+            except Exception:
+                pass
+            _TCP_SESSION = None
+
+
+atexit.register(reset_bridge_http_clients)
+
+
+def _get_uds_client(uds_path: str) -> Any:
+    import httpx
+
+    with _HTTP_CLIENT_LOCK:
+        client = _UDS_CLIENTS.get(uds_path)
+        if client is None or getattr(client, "is_closed", False):
+            client = httpx.Client(
+                transport=httpx.HTTPTransport(uds=uds_path),
+                base_url="http://bob-bridge.local",
+            )
+            _UDS_CLIENTS[uds_path] = client
+        return client
+
+
+def _drop_uds_client(uds_path: str) -> None:
+    with _HTTP_CLIENT_LOCK:
+        client = _UDS_CLIENTS.pop(uds_path, None)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def _get_tcp_session() -> requests.Session:
+    global _TCP_SESSION
+    with _HTTP_CLIENT_LOCK:
+        if _TCP_SESSION is None:
+            session = requests.Session()
+            adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            _TCP_SESSION = session
+        return _TCP_SESSION
+
+
 def _normalize_bridge_path(url_or_path: str) -> str:
     if url_or_path.startswith(("http://", "https://")):
         from urllib.parse import urlparse
@@ -78,19 +150,17 @@ def _bridge_http_request(
 
         req_timeout = timeout[1] if isinstance(timeout, tuple) else timeout
         try:
-            with httpx.Client(
-                transport=httpx.HTTPTransport(uds=uds),
-                base_url="http://bob-bridge.local",
+            client = _get_uds_client(uds)
+            return client.request(
+                method,
+                _normalize_bridge_path(endpoint_or_url),
+                params=params,
+                json=json_payload,
+                headers=hdrs,
                 timeout=req_timeout,
-            ) as client:
-                return client.request(
-                    method,
-                    _normalize_bridge_path(endpoint_or_url),
-                    params=params,
-                    json=json_payload,
-                    headers=hdrs,
-                )
+            )
         except (httpx.HTTPError, OSError) as exc:
+            _drop_uds_client(uds)
             raise requests.RequestException(str(exc)) from exc
     url = (
         endpoint_or_url
@@ -98,8 +168,12 @@ def _bridge_http_request(
         else f"{WHATSAPP_API_BASE_URL}/{endpoint_or_url.lstrip('/')}"
     )
     if method.upper() == "GET":
-        return requests.get(url, params=params, headers=hdrs, timeout=timeout)
-    return requests.post(url, json=json_payload, headers=hdrs, timeout=timeout)
+        if requests.get is not _ORIGINAL_REQUESTS_GET:
+            return requests.get(url, params=params, headers=hdrs, timeout=timeout)
+        return _get_tcp_session().get(url, params=params, headers=hdrs, timeout=timeout)
+    if requests.post is not _ORIGINAL_REQUESTS_POST:
+        return requests.post(url, json=json_payload, headers=hdrs, timeout=timeout)
+    return _get_tcp_session().post(url, json=json_payload, headers=hdrs, timeout=timeout)
 
 
 def _try_bridge_read(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
@@ -129,7 +203,13 @@ def _bridge_headers() -> Dict[str, str]:
             token = ""
     if not token and detect_secret_backend() != "private_file":
         try:
-            token = load_native_secret(default_state_dir(), "bridge.token")
+            active_token_file = os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", "").strip() or BRIDGE_TOKEN_FILE
+            token_state_dir = (
+                Path(os.environ.get("BOB_WHATSAPP_HOME") or os.environ.get("BOB_WHATSAPP_STATE_DIR") or "").expanduser()
+                if (os.environ.get("BOB_WHATSAPP_HOME") or os.environ.get("BOB_WHATSAPP_STATE_DIR"))
+                else Path(active_token_file).expanduser().resolve().parent
+            )
+            token = load_native_secret(token_state_dir, "bridge.token")
         except Exception:
             token = ""
     if token:
@@ -143,7 +223,7 @@ def _diagnostic(*args: Any, **kwargs: Any) -> None:
 
 
 def _connect_db() -> sqlite3.Connection:
-    connection = sqlite3.connect(sqlite_ro_uri(MESSAGES_DB_PATH), uri=True, timeout=5)
+    connection = connect_sqlite(sqlite_ro_uri(MESSAGES_DB_PATH), uri=True, timeout=5)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout = 5000")
     return connection
@@ -426,6 +506,15 @@ class MessageContext:
     after: List[Message]
 
 
+_GO_TIME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)\s+([+-]\d{4})(?:\s+[A-Za-z0-9_+:-]+)?(?:\s+m=[+-]?[0-9.]+)?$"
+)
+
+
+def _sqlite_julian_expr(column: str) -> str:
+    return f"COALESCE(julianday({column}), julianday(substr({column}, 1, 19)))"
+
+
 def _parse_iso_dt(value: Any) -> Optional[datetime]:
     if not value:
         return None
@@ -435,8 +524,23 @@ def _parse_iso_dt(value: Any) -> Optional[datetime]:
     if not raw:
         return None
     if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
-    return datetime.fromisoformat(raw)
+        iso_candidate = raw[:-1] + "+00:00"
+    else:
+        iso_candidate = raw
+    try:
+        return datetime.fromisoformat(iso_candidate)
+    except ValueError:
+        cleaned = re.sub(r"\s+m=[+-]?[0-9.]+$", "", raw).strip()
+        match = _GO_TIME_RE.match(cleaned)
+        if match:
+            base_part, tz_offset = match.group(1), match.group(2)
+            # Truncate sub-microsecond nanoseconds (Go emits up to 9 fractional digits).
+            if "." in base_part:
+                head, frac = base_part.split(".", 1)
+                base_part = f"{head}.{frac[:6]}"
+            tz_iso = f"{tz_offset[:3]}:{tz_offset[3:]}"
+            return datetime.fromisoformat(f"{base_part}{tz_iso}")
+        raise
 
 
 def _message_from_dict(item: Dict[str, Any]) -> Message:
@@ -503,7 +607,7 @@ def _attach_sender_names(conn: sqlite3.Connection, messages: List[Message]) -> N
         if raw_sender in cache:
             msg.sender_name = cache[raw_sender]
             continue
-        bare = raw_sender.split("@", 1)[0]
+        bare = raw_sender.split("@", 1)[0].split(":", 1)[0]
         candidates = (raw_sender, f"{bare}@s.whatsapp.net", f"{bare}@lid")
         label: Optional[str] = None
         if has_identities:
@@ -626,28 +730,25 @@ def list_messages(
         params = []
         
         # Add filters
+        msg_julian = _sqlite_julian_expr("messages.timestamp")
         if after:
-            try:
-                after = datetime.fromisoformat(after)
-            except ValueError:
+            after_parsed = _parse_iso_dt(after)
+            if after_parsed is None:
                 raise ValueError(f"Invalid date format for 'after': {after}. Please use ISO-8601 format.")
-            
-            where_clauses.append("julianday(messages.timestamp) > julianday(?)")
-            params.append(after.isoformat())
+            where_clauses.append(f"{msg_julian} > julianday(?)")
+            params.append(after_parsed.isoformat())
 
         if before:
-            try:
-                before = datetime.fromisoformat(before)
-            except ValueError:
+            before_parsed = _parse_iso_dt(before)
+            if before_parsed is None:
                 raise ValueError(f"Invalid date format for 'before': {before}. Please use ISO-8601 format.")
-            
-            where_clauses.append("julianday(messages.timestamp) < julianday(?)")
-            params.append(before.isoformat())
+            where_clauses.append(f"{msg_julian} < julianday(?)")
+            params.append(before_parsed.isoformat())
 
         if sender_phone_number:
-            bare_sender = sender_phone_number.split("@", 1)[0]
-            where_clauses.append("messages.sender IN (?, ?)")
-            params.extend([sender_phone_number, bare_sender])
+            sender_clause, sender_params = _sender_match_sql("messages.sender", sender_phone_number)
+            where_clauses.append(sender_clause)
+            params.extend(sender_params)
             
         if chat_jid:
             where_clauses.append("messages.chat_jid = ?")
@@ -662,7 +763,7 @@ def list_messages(
             
         # Add pagination
         offset = page * limit
-        query_parts.append("ORDER BY julianday(messages.timestamp) DESC, messages.id DESC, messages.chat_jid DESC")
+        query_parts.append(f"ORDER BY {msg_julian} DESC, messages.id DESC, messages.chat_jid DESC")
         query_parts.append("LIMIT ? OFFSET ?")
         params.extend([limit, offset])
         
@@ -672,7 +773,7 @@ def list_messages(
         result = []
         for msg in messages:
             message = Message(
-                timestamp=datetime.fromisoformat(msg[0]),
+                timestamp=_parse_iso_dt(msg[0]) or datetime.now(timezone.utc),
                 sender=msg[1],
                 chat_name=msg[2],
                 content=msg[3],
@@ -767,7 +868,7 @@ def get_message_context(
         msg_data = target_rows[0]
             
         target_message = Message(
-            timestamp=datetime.fromisoformat(msg_data[0]),
+            timestamp=_parse_iso_dt(msg_data[0]) or datetime.now(timezone.utc),
             sender=msg_data[1],
             chat_name=msg_data[2],
             content=msg_data[3],
@@ -778,23 +879,27 @@ def get_message_context(
             **_message_semantics(msg_data, 9),
         )
         
+        target_ts_parsed = _parse_iso_dt(msg_data[0])
+        target_ts_expr = target_ts_parsed.isoformat() if target_ts_parsed is not None else msg_data[0]
+        ctx_julian = _sqlite_julian_expr("messages.timestamp")
+
         # Get messages before
         cursor.execute(f"""
             SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type{_semantic_select(conn)}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.chat_jid = ? AND (
-                julianday(messages.timestamp) < julianday(?) OR
-                (julianday(messages.timestamp) = julianday(?) AND messages.id < ?)
+            WHERE messages.chat_jid = ? AND messages.id <> ? AND (
+                {ctx_julian} < julianday(?) OR
+                ({ctx_julian} = julianday(?) AND messages.id < ?)
             )
-            ORDER BY julianday(messages.timestamp) DESC, messages.id DESC
+            ORDER BY {ctx_julian} DESC, messages.id DESC
             LIMIT ?
-        """, (msg_data[7], msg_data[0], msg_data[0], msg_data[6], before))
+        """, (msg_data[7], msg_data[6], target_ts_expr, target_ts_expr, msg_data[6], before))
         
         before_messages = []
         for msg in reversed(cursor.fetchall()):
             before_messages.append(Message(
-                timestamp=datetime.fromisoformat(msg[0]),
+                timestamp=_parse_iso_dt(msg[0]) or datetime.now(timezone.utc),
                 sender=msg[1],
                 chat_name=msg[2],
                 content=msg[3],
@@ -810,18 +915,18 @@ def get_message_context(
             SELECT messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me, chats.jid, messages.id, messages.media_type{_semantic_select(conn)}
             FROM messages
             JOIN chats ON messages.chat_jid = chats.jid
-            WHERE messages.chat_jid = ? AND (
-                julianday(messages.timestamp) > julianday(?) OR
-                (julianday(messages.timestamp) = julianday(?) AND messages.id > ?)
+            WHERE messages.chat_jid = ? AND messages.id <> ? AND (
+                {ctx_julian} > julianday(?) OR
+                ({ctx_julian} = julianday(?) AND messages.id > ?)
             )
-            ORDER BY julianday(messages.timestamp) ASC, messages.id ASC
+            ORDER BY {ctx_julian} ASC, messages.id ASC
             LIMIT ?
-        """, (msg_data[7], msg_data[0], msg_data[0], msg_data[6], after))
+        """, (msg_data[7], msg_data[6], target_ts_expr, target_ts_expr, msg_data[6], after))
         
         after_messages = []
         for msg in cursor.fetchall():
             after_messages.append(Message(
-                timestamp=datetime.fromisoformat(msg[0]),
+                timestamp=_parse_iso_dt(msg[0]) or datetime.now(timezone.utc),
                 sender=msg[1],
                 chat_name=msg[2],
                 content=msg[3],
@@ -890,12 +995,12 @@ def list_chats(
         """]
         
         if include_last_message:
-            query_parts.append("""
+            query_parts.append(f"""
                 LEFT JOIN messages ON chats.jid = messages.chat_jid
                 AND messages.rowid = (
                     SELECT candidate.rowid FROM messages candidate
                     WHERE candidate.chat_jid = chats.jid
-                    ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                    ORDER BY {_sqlite_julian_expr('candidate.timestamp')} DESC, candidate.rowid DESC
                     LIMIT 1
                 )
             """)
@@ -911,7 +1016,7 @@ def list_chats(
             query_parts.append("WHERE " + " AND ".join(where_clauses))
             
         # Add sorting
-        order_by = "chats.last_message_time DESC" if sort_by == "last_active" else "chats.name"
+        order_by = f"{_sqlite_julian_expr('chats.last_message_time')} DESC" if sort_by == "last_active" else "chats.name"
         query_parts.append(f"ORDER BY {order_by}")
         
         # Add pagination
@@ -927,7 +1032,7 @@ def list_chats(
             chat = Chat(
                 jid=chat_data[0],
                 name=chat_data[1],
-                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+                last_message_time=_parse_iso_dt(chat_data[2]),
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
                 last_is_from_me=chat_data[5]
@@ -1031,7 +1136,9 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         conn = _connect_db()
         cursor = conn.cursor()
         
-        cursor.execute("""
+        sender_clause, sender_params = _sender_match_sql("participant.sender", jid)
+        canonical_chat_jid = _canonical_jid_value(jid)
+        cursor.execute(f"""
             SELECT
                 c.jid,
                 c.name,
@@ -1044,16 +1151,16 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
                 AND latest.rowid = (
                     SELECT candidate.rowid FROM messages candidate
                     WHERE candidate.chat_jid = c.jid
-                    ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                    ORDER BY {_sqlite_julian_expr('candidate.timestamp')} DESC, candidate.rowid DESC
                     LIMIT 1
                 )
-            WHERE c.jid = ? OR EXISTS (
+            WHERE (c.jid = ? OR c.jid = ? OR EXISTS (
                 SELECT 1 FROM messages participant
-                WHERE participant.chat_jid = c.jid AND participant.sender = ?
-            )
-            ORDER BY c.last_message_time DESC
+                WHERE participant.chat_jid = c.jid AND {sender_clause}
+            ))
+            ORDER BY {_sqlite_julian_expr('c.last_message_time')} DESC
             LIMIT ? OFFSET ?
-        """, (jid, jid, limit, page * limit))
+        """, (jid, canonical_chat_jid, *sender_params, limit, page * limit))
         
         chats = cursor.fetchall()
         
@@ -1062,7 +1169,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
             chat = Chat(
                 jid=chat_data[0],
                 name=chat_data[1],
-                last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+                last_message_time=_parse_iso_dt(chat_data[2]),
                 last_message=chat_data[3],
                 last_sender=chat_data[4],
                 last_is_from_me=chat_data[5]
@@ -1079,12 +1186,50 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
             conn.close()
 
 
+def _canonical_jid_value(identifier: str) -> str:
+    """Strip multi-device `:device` suffixes while preserving any `@domain` server part."""
+    raw = (identifier or "").strip()
+    if "@" not in raw:
+        return raw.split(":", 1)[0]
+    user_part, _, domain_part = raw.partition("@")
+    bare = user_part.split(":", 1)[0]
+    return f"{bare}@{domain_part}" if domain_part else bare
+
+
+def _escape_sql_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _sender_match_sql(column: str, identifier: str) -> tuple[str, tuple[str, ...]]:
+    """Build a parameterized SQLite predicate matching bare, canonical, and AD-suffixed sender values."""
+    raw = (identifier or "").strip()
+    if not raw:
+        return f"{column} = ?", ("",)
+    user_part, sep, domain_part = raw.partition("@")
+    bare = user_part.split(":", 1)[0]
+    if not bare:
+        return f"{column} = ?", (raw,)
+    escaped_bare = _escape_sql_like(bare)
+    if sep and domain_part:
+        canonical = _canonical_jid_value(raw)
+        escaped_domain = _escape_sql_like(domain_part)
+        return (
+            f"({column} IN (?, ?, ?) OR ({column} LIKE ? ESCAPE '\\' AND ({column} LIKE ? ESCAPE '\\' OR {column} NOT LIKE '%@%')))",
+            (raw, canonical, bare, f"{escaped_bare}:%", f"{escaped_bare}:%@{escaped_domain}"),
+        )
+    return (
+        f"({column} IN (?, ?) OR {column} LIKE ? ESCAPE '\\' OR {column} LIKE ? ESCAPE '\\')",
+        (raw, bare, f"{escaped_bare}:%", f"{escaped_bare}@%"),
+    )
+
+
 def get_last_interaction(jid: str) -> Optional[Message]:
     """Get most recent message involving the contact."""
     try:
         conn = _connect_db()
         cursor = conn.cursor()
-        
+        sender_clause, sender_params = _sender_match_sql("m.sender", jid)
+        canonical_chat_jid = _canonical_jid_value(jid)
         cursor.execute(f"""
             SELECT 
                 m.timestamp,
@@ -1097,29 +1242,29 @@ def get_last_interaction(jid: str) -> Optional[Message]:
                 m.media_type{_semantic_select(conn, 'm')}
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
-            WHERE m.sender = ? OR c.jid = ?
-            ORDER BY m.timestamp DESC
+            WHERE ({sender_clause} OR c.jid = ? OR c.jid = ?)
+            ORDER BY {_sqlite_julian_expr('m.timestamp')} DESC, m.rowid DESC
             LIMIT 1
-        """, (jid, jid))
+        """, (*sender_params, jid, canonical_chat_jid))
         
         msg_data = cursor.fetchone()
         
         if not msg_data:
             return None
             
-            message = Message(
-                timestamp=datetime.fromisoformat(msg_data[0]),
-                sender=msg_data[1],
-                chat_name=msg_data[2],
-                content=msg_data[3],
-                is_from_me=msg_data[4],
-                chat_jid=msg_data[5],
-                id=msg_data[6],
-                media_type=msg_data[7],
-                **_message_semantics(msg_data, 8),
-            )
-            _attach_sender_names(conn, [message])
-            return message
+        message = Message(
+            timestamp=_parse_iso_dt(msg_data[0]) or datetime.now(timezone.utc),
+            sender=msg_data[1],
+            chat_name=msg_data[2],
+            content=msg_data[3],
+            is_from_me=msg_data[4],
+            chat_jid=msg_data[5],
+            id=msg_data[6],
+            media_type=msg_data[7],
+            **_message_semantics(msg_data, 8),
+        )
+        _attach_sender_names(conn, [message])
+        return message
         
     except sqlite3.Error as e:
         _diagnostic(f"Database error: {e}")
@@ -1159,12 +1304,12 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         """
         
         if include_last_message:
-            query += """
+            query += f"""
                 LEFT JOIN messages m ON c.jid = m.chat_jid
                 AND m.rowid = (
                     SELECT candidate.rowid FROM messages candidate
                     WHERE candidate.chat_jid = c.jid
-                    ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                    ORDER BY {_sqlite_julian_expr('candidate.timestamp')} DESC, candidate.rowid DESC
                     LIMIT 1
                 )
             """
@@ -1180,7 +1325,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         return Chat(
             jid=chat_data[0],
             name=chat_data[1],
-            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+            last_message_time=_parse_iso_dt(chat_data[2]),
             last_message=chat_data[3],
             last_sender=chat_data[4],
             last_is_from_me=chat_data[5]
@@ -1192,6 +1337,20 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
     finally:
         if 'conn' in locals():
             conn.close()
+
+
+def _normalize_direct_lookup_bare(identifier: str) -> str:
+    """Extract normalized phone digits or bare JID/username prefix for direct chat lookup."""
+    raw = (identifier or "").strip()
+    if not raw:
+        return ""
+    if "@" in raw:
+        return raw.split("@", 1)[0].split(":", 1)[0]
+    if all(ch.isdigit() or ch in "+ -()." for ch in raw):
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if 7 <= len(digits) <= 15:
+            return digits
+    return raw.split(":", 1)[0]
 
 
 def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
@@ -1208,12 +1367,13 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
     try:
         conn = _connect_db()
         cursor = conn.cursor()
-        bare = sender_phone_number.split("@", 1)[0]
+        bare = _normalize_direct_lookup_bare(sender_phone_number)
+        bare_like = f"{_escape_sql_like(bare)}@%"
         has_identities = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_identities'"
         ).fetchone() is not None
         if has_identities:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT 
                     c.jid,
                     c.name,
@@ -1226,20 +1386,20 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
                     AND m.rowid = (
                         SELECT candidate.rowid FROM messages candidate
                         WHERE candidate.chat_jid = c.jid
-                        ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                        ORDER BY {_sqlite_julian_expr('candidate.timestamp')} DESC, candidate.rowid DESC
                         LIMIT 1
                     )
                 WHERE (
-                    c.jid = ? OR c.jid LIKE ? OR c.jid IN (
+                    c.jid = ? OR c.jid LIKE ? ESCAPE '\\' OR c.jid IN (
                         SELECT canonical_jid FROM contact_identities
-                        WHERE alias_jid = ? OR canonical_jid = ? OR alias_jid LIKE ?
+                        WHERE alias_jid = ? OR canonical_jid = ? OR alias_jid LIKE ? ESCAPE '\\'
                     )
                 ) AND c.jid NOT LIKE '%@g.us'
-                ORDER BY CASE WHEN c.jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END
+                ORDER BY CASE WHEN c.jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END, COALESCE({_sqlite_julian_expr('c.last_message_time')}, 0) DESC
                 LIMIT 1
-            """, (sender_phone_number, f"{bare}@%", sender_phone_number, sender_phone_number, f"{bare}@%"))
+            """, (sender_phone_number, bare_like, sender_phone_number, sender_phone_number, bare_like))
         else:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT 
                     c.jid,
                     c.name,
@@ -1252,12 +1412,12 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
                     AND m.rowid = (
                         SELECT candidate.rowid FROM messages candidate
                         WHERE candidate.chat_jid = c.jid
-                        ORDER BY candidate.timestamp DESC, candidate.rowid DESC
+                        ORDER BY {_sqlite_julian_expr('candidate.timestamp')} DESC, candidate.rowid DESC
                         LIMIT 1
                     )
-                WHERE (c.jid = ? OR c.jid LIKE ?) AND c.jid NOT LIKE '%@g.us'
+                WHERE (c.jid = ? OR c.jid LIKE ? ESCAPE '\\') AND c.jid NOT LIKE '%@g.us'
                 LIMIT 1
-            """, (sender_phone_number, f"{bare}@%"))
+            """, (sender_phone_number, bare_like))
         
         chat_data = cursor.fetchone()
         
@@ -1267,7 +1427,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         return Chat(
             jid=chat_data[0],
             name=chat_data[1],
-            last_message_time=datetime.fromisoformat(chat_data[2]) if chat_data[2] else None,
+            last_message_time=_parse_iso_dt(chat_data[2]),
             last_message=chat_data[3],
             last_sender=chat_data[4],
             last_is_from_me=chat_data[5]
@@ -1765,27 +1925,68 @@ def request_history_sync(chat_jid: str, count: int = 50, message_id: str = "") -
 
 def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) -> Tuple[bool, List[Dict[str, Any]]]:
     """Search the configured local FTS5 message index by keyword or topic."""
+    cleaned_query = (query or "").strip()
+    if not cleaned_query:
+        return False, []
     limit = max(1, min(limit, 200))
-    status_code, bridge_data = _try_bridge_read("fts", {"query": query, "chat_jid": chat_jid, "limit": limit})
+    status_code, bridge_data = _try_bridge_read("fts", {"query": cleaned_query, "chat_jid": chat_jid, "limit": limit})
     if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
         return True, list(bridge_data.get("results", []))
     if not os.path.exists(MESSAGES_DB_PATH):
         return False, []
+    conn = None
     try:
         conn = _connect_db()
         cur = conn.cursor()
-        if chat_jid:
-            sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ORDER BY timestamp DESC LIMIT ?;"
-            cur.execute(sql, (query, f"%{chat_jid}%", limit))
+
+        order_expr = f"{_sqlite_julian_expr('timestamp')} DESC, rowid DESC"
+        esc_chat = f"%{_escape_sql_like(chat_jid)}%"
+
+        def _run_fts(expr: str) -> List[Any]:
+            if chat_jid:
+                cur.execute(
+                    f"SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ESCAPE '\\' ORDER BY {order_expr} LIMIT ?;",
+                    (expr, esc_chat, limit),
+                )
+            else:
+                cur.execute(
+                    f"SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY {order_expr} LIMIT ?;",
+                    (expr, limit),
+                )
+            return cur.fetchall()
+
+        def _run_like() -> List[Any]:
+            like_pat = f"%{_escape_sql_like(cleaned_query.lower())}%"
+            if chat_jid:
+                cur.execute(
+                    f"SELECT id, chat_jid, sender, content, timestamp FROM messages WHERE LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\\' AND chat_jid LIKE ? ESCAPE '\\' ORDER BY {order_expr} LIMIT ?;",
+                    (like_pat, esc_chat, limit),
+                )
+            else:
+                cur.execute(
+                    f"SELECT id, chat_jid, sender, content, timestamp FROM messages WHERE LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\\' ORDER BY {order_expr} LIMIT ?;",
+                    (like_pat, limit),
+                )
+            return cur.fetchall()
+
+        if not any(ch.isalnum() for ch in cleaned_query):
+            rows = _run_like()
         else:
-            sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?;"
-            cur.execute(sql, (query, limit))
-        rows = cur.fetchall()
-        conn.close()
+            try:
+                rows = _run_fts(cleaned_query)
+            except sqlite3.Error:
+                quoted = '"' + cleaned_query.replace('"', '""') + '"'
+                try:
+                    rows = _run_fts(quoted)
+                except sqlite3.Error:
+                    rows = _run_like()
         results = [{"id": r[0], "chat_jid": r[1], "sender": r[2], "content": r[3], "timestamp": r[4]} for r in rows]
         return True, results
-    except Exception as e:
+    except Exception:
         return False, []
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def request_media_retry(message_id: str, chat_jid: str, operation_id: str) -> Dict[str, Any]:
@@ -2118,31 +2319,224 @@ def get_pending_replies(
         return {"success": False, "message": f"Failed to inspect pending replies: {error}"}
 
 
+def _safe_zlib_decompress(stream_data: bytes, max_bytes: int = 2 * 1024 * 1024) -> bytes:
+    decompressor = zlib.decompressobj()
+    return decompressor.decompress(stream_data, max_bytes)
+
+
+def _decode_pdf_literal_token(token: bytes) -> str:
+    unescaped = token.replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\")
+    if unescaped.startswith(b"\xfe\xff"):
+        return unescaped[2:].decode("utf-16-be", errors="ignore")
+    return unescaped.decode("latin-1", errors="ignore")
+
+
 def _extract_pdf_text_preview(raw: bytes, max_chars: int) -> str:
-    """Best-effort pure-stdlib text extraction for uncompressed or FlateDecode PDF streams."""
+    """Best-effort zip-bomb-safe stdlib text extraction for uncompressed or FlateDecode PDF streams."""
     chunks: List[str] = []
     for stream_match in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, re.DOTALL):
         stream_data = stream_match.group(1)
-        for decoder in (lambda b: zlib.decompress(b), lambda b: b):
+        decoded = b""
+        for decoder in (_safe_zlib_decompress, lambda b: b[: 2 * 1024 * 1024]):
             try:
                 decoded = decoder(stream_data)
                 break
             except zlib.error:
                 decoded = b""
-        if not decoded or b"Tj" not in decoded and b"TJ" not in decoded:
+        if not decoded or (b"Tj" not in decoded and b"TJ" not in decoded):
             continue
         text_tokens = re.findall(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj", decoded)
         if not text_tokens:
             for arr in re.findall(rb"\[(.*?)\]\s*TJ", decoded, re.DOTALL):
                 text_tokens.extend(re.findall(rb"\(([^()\\]*(?:\\.[^()\\]*)*)\)", arr))
         for tok in text_tokens:
-            piece = tok.replace(rb"\(", b"(").replace(rb"\)", b")").replace(rb"\\", b"\\").decode("latin-1", errors="ignore")
+            piece = _decode_pdf_literal_token(tok)
             if piece.strip():
                 chunks.append(piece)
         if sum(len(c) for c in chunks) >= max_chars:
             break
     joined = " ".join(" ".join(chunks).split())
     return joined[:max_chars]
+
+
+class _ReadableHTMLParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        lower = tag.lower()
+        if lower in {"script", "style", "noscript"}:
+            self._skip_depth += 1
+        elif lower in {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4"}:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style", "noscript"} and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data.strip():
+            self._parts.append(data.strip())
+
+    def text(self) -> str:
+        lines = [line.strip() for line in " ".join(self._parts).splitlines() if line.strip()]
+        return "\n".join(lines)
+
+
+def _safe_read_zip_member(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    remaining_budget: List[int],
+    max_entry_bytes: int = 4 * 1024 * 1024,
+) -> bytes:
+    if info.file_size > max_entry_bytes or info.file_size > remaining_budget[0]:
+        raise ValueError("Archive entry exceeds decompression budget")
+    with zf.open(info) as stream:
+        data = stream.read(min(max_entry_bytes, remaining_budget[0]) + 1)
+    if len(data) > max_entry_bytes or len(data) > remaining_budget[0]:
+        raise ValueError("Archive entry exceeded compressed stream cap")
+    remaining_budget[0] -= len(data)
+    return data
+
+
+def _safe_xml_root(raw_xml: bytes) -> ET.Element:
+    head = raw_xml[:4096].upper()
+    if b"<!ENTITY" in head or b"<!DOCTYPE" in head:
+        raise ValueError("Unsafe XML DTD declaration blocked")
+    return ET.fromstring(raw_xml)
+
+
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _extract_docx_text(raw: bytes, max_chars: int) -> str:
+    budget = [16 * 1024 * 1024]
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        if "word/document.xml" not in zf.namelist():
+            return ""
+        xml_bytes = _safe_read_zip_member(zf, zf.getinfo("word/document.xml"), remaining_budget=budget)
+    root = _safe_xml_root(xml_bytes)
+    paragraphs: List[str] = []
+    for elem in root.iter():
+        if _xml_local_name(elem.tag) == "p":
+            runs = [
+                sub.text
+                for sub in elem.iter()
+                if _xml_local_name(sub.tag) == "t" and sub.text
+            ]
+            line = "".join(runs).strip()
+            if line:
+                paragraphs.append(line)
+                if sum(len(p) + 1 for p in paragraphs) >= max_chars:
+                    break
+    return "\n".join(paragraphs)[:max_chars]
+
+
+def _extract_xlsx_text(raw: bytes, max_chars: int) -> str:
+    budget = [16 * 1024 * 1024]
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        names = set(zf.namelist())
+        shared_strings: List[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_xml = _safe_read_zip_member(zf, zf.getinfo("xl/sharedStrings.xml"), remaining_budget=budget)
+            ss_root = _safe_xml_root(ss_xml)
+            for si in ss_root.iter():
+                if _xml_local_name(si.tag) == "si":
+                    shared_strings.append("".join(t.text or "" for t in si.iter() if _xml_local_name(t.tag) == "t"))
+        sheet_names = sorted(
+            [n for n in names if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")],
+            key=lambda item: int(m.group(1)) if (m := re.search(r"sheet(\d+)\.xml$", item)) else 0,
+        )[:16]
+        lines: List[str] = []
+        for sheet_name in sheet_names:
+            sheet_xml = _safe_read_zip_member(zf, zf.getinfo(sheet_name), remaining_budget=budget)
+            sheet_root = _safe_xml_root(sheet_xml)
+            lines.append(f"[{Path(sheet_name).stem}]")
+            for row in sheet_root.iter():
+                if _xml_local_name(row.tag) != "row":
+                    continue
+                vals: List[str] = []
+                for cell in row:
+                    if _xml_local_name(cell.tag) != "c":
+                        continue
+                    cell_type = cell.attrib.get("t", "")
+                    text_val = ""
+                    for child in cell:
+                        lname = _xml_local_name(child.tag)
+                        if lname == "v" and child.text is not None:
+                            if cell_type == "s":
+                                try:
+                                    text_val = shared_strings[int(child.text)]
+                                except (ValueError, IndexError):
+                                    text_val = child.text
+                            else:
+                                text_val = child.text
+                        elif lname == "is":
+                            text_val = "".join(t.text or "" for t in child.iter() if _xml_local_name(t.tag) == "t")
+                    if text_val.strip():
+                        vals.append(text_val.strip())
+                if vals:
+                    lines.append(" | ".join(vals))
+                if sum(len(line) + 1 for line in lines) >= max_chars:
+                    return "\n".join(lines)[:max_chars]
+    return "\n".join(lines)[:max_chars]
+
+
+def _extract_pptx_text(raw: bytes, max_chars: int) -> str:
+    budget = [16 * 1024 * 1024]
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        slide_names = sorted(
+            [n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)],
+            key=lambda item: int(m.group(1)) if (m := re.search(r"slide(\d+)\.xml$", item)) else 0,
+        )[:32]
+        slides: List[str] = []
+        for idx, slide_name in enumerate(slide_names, start=1):
+            slide_xml = _safe_read_zip_member(zf, zf.getinfo(slide_name), remaining_budget=budget)
+            root = _safe_xml_root(slide_xml)
+            parts = [elem.text.strip() for elem in root.iter() if _xml_local_name(elem.tag) == "t" and elem.text and elem.text.strip()]
+            if parts:
+                slides.append(f"[Slide {idx}] " + " ".join(parts))
+            if sum(len(s) + 1 for s in slides) >= max_chars:
+                break
+    return "\n".join(slides)[:max_chars]
+
+
+def _extract_html_text(raw: bytes, max_chars: int) -> str:
+    parser = _ReadableHTMLParser()
+    parser.feed(raw.decode("utf-8", errors="replace"))
+    parser.close()
+    return parser.text()[:max_chars]
+
+
+def _extract_ics_text(raw: bytes, max_chars: int) -> str:
+    decoded = raw.decode("utf-8", errors="replace")
+    unfolded = re.sub(r"\r?\n[ \t]", "", decoded)
+    wanted = ("SUMMARY", "DTSTART", "DTEND", "LOCATION", "ORGANIZER", "DESCRIPTION", "STATUS")
+    events: List[str] = []
+    current: List[str] = []
+    in_event = False
+    for raw_line in unfolded.splitlines():
+        line = raw_line.strip()
+        upper = line.upper()
+        if upper == "BEGIN:VEVENT":
+            in_event = True
+            current = []
+        elif upper == "END:VEVENT" and in_event:
+            in_event = False
+            if current:
+                events.append(" | ".join(current))
+        elif in_event and ":" in line:
+            prop, val = line.split(":", 1)
+            prop_name = prop.split(";", 1)[0].upper()
+            if prop_name in wanted and val.strip():
+                clean_val = val.replace(r"\n", " ").replace(r"\,", ",").strip()
+                current.append(f"{prop_name}: {clean_val}")
+    return "\n".join(events)[:max_chars]
 
 
 def _resolve_store_media_file(chat_jid: str, message_id: str, db_filename: str, media_type: str) -> Optional[Path]:
@@ -2198,7 +2592,7 @@ def read_downloaded_media(
         }
 
     ext = file_path.suffix.lower()
-    raw_bytes = file_path.read_bytes()
+    size_bytes = file_path.stat().st_size
     result: Dict[str, Any] = {
         "success": True,
         "untrusted_content": True,
@@ -2208,26 +2602,59 @@ def read_downloaded_media(
         "filename": db_filename or file_path.name,
         "file_path": str(file_path),
         "extension": ext,
-        "size_bytes": len(raw_bytes),
+        "size_bytes": size_bytes,
     }
     text_exts = {".txt", ".csv", ".tsv", ".json", ".md", ".log", ".vcf", ".yaml", ".yml", ".xml"}
     image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+    office_extractors = {
+        ".docx": ("document", _extract_docx_text),
+        ".xlsx": ("spreadsheet", _extract_xlsx_text),
+        ".pptx": ("presentation", _extract_pptx_text),
+    }
+
+    def _read_capped(limit_bytes: int) -> bytes:
+        with file_path.open("rb") as stream:
+            return stream.read(limit_bytes)
+
     if ext in text_exts:
-        decoded = raw_bytes[: max_chars * 4].decode("utf-8", errors="replace")
+        decoded = _read_capped(max_chars * 4).decode("utf-8", errors="replace")
         result["kind"] = "text"
         result["text"] = decoded[:max_chars]
-        result["truncated"] = len(decoded) > max_chars
+        result["truncated"] = size_bytes > max_chars or len(decoded) > max_chars
+    elif ext in {".html", ".htm"}:
+        extracted = _extract_html_text(_read_capped(4 * 1024 * 1024), max_chars)
+        result["kind"] = "html"
+        result["text"] = extracted
+    elif ext == ".ics":
+        extracted = _extract_ics_text(_read_capped(2 * 1024 * 1024), max_chars)
+        result["kind"] = "calendar"
+        result["text"] = extracted
     elif ext == ".pdf":
-        extracted = _extract_pdf_text_preview(raw_bytes[: 4 * 1024 * 1024], max_chars)
+        extracted = _extract_pdf_text_preview(_read_capped(4 * 1024 * 1024), max_chars)
         result["kind"] = "pdf"
         result["text"] = extracted
         if not extracted:
             result["note"] = "No selectable text extracted (PDF may be scanned imagery or use compressed object streams)."
+    elif ext in office_extractors:
+        kind_label, extractor = office_extractors[ext]
+        result["kind"] = kind_label
+        if size_bytes > 16 * 1024 * 1024:
+            result["text"] = ""
+            result["note"] = "Document exceeds 16 MB inline extraction cap; inspect via file_path."
+        else:
+            try:
+                extracted = extractor(_read_capped(16 * 1024 * 1024), max_chars)
+                result["text"] = extracted
+                if not extracted:
+                    result["note"] = f"No readable text nodes extracted from {ext} archive."
+            except (zipfile.BadZipFile, ET.ParseError, ValueError) as exc:
+                result["text"] = ""
+                result["note"] = f"Failed safely to parse {ext} attachment ({exc})."
     elif ext in image_exts:
         result["kind"] = "image"
         if include_image_base64:
-            if len(raw_bytes) <= 2 * 1024 * 1024:
-                result["image_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+            if size_bytes <= 2 * 1024 * 1024:
+                result["image_base64"] = base64.b64encode(_read_capped(2 * 1024 * 1024)).decode("ascii")
             else:
                 result["note"] = "Image exceeds 2 MB inline base64 cap; read via file_path."
     else:

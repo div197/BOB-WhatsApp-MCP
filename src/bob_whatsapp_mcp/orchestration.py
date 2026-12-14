@@ -13,7 +13,7 @@ import sqlite3
 from typing import Any
 import uuid
 
-from bob_whatsapp_mcp.paths import ensure_private_dir, ensure_private_file, sqlite_ro_uri
+from bob_whatsapp_mcp.paths import connect_sqlite, ensure_private_dir, ensure_private_file, sqlite_ro_uri
 
 
 def _now() -> datetime:
@@ -52,7 +52,7 @@ class OrchestrationStore:
         ensure_private_file(self.path)
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=5)
+        connection = connect_sqlite(self.path, timeout=5)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 5000")
         connection.execute("PRAGMA journal_mode = WAL")
@@ -306,7 +306,7 @@ class OrchestrationStore:
     def _sync_events(self, connection: sqlite3.Connection, limit: int = 500) -> dict[str, int]:
         if not self.messages_db.exists():
             return {"ingested": 0, "cursor": 0}
-        with sqlite3.connect(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as source:
+        with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as source:
             exists = source.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_events'"
             ).fetchone()

@@ -10,6 +10,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from bob_whatsapp_mcp.orchestration import OrchestrationStore
+from bob_whatsapp_mcp.paths import connect_sqlite
 from bob_whatsapp_mcp.worker_supervisor import WorkerSupervisor
 
 
@@ -17,7 +18,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         messages = root / "messages.db"
-        with sqlite3.connect(messages) as connection:
+        with connect_sqlite(messages) as connection:
             connection.execute("CREATE TABLE agent_events(sequence INTEGER PRIMARY KEY, event_kind TEXT, message_id TEXT, chat_jid TEXT, actor_jid TEXT, occurred_at TEXT)")
             connection.execute(
                 "INSERT INTO agent_events VALUES (1, 'message', 'm1', 'synthetic@s.whatsapp.net', 'actor@s.whatsapp.net', ?)",
@@ -39,7 +40,7 @@ def main() -> None:
         assert store.dashboard()["work"]["completed"] == 1
         assert worker.run_once()["status"] == "idle"
 
-        with sqlite3.connect(messages) as connection:
+        with connect_sqlite(messages) as connection:
             connection.execute(
                 "INSERT INTO agent_events VALUES (2, 'message', 'm2', 'failure@s.whatsapp.net', 'actor@s.whatsapp.net', ?)",
                 (datetime.now(timezone.utc).isoformat(),),

@@ -229,16 +229,41 @@ def seal_state_secrets(state_dir: Path, *, purge_plaintext: bool = False) -> dic
     }
 
 
+def _native_secret_exists(state_dir: Path, name: str, backend: str) -> bool:
+    if backend == "windows_dpapi" and is_windows():
+        return _dpapi_path(state_dir, name).is_file()
+    if backend == "macos_keychain" and is_macos() and shutil.which("security"):
+        probe = subprocess.run(
+            ["security", "find-generic-password", "-s", SERVICE_NAME, "-a", _account_key(state_dir, name)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return probe.returncode == 0
+    if backend == "linux_secret_service" and shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip():
+        probe = subprocess.run(
+            ["secret-tool", "lookup", "service", SERVICE_NAME, "account", _account_key(state_dir, name)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return probe.returncode == 0 and bool(probe.stdout.strip())
+    return False
+
+
 def secrets_status(state_dir: Path) -> dict[str, Any]:
     """Summarize non-sensitive secret storage posture without revealing any key material."""
     backend = detect_secret_backend()
     files: dict[str, dict[str, bool]] = {}
     for name in ("bridge.token", "audit.key"):
         plaintext_exists = (state_dir / name).is_file()
-        sealed_exists = _dpapi_path(state_dir, name).is_file() if is_windows() else False
+        sealed_exists = _native_secret_exists(state_dir, name, backend)
         files[name] = {
             "plaintext_present": plaintext_exists,
-            "dpapi_blob_present": sealed_exists,
+            "native_sealed": sealed_exists,
+            "dpapi_blob_present": _dpapi_path(state_dir, name).is_file() if is_windows() else False,
         }
     return {
         "state_dir": str(state_dir),

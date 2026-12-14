@@ -11,6 +11,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from bob_whatsapp_mcp import whatsapp
+from bob_whatsapp_mcp.paths import connect_sqlite
 
 
 class SuccessfulResponse:
@@ -244,7 +245,7 @@ def main() -> None:
 
         previous_database = whatsapp.MESSAGES_DB_PATH
         call_database = Path(directory) / "call-events.db"
-        with sqlite3.connect(call_database) as connection:
+        with connect_sqlite(call_database) as connection:
             connection.executescript(
                 """
                 CREATE TABLE call_events (

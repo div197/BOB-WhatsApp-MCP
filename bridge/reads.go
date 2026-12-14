@@ -3,7 +3,6 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -11,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.mau.fi/whatsmeow"
 )
@@ -19,6 +19,15 @@ func writeReadJSON(w http.ResponseWriter, statusCode int, payload interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(statusCode)
 	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func hasSearchableTokenRune(value string) bool {
+	for _, r := range value {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseReadIntParam(r *http.Request, name string, fallback, minVal, maxVal int) int {
@@ -246,6 +255,68 @@ func scanMessageRecord(rows *sql.Rows) (bridgeReadMessage, error) {
 
 const messageTimestampJulianExpr = `COALESCE(julianday(messages.timestamp), julianday(substr(messages.timestamp, 1, 19)))`
 
+func sqlTimestampJulianExpr(column string) string {
+	return fmt.Sprintf("COALESCE(julianday(%[1]s), julianday(substr(%[1]s, 1, 19)))", column)
+}
+
+func canonicalJIDValue(identifier string) string {
+	raw := strings.TrimSpace(identifier)
+	atIdx := strings.IndexByte(raw, '@')
+	if atIdx < 0 {
+		if colonIdx := strings.IndexByte(raw, ':'); colonIdx >= 0 {
+			return raw[:colonIdx]
+		}
+		return raw
+	}
+	user := raw[:atIdx]
+	domain := raw[atIdx+1:]
+	if colonIdx := strings.IndexByte(user, ':'); colonIdx >= 0 {
+		user = user[:colonIdx]
+	}
+	if domain == "" {
+		return user
+	}
+	return user + "@" + domain
+}
+
+var sqlLikeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func normalizeDirectLookupBare(identifier string) string {
+	trimmed := strings.TrimSpace(identifier)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.Contains(trimmed, "@") {
+		user := strings.SplitN(trimmed, "@", 2)[0]
+		return strings.SplitN(user, ":", 2)[0]
+	}
+	if normalized, err := normalizePairingPhone(trimmed); err == nil {
+		return normalized
+	}
+	return strings.SplitN(trimmed, ":", 2)[0]
+}
+
+func buildSenderMatchSQL(column, identifier string) (string, []interface{}) {
+	raw := strings.TrimSpace(identifier)
+	if raw == "" {
+		return column + " = ?", []interface{}{""}
+	}
+	user, domain, hasAt := strings.Cut(raw, "@")
+	bare := strings.SplitN(user, ":", 2)[0]
+	if bare == "" {
+		return column + " = ?", []interface{}{raw}
+	}
+	escBare := sqlLikeEscaper.Replace(bare)
+	if hasAt && domain != "" {
+		canonical := bare + "@" + domain
+		escDomain := sqlLikeEscaper.Replace(domain)
+		clause := fmt.Sprintf("(%[1]s IN (?, ?, ?) OR (%[1]s LIKE ? ESCAPE '\\' AND (%[1]s LIKE ? ESCAPE '\\' OR %[1]s NOT LIKE '%%@%%')))", column)
+		return clause, []interface{}{raw, canonical, bare, escBare + ":%", escBare + ":%@" + escDomain}
+	}
+	clause := fmt.Sprintf("(%[1]s IN (?, ?) OR %[1]s LIKE ? ESCAPE '\\' OR %[1]s LIKE ? ESCAPE '\\')", column)
+	return clause, []interface{}{raw, bare, escBare + ":%", escBare + "@%"}
+}
+
 const readMessageSelectCols = `messages.timestamp, messages.sender, chats.name, messages.content, messages.is_from_me,
 	chats.jid, messages.id, messages.media_type, COALESCE(messages.message_kind, ''),
 	COALESCE(messages.structured_data, '{}'), COALESCE(messages.quoted_message_id, ''),
@@ -288,12 +359,12 @@ func fetchMessageContextFromDB(db *sql.DB, messageID, chatJID string, before, af
 
 	beforeRows, err := db.Query(
 		`SELECT `+readMessageSelectCols+` FROM messages JOIN chats ON messages.chat_jid = chats.jid
-		 WHERE messages.chat_jid = ? AND (
+		 WHERE messages.chat_jid = ? AND messages.id <> ? AND (
 			`+messageTimestampJulianExpr+` < julianday(?) OR
 			(`+messageTimestampJulianExpr+` = julianday(?) AND messages.id < ?)
 		 )
 		 ORDER BY `+messageTimestampJulianExpr+` DESC, messages.id DESC LIMIT ?`,
-		target.chatJID, target.timestamp, target.timestamp, target.id, before,
+		target.chatJID, target.id, target.timestamp, target.timestamp, target.id, before,
 	)
 	if err != nil {
 		return bridgeReadMessage{}, nil, nil, http.StatusInternalServerError, err
@@ -312,12 +383,12 @@ func fetchMessageContextFromDB(db *sql.DB, messageID, chatJID string, before, af
 
 	afterRows, err := db.Query(
 		`SELECT `+readMessageSelectCols+` FROM messages JOIN chats ON messages.chat_jid = chats.jid
-		 WHERE messages.chat_jid = ? AND (
+		 WHERE messages.chat_jid = ? AND messages.id <> ? AND (
 			`+messageTimestampJulianExpr+` > julianday(?) OR
 			(`+messageTimestampJulianExpr+` = julianday(?) AND messages.id > ?)
 		 )
 		 ORDER BY `+messageTimestampJulianExpr+` ASC, messages.id ASC LIMIT ?`,
-		target.chatJID, target.timestamp, target.timestamp, target.id, after,
+		target.chatJID, target.id, target.timestamp, target.timestamp, target.id, after,
 	)
 	if err != nil {
 		return bridgeReadMessage{}, nil, nil, http.StatusInternalServerError, err
@@ -348,6 +419,9 @@ func resolveSenderDisplayNames(db *sql.DB, records []map[string]interface{}) {
 			return cached
 		}
 		bare := strings.SplitN(trimmed, "@", 2)[0]
+		if colon := strings.IndexByte(bare, ':'); colon > 0 {
+			bare = bare[:colon]
+		}
 		var found sql.NullString
 		_ = db.QueryRow(
 			`SELECT label FROM (
@@ -428,7 +502,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		joinClause := `LEFT JOIN messages ON chats.jid = messages.chat_jid AND messages.rowid = (
 			SELECT candidate.rowid FROM messages candidate
 			WHERE candidate.chat_jid = chats.jid
-			ORDER BY candidate.timestamp DESC, candidate.rowid DESC LIMIT 1
+			ORDER BY ` + sqlTimestampJulianExpr("candidate.timestamp") + ` DESC, candidate.rowid DESC LIMIT 1
 		)`
 		if !includeLast {
 			lastCols = "NULL, NULL, NULL"
@@ -444,7 +518,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		if len(whereParts) > 0 {
 			whereSQL = " WHERE " + strings.Join(whereParts, " AND ")
 		}
-		orderSQL := "chats.last_message_time DESC"
+		orderSQL := sqlTimestampJulianExpr("chats.last_message_time") + " DESC"
 		if sortBy == "name" {
 			orderSQL = "chats.name"
 		}
@@ -484,7 +558,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		joinClause := `LEFT JOIN messages m ON c.jid = m.chat_jid AND m.rowid = (
 			SELECT candidate.rowid FROM messages candidate
 			WHERE candidate.chat_jid = c.jid
-			ORDER BY candidate.timestamp DESC, candidate.rowid DESC LIMIT 1
+			ORDER BY ` + sqlTimestampJulianExpr("candidate.timestamp") + ` DESC, candidate.rowid DESC LIMIT 1
 		)`
 		if !includeLast {
 			lastCols = "NULL, NULL, NULL"
@@ -524,23 +598,24 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			writeReadJSON(w, http.StatusBadRequest, map[string]interface{}{"success": false, "message": "sender_phone_number is required"})
 			return
 		}
-		bare := strings.SplitN(target, "@", 2)[0]
+		bare := normalizeDirectLookupBare(target)
+		bareLike := sqlLikeEscaper.Replace(bare) + "@%"
 		rows, err := messageStore.db.Query(
 			`SELECT c.jid, c.name, c.last_message_time, m.content, m.sender, m.is_from_me
 			 FROM chats c
 			 LEFT JOIN messages m ON c.jid = m.chat_jid AND m.rowid = (
 				SELECT candidate.rowid FROM messages candidate
 				WHERE candidate.chat_jid = c.jid
-				ORDER BY candidate.timestamp DESC, candidate.rowid DESC LIMIT 1
+				ORDER BY `+sqlTimestampJulianExpr("candidate.timestamp")+` DESC, candidate.rowid DESC LIMIT 1
 			 )
 			 WHERE (
-				c.jid = ? OR c.jid LIKE ? OR c.jid IN (
-					SELECT canonical_jid FROM contact_identities WHERE alias_jid = ? OR canonical_jid = ? OR alias_jid LIKE ?
+				c.jid = ? OR c.jid LIKE ? ESCAPE '\' OR c.jid IN (
+					SELECT canonical_jid FROM contact_identities WHERE alias_jid = ? OR canonical_jid = ? OR alias_jid LIKE ? ESCAPE '\'
 				)
 			 ) AND c.jid NOT LIKE '%@g.us'
-			 ORDER BY CASE WHEN c.jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END, COALESCE(c.last_message_time, '') DESC
+			 ORDER BY CASE WHEN c.jid LIKE '%@s.whatsapp.net' THEN 0 ELSE 1 END, COALESCE(`+sqlTimestampJulianExpr("c.last_message_time")+`, 0) DESC
 			 LIMIT 1`,
-			target, bare+"@%", target, target, bare+"@%",
+			target, bareLike, target, target, bareLike,
 		)
 		if err != nil {
 			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
@@ -627,24 +702,29 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		}
 		limit := parseReadIntParam(r, "limit", 20, 1, 200)
 		page := parseReadIntParam(r, "page", 0, 0, 100000)
-		bare := strings.SplitN(jid, "@", 2)[0]
+		canonical := canonicalJIDValue(jid)
+		participantClause, participantParams := buildSenderMatchSQL("participant.sender", jid)
+		queryArgs := []interface{}{jid, canonical}
+		queryArgs = append(queryArgs, participantParams...)
+		queryArgs = append(queryArgs, jid, canonical, jid, canonical, limit, page*limit)
 		rows, err := messageStore.db.Query(
 			`SELECT c.jid, c.name, c.last_message_time, latest.content, latest.sender, latest.is_from_me
 			 FROM chats c
 			 LEFT JOIN messages latest ON c.jid = latest.chat_jid AND latest.rowid = (
 				SELECT candidate.rowid FROM messages candidate
 				WHERE candidate.chat_jid = c.jid
-				ORDER BY candidate.timestamp DESC, candidate.rowid DESC LIMIT 1
+				ORDER BY `+sqlTimestampJulianExpr("candidate.timestamp")+` DESC, candidate.rowid DESC LIMIT 1
 			 )
-			 WHERE c.jid = ? OR EXISTS (
+			 WHERE c.jid IN (?, ?) OR EXISTS (
 				SELECT 1 FROM messages participant
-				WHERE participant.chat_jid = c.jid AND participant.sender IN (?, ?)
+				WHERE participant.chat_jid = c.jid AND `+participantClause+`
 			 ) OR c.jid IN (
-				SELECT canonical_jid FROM contact_identities WHERE alias_jid = ? OR canonical_jid = ?
+				SELECT canonical_jid FROM contact_identities
+				WHERE alias_jid IN (?, ?) OR canonical_jid IN (?, ?)
 			 )
-			 ORDER BY c.last_message_time DESC
+			 ORDER BY `+sqlTimestampJulianExpr("c.last_message_time")+` DESC
 			 LIMIT ? OFFSET ?`,
-			jid, jid, bare, jid, jid, limit, page*limit,
+			queryArgs...,
 		)
 		if err != nil {
 			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})
@@ -693,9 +773,9 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			params = append(params, beforeISO)
 		}
 		if senderRaw := strings.TrimSpace(r.URL.Query().Get("sender_phone_number")); senderRaw != "" {
-			bare := strings.SplitN(senderRaw, "@", 2)[0]
-			where = append(where, "messages.sender IN (?, ?)")
-			params = append(params, senderRaw, bare)
+			senderClause, senderParams := buildSenderMatchSQL("messages.sender", senderRaw)
+			where = append(where, senderClause)
+			params = append(params, senderParams...)
 		}
 		if chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid")); chatJID != "" {
 			where = append(where, "messages.chat_jid = ?")
@@ -1294,27 +1374,51 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		}
 		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
 		limit := parseReadIntParam(r, "limit", 20, 1, 200)
+		orderExpr := sqlTimestampJulianExpr("timestamp") + " DESC, rowid DESC"
+		escChat := "%" + sqlLikeEscaper.Replace(chatJID) + "%"
+		queryFTS := func(matchExpr string) (*sql.Rows, error) {
+			if chatJID != "" {
+				return messageStore.db.Query(
+					`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
+					matchExpr, escChat, limit,
+				)
+			}
+			return messageStore.db.Query(
+				`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY `+orderExpr+` LIMIT ?`,
+				matchExpr, limit,
+			)
+		}
+		queryLike := func() (*sql.Rows, error) {
+			likePattern := "%" + sqlLikeEscaper.Replace(strings.ToLower(query)) + "%"
+			if chatJID != "" {
+				return messageStore.db.Query(
+					`SELECT id, chat_jid, sender, content, timestamp FROM messages WHERE LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\' AND chat_jid LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
+					likePattern, escChat, limit,
+				)
+			}
+			return messageStore.db.Query(
+				`SELECT id, chat_jid, sender, content, timestamp FROM messages WHERE LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
+				likePattern, limit,
+			)
+		}
 		var (
 			rows *sql.Rows
 			err  error
 		)
-		if chatJID != "" {
-			rows, err = messageStore.db.Query(
-				`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ORDER BY timestamp DESC LIMIT ?`,
-				query, "%"+chatJID+"%", limit,
-			)
+		if !hasSearchableTokenRune(query) {
+			rows, err = queryLike()
 		} else {
-			rows, err = messageStore.db.Query(
-				`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?`,
-				query, limit,
-			)
+			rows, err = queryFTS(query)
+			if err != nil {
+				quotedPhrase := `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
+				rows, err = queryFTS(quotedPhrase)
+			}
+			if err != nil {
+				rows, err = queryLike()
+			}
 		}
 		if err != nil {
-			status := http.StatusBadRequest
-			if !errors.Is(err, sql.ErrNoRows) && !strings.Contains(strings.ToLower(err.Error()), "fts") {
-				status = http.StatusInternalServerError
-			}
-			writeReadJSON(w, status, map[string]interface{}{"success": false, "message": err.Error(), "results": []interface{}{}})
+			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error(), "results": []interface{}{}})
 			return
 		}
 		defer rows.Close()
@@ -1324,14 +1428,16 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			var tsRaw interface{}
 			if rows.Scan(&id, &cJID, &sender, &content, &tsRaw) == nil {
 				results = append(results, map[string]interface{}{
-					"id":        id,
-					"chat_jid":  cJID,
-					"sender":    sender,
-					"content":   content,
-					"timestamp": formatDBTimestamp(tsRaw),
+					"id":          id,
+					"chat_jid":    cJID,
+					"sender":      sender,
+					"sender_name": nil,
+					"content":     content,
+					"timestamp":   formatDBTimestamp(tsRaw),
 				})
 			}
 		}
+		resolveSenderDisplayNames(messageStore.db, results)
 		writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "results": results})
 	})
 

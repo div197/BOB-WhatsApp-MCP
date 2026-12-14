@@ -12,12 +12,13 @@ import sqlite3
 from typing import Any, Callable, Sequence
 
 from bob_whatsapp_mcp.paths import (
+    connect_sqlite,
     create_private_secret_file,
     ensure_private_dir,
     ensure_private_file,
     sqlite_ro_uri,
 )
-from bob_whatsapp_mcp.smriti_contract import Candidate, ProviderDescriptor, SmritiGateway
+from bob_whatsapp_mcp.smriti_contract import CONTRACT_VERSION, Candidate, ProviderDescriptor, SmritiGateway
 from bob_whatsapp_mcp.smriti_registry import SmritiRegistry
 
 
@@ -97,7 +98,7 @@ class LocalHybridAdapter:
         ensure_private_file(self.index_path)
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.index_path, timeout=5)
+        conn = connect_sqlite(self.index_path, timeout=5)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA journal_mode = WAL")
@@ -322,7 +323,7 @@ class LocalHybridSmritiEngine:
             )
 
     def _read_current_message(self, message_id: str, chat_jid: str) -> dict[str, Any] | None:
-        with sqlite3.connect(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
+        with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
             conn.row_factory = sqlite3.Row
             cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
             deleted_expr = "deleted_at" if "deleted_at" in cols else "NULL AS deleted_at"
@@ -346,7 +347,7 @@ class LocalHybridSmritiEngine:
 
         self.registry.transition(DEFAULT_PROVIDER_ID, "building", generation_id="gen-1")
         try:
-            with sqlite3.connect(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
+            with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
                 conn.row_factory = sqlite3.Row
                 cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
                 deleted_filter = "AND deleted_at IS NULL" if "deleted_at" in cols else ""
@@ -363,7 +364,7 @@ class LocalHybridSmritiEngine:
                 chat_jid,
                 [(str(r["id"]), str(r["content"]), str(r["timestamp"] or "")) for r in rows],
             )
-            with sqlite3.connect(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
+            with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
                 max_rowid_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()
                 last_cursor = int(max_rowid_row[0]) if max_rowid_row else 0
             self.registry.transition(
@@ -383,6 +384,55 @@ class LocalHybridSmritiEngine:
             self.registry.transition(DEFAULT_PROVIDER_ID, "failed", error_code="index.build_failed")
             raise RuntimeError(f"Failed to index chat memory: {exc}") from exc
 
+    def index_recent_chats(
+        self,
+        *,
+        limit_chats: int = 20,
+        messages_per_chat: int = 2000,
+        include_groups: bool = True,
+    ) -> dict[str, Any]:
+        """Authorize top active chats in SmritiRegistry and warm their local hybrid indexes."""
+        limit_chats = max(1, min(limit_chats, 100))
+        messages_per_chat = max(1, min(messages_per_chat, 20_000))
+        if not self.messages_db.is_file():
+            raise RuntimeError(f"Messages database not found: {self.messages_db}")
+        group_clause = "" if include_groups else "AND jid NOT LIKE '%@g.us'"
+        with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
+            chat_rows = conn.execute(
+                f"""
+                SELECT jid FROM chats
+                WHERE jid <> 'status@broadcast'
+                  AND jid NOT LIKE '%@newsletter'
+                  AND jid NOT LIKE '%@broadcast'
+                  {group_clause}
+                ORDER BY COALESCE(last_message_time, '') DESC, jid ASC
+                LIMIT ?
+                """,
+                (limit_chats,),
+            ).fetchall()
+        summaries: list[dict[str, Any]] = []
+        total_indexed = 0
+        total_removed = 0
+        total_docs = 0
+        for row in chat_rows:
+            cjid = str(row[0] or "").strip()
+            if not cjid:
+                continue
+            res = self.index_chat(cjid, limit=messages_per_chat)
+            total_indexed += int(res.get("indexed", 0))
+            total_removed += int(res.get("removed", 0))
+            total_docs += int(res.get("total", 0))
+            summaries.append({"chat_jid": cjid, "indexed": res.get("indexed", 0), "total": res.get("total", 0)})
+        return {
+            "success": True,
+            "provider_id": DEFAULT_PROVIDER_ID,
+            "indexed_chats": len(summaries),
+            "indexed": total_indexed,
+            "removed": total_removed,
+            "total": total_docs,
+            "chats": summaries,
+        }
+
     def search_chat(self, *, chat_jid: str, query: str, limit: int = 10) -> dict[str, Any]:
         """Run chat-scoped hybrid retrieval verified against live source state via SmritiGateway."""
         self._ensure_registered()
@@ -397,3 +447,88 @@ class LocalHybridSmritiEngine:
             query=query,
             limit=limit,
         )
+
+    def search_authorized_memory(
+        self,
+        *,
+        query: str,
+        limit: int = 10,
+        max_chats: int = 100,
+    ) -> dict[str, Any]:
+        """Query all owner-authorized indexed chats via SmritiGateway without bypassing per-chat scope."""
+        cleaned = (query or "").strip()
+        if not cleaned:
+            raise ValueError("query is required")
+        limit = max(1, min(limit, 50))
+        max_chats = max(1, min(max_chats, 200))
+        self._ensure_registered()
+        with self.adapter._connect() as idx_conn:
+            indexed_chats = [
+                str(r[0])
+                for r in idx_conn.execute("SELECT DISTINCT chat_jid FROM smriti_docs LIMIT ?", (max_chats,))
+                if r and r[0]
+            ]
+        authorized_chats = [
+            cjid for cjid in indexed_chats if self.registry.is_chat_authorized(DEFAULT_PROVIDER_ID, cjid)
+        ]
+        if not authorized_chats:
+            return {
+                "success": True,
+                "available": False,
+                "state": "unavailable",
+                "error_code": "scope.not_authorized",
+                "provider_id": DEFAULT_PROVIDER_ID,
+                "contract": CONTRACT_VERSION,
+                "authorized_chats": 0,
+                "untrusted_content": True,
+                "results": [],
+            }
+
+        chat_names: dict[str, str] = {}
+        if self.messages_db.is_file():
+            with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as msg_conn:
+                for row in msg_conn.execute("SELECT jid, COALESCE(name, '') FROM chats"):
+                    if row and row[0] and row[1]:
+                        chat_names[str(row[0])] = str(row[1])
+
+        gateway = SmritiGateway(
+            self.registry,
+            {DEFAULT_PROVIDER_ID: self.adapter},
+            self._read_current_message,
+        )
+        merged: list[dict[str, Any]] = []
+        dropped = {"invalid": 0, "duplicate": 0, "missing": 0, "revoked": 0, "stale": 0}
+        provider_meta: dict[str, Any] = {}
+        for cjid in authorized_chats:
+            sub = gateway.retrieve(
+                provider_id=DEFAULT_PROVIDER_ID,
+                chat_jid=cjid,
+                query=cleaned,
+                limit=limit,
+            )
+            if not sub.get("available"):
+                continue
+            if not provider_meta and isinstance(sub.get("provider"), dict):
+                provider_meta = sub["provider"]
+            for k in dropped:
+                dropped[k] += int((sub.get("dropped_candidates") or {}).get(k, 0))
+            for item in sub.get("results") or ():
+                enriched = dict(item)
+                enriched["chat_jid"] = cjid
+                enriched["chat_name"] = chat_names.get(cjid, "")
+                merged.append(enriched)
+
+        merged.sort(key=lambda item: (float(item.get("score", 0.0)), str(item.get("timestamp") or "")), reverse=True)
+        return {
+            "success": True,
+            "available": True,
+            "state": "ready",
+            "contract": CONTRACT_VERSION,
+            "provider": provider_meta,
+            "chat_scope_authorized": True,
+            "authorized_chats": len(authorized_chats),
+            "current_state_recheck_required_before_action": True,
+            "untrusted_content": True,
+            "dropped_candidates": dropped,
+            "results": merged[:limit],
+        }

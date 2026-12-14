@@ -10,6 +10,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from bob_whatsapp_mcp.paths import connect_sqlite
 from bob_whatsapp_mcp.runtime_control import DraftStore, OwnerProfile, RuntimeControl
 
 
@@ -94,7 +95,7 @@ def main() -> None:
         valid, count, _ = runtime.verify_audit()
         assert valid and count == 25
 
-        with sqlite3.connect(runtime.control_path) as connection:
+        with connect_sqlite(runtime.control_path) as connection:
             event_json = connection.execute(
                 "SELECT event_json FROM audit_events WHERE sequence = 2"
             ).fetchone()[0]

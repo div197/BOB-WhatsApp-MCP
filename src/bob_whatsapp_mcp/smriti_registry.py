@@ -16,7 +16,7 @@ import time
 from typing import Any
 
 
-from bob_whatsapp_mcp.paths import ensure_private_dir, ensure_private_file
+from bob_whatsapp_mcp.paths import connect_sqlite, ensure_private_dir, ensure_private_file
 
 
 PROTOCOL_VERSION = "bob-smriti-registry/v1"
@@ -85,7 +85,7 @@ class SmritiRegistry:
         ensure_private_file(self.database)
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database, timeout=5)
+        connection = connect_sqlite(self.database, timeout=5)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         connection.execute("PRAGMA busy_timeout = 5000")

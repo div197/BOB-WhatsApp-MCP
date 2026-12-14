@@ -19,11 +19,12 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/mattn/go-isatty"
 	"github.com/mdp/qrterminal"
@@ -465,25 +466,55 @@ func NewMessageStoreAt(storeDir string) (*MessageStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("failed to initialize bridge extensions: %v", err)
 	}
+	for _, indexSQL := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_chats_last_message_time ON chats(last_message_time DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_chat_timestamp ON messages(chat_jid, timestamp DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_chat_from_me_ts ON messages(chat_jid, is_from_me, timestamp DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_messages_media_type_ts ON messages(media_type, timestamp DESC) WHERE media_type <> ''`,
+	} {
+		if _, err := db.Exec(indexSQL); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("failed to create message index: %v", err)
+		}
+	}
 
 	return &MessageStore{db: db, storeDir: storeDir, events: newEventBroker()}, nil
 }
 
 func recordAgentEvent(tx *sql.Tx, kind, messageID, chatJID, actorJID string, occurredAt time.Time, dedupeKey string) error {
+	_, err := recordAgentEventSeq(tx, kind, messageID, chatJID, actorJID, occurredAt, dedupeKey)
+	return err
+}
+
+func recordAgentEventSeq(tx *sql.Tx, kind, messageID, chatJID, actorJID string, occurredAt time.Time, dedupeKey string) (int64, error) {
 	if strings.TrimSpace(dedupeKey) == "" {
-		return fmt.Errorf("agent event dedupe key is required")
+		return 0, fmt.Errorf("agent event dedupe key is required")
 	}
-	if _, err := tx.Exec(
+	if occurredAt.IsZero() {
+		occurredAt = time.Now().UTC()
+	} else {
+		occurredAt = occurredAt.UTC()
+	}
+	res, err := tx.Exec(
 		`INSERT OR IGNORE INTO agent_events(event_kind, message_id, chat_jid, actor_jid, occurred_at, dedupe_key)
 		 VALUES (?, ?, ?, ?, ?, ?)`,
 		kind, messageID, chatJID, actorJID, occurredAt, dedupeKey,
-	); err != nil {
-		return err
+	)
+	if err != nil {
+		return 0, err
 	}
-	_, err := tx.Exec(
+	var seq int64
+	if affected, affErr := res.RowsAffected(); affErr == nil && affected > 0 {
+		if insertedID, idErr := res.LastInsertId(); idErr == nil && insertedID > 0 {
+			seq = insertedID
+		}
+	}
+	_, err = tx.Exec(
 		`DELETE FROM agent_events WHERE sequence <= (SELECT COALESCE(MAX(sequence), 0) - 50000 FROM agent_events)`,
 	)
-	return err
+	return seq, err
 }
 
 func ensureSQLiteColumn(db *sql.DB, table, column, definition string) error {
@@ -537,7 +568,9 @@ func (store *MessageStore) recordCallEvent(eventType string, meta types.BasicCal
 	}
 	timestamp := meta.Timestamp
 	if timestamp.IsZero() {
-		timestamp = time.Now()
+		timestamp = time.Now().UTC()
+	} else {
+		timestamp = timestamp.UTC()
 	}
 	_, err := store.db.Exec(
 		`INSERT INTO call_events
@@ -592,6 +625,8 @@ func (store *MessageStore) recordReceipt(receipt *events.Receipt) error {
 		return err
 	}
 	defer tx.Rollback()
+	receiptTime := receipt.Timestamp.UTC()
+	receiptSeqs := make(map[string]int64, len(receipt.MessageIDs))
 	for _, messageID := range receipt.MessageIDs {
 		_, err = tx.Exec(
 			`INSERT INTO message_receipts
@@ -599,35 +634,69 @@ func (store *MessageStore) recordReceipt(receipt *events.Receipt) error {
 			 VALUES (?, ?, ?, ?, ?)
 			 ON CONFLICT(message_id, chat_jid, receipt_type, message_sender)
 			 DO UPDATE SET receipt_timestamp = excluded.receipt_timestamp`,
-			string(messageID), receipt.Chat.String(), string(receipt.Type), receipt.Timestamp, receipt.MessageSender.String(),
+			string(messageID), receipt.Chat.String(), string(receipt.Type), receiptTime, receipt.MessageSender.String(),
 		)
 		if err != nil {
 			return err
 		}
 		key := fmt.Sprintf("receipt:%s:%s:%s:%s", receipt.Chat.String(), messageID, receipt.Type, receipt.MessageSender.String())
-		if err = recordAgentEvent(tx, "receipt", string(messageID), receipt.Chat.String(), receipt.MessageSender.String(), receipt.Timestamp, key); err != nil {
+		var seq int64
+		seq, err = recordAgentEventSeq(tx, "receipt", string(messageID), receipt.Chat.String(), receipt.MessageSender.String(), receiptTime, key)
+		if err != nil {
 			return err
 		}
+		receiptSeqs[string(messageID)] = seq
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	for _, messageID := range receipt.MessageIDs {
 		if strings.TrimSpace(string(messageID)) != "" {
-			store.publishAgentEvent("receipt", string(messageID), receipt.Chat.String(), receipt.MessageSender.String(), receipt.Timestamp)
+			store.publishAgentEventWithSeq("receipt", string(messageID), receipt.Chat.String(), receipt.MessageSender.String(), receipt.Timestamp, receiptSeqs[string(messageID)])
 		}
 	}
 	return nil
 }
 
 func (store *MessageStore) operationalSummary() map[string]interface{} {
-	var eventCount, receiptCount int
+	if store == nil || store.db == nil {
+		return map[string]interface{}{
+			"event_count":   0,
+			"receipt_count": 0,
+			"storage":       storeHealth.snapshot(),
+		}
+	}
+	var eventCount, receiptCount, chatCount, messageCount, identityCount int
+	var historyBatches, offlineSyncCompletedCount, addressBookSyncedCount int
 	_ = store.db.QueryRow(`SELECT COUNT(*) FROM bridge_events`).Scan(&eventCount)
 	_ = store.db.QueryRow(`SELECT COUNT(*) FROM message_receipts`).Scan(&receiptCount)
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM chats`).Scan(&chatCount)
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&messageCount)
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM contact_identities`).Scan(&identityCount)
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM bridge_events WHERE event_type = 'history_sync_received'`).Scan(&historyBatches)
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM bridge_events WHERE event_type = 'offline_sync_completed'`).Scan(&offlineSyncCompletedCount)
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM bridge_events WHERE event_type = 'address_book_synced'`).Scan(&addressBookSyncedCount)
+	offlineCompleted := offlineSyncCompletedCount > 0
+	addressBookSynced := addressBookSyncedCount > 0
+	syncStage := "synced"
+	if !offlineCompleted && chatCount == 0 && historyBatches == 0 {
+		syncStage = "syncing_history"
+	} else if !offlineCompleted {
+		syncStage = "streaming_history"
+	}
 	summary := map[string]interface{}{
 		"event_count":   eventCount,
 		"receipt_count": receiptCount,
 		"storage":       storeHealth.snapshot(),
+		"sync": map[string]interface{}{
+			"chats":                  chatCount,
+			"messages":               messageCount,
+			"identities":             identityCount,
+			"history_sync_batches":   historyBatches,
+			"offline_sync_completed": offlineCompleted,
+			"address_book_synced":    addressBookSynced,
+			"stage":                  syncStage,
+		},
 	}
 	var eventType, detail, occurredAt string
 	if err := store.db.QueryRow(
@@ -796,25 +865,36 @@ func migrateMessageClassificationForeignKey(db *sql.DB) error {
 // Close the database connection
 func (store *MessageStore) Close() error {
 	if store != nil && store.db != nil {
+		_, _ = store.db.Exec(`PRAGMA optimize`)
 		_, _ = store.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 		return store.db.Close()
 	}
 	return nil
 }
 
-// Store a chat in the database
-func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
-	_, err := store.db.Exec(
+func storeChatTx(exec sqlExecutor, jid, name string, lastMessageTime time.Time) error {
+	lastUTC := lastMessageTime.UTC()
+	_, err := exec.Exec(
 		`INSERT INTO chats (jid, name, last_message_time) VALUES (?, ?, ?)
 		 ON CONFLICT(jid) DO UPDATE SET
 		 name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE chats.name END,
-		 last_message_time = MAX(chats.last_message_time, excluded.last_message_time)`,
-		jid, name, lastMessageTime,
+		 last_message_time = CASE
+			WHEN COALESCE(julianday(excluded.last_message_time), julianday(substr(excluded.last_message_time, 1, 19)), 0)
+			  >= COALESCE(julianday(chats.last_message_time), julianday(substr(chats.last_message_time, 1, 19)), 0)
+			THEN excluded.last_message_time
+			ELSE chats.last_message_time
+		 END`,
+		jid, name, lastUTC,
 	)
 	if err == nil && jid != "" && !strings.HasSuffix(jid, "@g.us") && !strings.HasSuffix(jid, "@broadcast") && !strings.HasSuffix(jid, "@newsletter") {
-		_ = store.upsertContactIdentity(jid, jid, classifyIdentityKind(jid), name)
+		_ = upsertContactIdentity(exec, jid, jid, classifyIdentityKind(jid), name)
 	}
 	return err
+}
+
+// Store a chat in the database
+func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
+	return storeChatTx(store.db, jid, name, lastMessageTime)
 }
 
 // Store a message in the database
@@ -834,9 +914,10 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		return err
 	}
 	defer tx.Rollback()
-	if err := storeMessageTx(tx, id, chatJID, sender, content, timestamp, isFromMe,
+	seq, err := storeMessageTxSeq(tx, id, chatJID, sender, content, timestamp, isFromMe,
 		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-		semantics, emitAgentEvent); err != nil {
+		semantics, emitAgentEvent)
+	if err != nil {
 		return err
 	}
 	if isFromMe && strings.TrimSpace(id) != "" {
@@ -853,7 +934,7 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 		return err
 	}
 	if emitAgentEvent {
-		store.publishAgentEvent("message", id, chatJID, sender, timestamp)
+		store.publishAgentEventWithSeq("message", id, chatJID, sender, timestamp, seq)
 	}
 	return nil
 }
@@ -861,6 +942,20 @@ func (store *MessageStore) StoreMessage(id, chatJID, sender, content string, tim
 func storeMessageTx(tx *sql.Tx, id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
 	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
 	semantics MessageSemantics, emitAgentEvent bool) error {
+	_, err := storeMessageTxSeq(tx, id, chatJID, sender, content, timestamp, isFromMe,
+		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
+		semantics, emitAgentEvent)
+	return err
+}
+
+func storeMessageTxSeq(tx *sql.Tx, id, chatJID, sender, content string, timestamp time.Time, isFromMe bool,
+	mediaType, filename, url string, mediaKey, fileSHA256, fileEncSHA256 []byte, fileLength uint64,
+	semantics MessageSemantics, emitAgentEvent bool) (int64, error) {
+	if timestamp.IsZero() {
+		timestamp = time.Now().UTC()
+	} else {
+		timestamp = timestamp.UTC()
+	}
 	_, err := tx.Exec(
 		`INSERT INTO messages
 		(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length,
@@ -888,15 +983,13 @@ func storeMessageTx(tx *sql.Tx, id, chatJID, sender, content string, timestamp t
 		semantics.Kind, semantics.PayloadJSON, semantics.QuotedMessageID, semantics.QuotedSenderJID, semantics.IsForwarded, semantics.ForwardingScore,
 	)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if emitAgentEvent {
 		key := fmt.Sprintf("message:%s:%s", chatJID, id)
-		if err := recordAgentEvent(tx, "message", id, chatJID, sender, timestamp, key); err != nil {
-			return err
-		}
+		return recordAgentEventSeq(tx, "message", id, chatJID, sender, timestamp, key)
 	}
-	return nil
+	return 0, nil
 }
 
 func (store *MessageStore) finishSentBridgeMessage(
@@ -920,16 +1013,13 @@ func (store *MessageStore) finishSentBridgeMessage(
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(
-		`INSERT INTO chats(jid, name, last_message_time) VALUES (?, '', ?)
-		 ON CONFLICT(jid) DO UPDATE SET last_message_time = MAX(chats.last_message_time, excluded.last_message_time)`,
-		chatJID, sentAt,
-	); err != nil {
+	if err = storeChatTx(tx, chatJID, "", sentAt); err != nil {
 		return err
 	}
-	if err = storeMessageTx(tx, messageID, chatJID, sender, content, sentAt, true,
+	sentSeq, err := storeMessageTxSeq(tx, messageID, chatJID, sender, content, sentAt, true,
 		mediaType, filename, url, mediaKey, fileSHA256, fileEncSHA256, fileLength,
-		semantics, true); err != nil {
+		semantics, true)
+	if err != nil {
 		return err
 	}
 	result, err := tx.Exec(
@@ -950,7 +1040,7 @@ func (store *MessageStore) finishSentBridgeMessage(
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	store.publishAgentEvent("message", messageID, chatJID, sender, sentAt)
+	store.publishAgentEventWithSeq("message", messageID, chatJID, sender, sentAt, sentSeq)
 	return nil
 }
 
@@ -961,7 +1051,9 @@ func (store *MessageStore) finishEditedBridgeMessage(
 		return errors.New("edited message persistence requires message ID, chat JID, and content")
 	}
 	if editedAt.IsZero() {
-		editedAt = time.Now()
+		editedAt = time.Now().UTC()
+	} else {
+		editedAt = editedAt.UTC()
 	}
 	tx, err := store.db.Begin()
 	if err != nil {
@@ -995,7 +1087,8 @@ func (store *MessageStore) finishEditedBridgeMessage(
 		return err
 	}
 	dedupeKey := fmt.Sprintf("mutation:edit:%s:%s:%s:%s", chatJID, messageID, actorJID, sourceMessageID)
-	if err = recordAgentEvent(tx, "edit", messageID, chatJID, actorJID, editedAt, dedupeKey); err != nil {
+	editSeq, err := recordAgentEventSeq(tx, "edit", messageID, chatJID, actorJID, editedAt, dedupeKey)
+	if err != nil {
 		return err
 	}
 	result, err = tx.Exec(
@@ -1016,7 +1109,7 @@ func (store *MessageStore) finishEditedBridgeMessage(
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	store.publishAgentEvent("edit", messageID, chatJID, actorJID, editedAt)
+	store.publishAgentEventWithSeq("edit", messageID, chatJID, actorJID, editedAt, editSeq)
 	return nil
 }
 
@@ -1027,7 +1120,9 @@ func (store *MessageStore) finishReactionBridgeMessage(
 		return errors.New("reaction persistence requires target, chat, and source message IDs")
 	}
 	if occurredAt.IsZero() {
-		occurredAt = time.Now()
+		occurredAt = time.Now().UTC()
+	} else {
+		occurredAt = occurredAt.UTC()
 	}
 	tx, err := store.db.Begin()
 	if err != nil {
@@ -1070,7 +1165,8 @@ func (store *MessageStore) finishReactionBridgeMessage(
 		return err
 	}
 	dedupeKey := fmt.Sprintf("mutation:reaction:%s:%s:%s:%s", chatJID, targetMessageID, actorJID, sourceMessageID)
-	if err = recordAgentEvent(tx, "reaction", targetMessageID, chatJID, actorJID, occurredAt, dedupeKey); err != nil {
+	reactSeq, err := recordAgentEventSeq(tx, "reaction", targetMessageID, chatJID, actorJID, occurredAt, dedupeKey)
+	if err != nil {
 		return err
 	}
 	resultMessage := "Reaction removed"
@@ -1095,7 +1191,7 @@ func (store *MessageStore) finishReactionBridgeMessage(
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	store.publishAgentEvent("reaction", targetMessageID, chatJID, actorJID, occurredAt)
+	store.publishAgentEventWithSeq("reaction", targetMessageID, chatJID, actorJID, occurredAt, reactSeq)
 	return nil
 }
 
@@ -1106,7 +1202,9 @@ func (store *MessageStore) finishRevokedBridgeMessage(
 		return errors.New("revocation persistence requires target, chat, and source message IDs")
 	}
 	if occurredAt.IsZero() {
-		occurredAt = time.Now()
+		occurredAt = time.Now().UTC()
+	} else {
+		occurredAt = occurredAt.UTC()
 	}
 	tx, err := store.db.Begin()
 	if err != nil {
@@ -1137,7 +1235,8 @@ func (store *MessageStore) finishRevokedBridgeMessage(
 		return err
 	}
 	dedupeKey := fmt.Sprintf("mutation:revoke:%s:%s:%s:%s", chatJID, targetMessageID, actorJID, sourceMessageID)
-	if err = recordAgentEvent(tx, "revoke", targetMessageID, chatJID, actorJID, occurredAt, dedupeKey); err != nil {
+	revokeSeq, err := recordAgentEventSeq(tx, "revoke", targetMessageID, chatJID, actorJID, occurredAt, dedupeKey)
+	if err != nil {
 		return err
 	}
 	result, err = tx.Exec(
@@ -1158,7 +1257,7 @@ func (store *MessageStore) finishRevokedBridgeMessage(
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	store.publishAgentEvent("revoke", targetMessageID, chatJID, actorJID, occurredAt)
+	store.publishAgentEventWithSeq("revoke", targetMessageID, chatJID, actorJID, occurredAt, revokeSeq)
 	return nil
 }
 
@@ -1213,6 +1312,7 @@ func (store *MessageStore) applyMessageMutation(msg *events.Message) (bool, erro
 			}
 		}
 	}
+	mutationTime := msg.Info.Timestamp.UTC()
 	tx, err := store.db.Begin()
 	if err != nil {
 		return true, err
@@ -1222,12 +1322,12 @@ func (store *MessageStore) applyMessageMutation(msg *events.Message) (bool, erro
 	case "edit":
 		_, err = tx.Exec(
 			`UPDATE messages SET content = ?, edited_at = ? WHERE id = ? AND chat_jid = ?`,
-			value, msg.Info.Timestamp, targetID, chatJID,
+			value, mutationTime, targetID, chatJID,
 		)
 	case "revoke":
 		_, err = tx.Exec(
 			`UPDATE messages SET deleted_at = ? WHERE id = ? AND chat_jid = ?`,
-			msg.Info.Timestamp, targetID, chatJID,
+			mutationTime, targetID, chatJID,
 		)
 	case "reaction":
 		if value == "" {
@@ -1241,7 +1341,7 @@ func (store *MessageStore) applyMessageMutation(msg *events.Message) (bool, erro
 				 VALUES (?, ?, ?, ?, ?)
 				 ON CONFLICT(target_message_id, chat_jid, actor_jid)
 				 DO UPDATE SET emoji = excluded.emoji, updated_at = excluded.updated_at`,
-				targetID, chatJID, actorJID, value, msg.Info.Timestamp,
+				targetID, chatJID, actorJID, value, mutationTime,
 			)
 		}
 	}
@@ -1252,19 +1352,20 @@ func (store *MessageStore) applyMessageMutation(msg *events.Message) (bool, erro
 		`INSERT OR IGNORE INTO message_events
 		 (event_kind, target_message_id, chat_jid, actor_jid, value, source_message_id, occurred_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		kind, targetID, chatJID, actorJID, value, string(msg.Info.ID), msg.Info.Timestamp,
+		kind, targetID, chatJID, actorJID, value, string(msg.Info.ID), mutationTime,
 	)
 	if err != nil {
 		return true, err
 	}
 	dedupeKey := fmt.Sprintf("mutation:%s:%s:%s:%s:%s", kind, chatJID, targetID, actorJID, msg.Info.ID)
-	if err = recordAgentEvent(tx, kind, targetID, chatJID, actorJID, msg.Info.Timestamp, dedupeKey); err != nil {
+	mutSeq, err := recordAgentEventSeq(tx, kind, targetID, chatJID, actorJID, mutationTime, dedupeKey)
+	if err != nil {
 		return true, err
 	}
 	if err = tx.Commit(); err != nil {
 		return true, err
 	}
-	store.publishAgentEvent(kind, targetID, chatJID, actorJID, msg.Info.Timestamp)
+	store.publishAgentEventWithSeq(kind, targetID, chatJID, actorJID, msg.Info.Timestamp, mutSeq)
 	return true, nil
 }
 
@@ -2065,7 +2166,10 @@ func parseOutboundRecipientJID(recipient string) (types.JID, error) {
 		if err != nil {
 			return types.EmptyJID, fmt.Errorf("error parsing JID: %w", err)
 		}
-		return parsed, nil
+		if parsed.User == "" || parsed.Server == "" {
+			return types.EmptyJID, errors.New("invalid JID")
+		}
+		return parsed.ToNonAD(), nil
 	}
 	normalized, err := normalizePairingPhone(trimmed)
 	if err != nil {
@@ -2618,19 +2722,90 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	return true, mediaType, filename, absPath, nil
 }
 
+func isWindowsReservedDeviceName(stem string) bool {
+	switch strings.ToUpper(strings.TrimRight(stem, ". ")) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
+}
+
+func boundedMediaExtension(ext string) string {
+	if len(ext) <= 24 {
+		return ext
+	}
+	return ext[:24]
+}
+
+func truncateUTF8Filename(name string, maxBytes int) string {
+	if len(name) <= maxBytes {
+		return name
+	}
+	ext := boundedMediaExtension(filepath.Ext(name))
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	budget := maxBytes - len(ext)
+	if budget < 1 {
+		budget = maxBytes
+		ext = ""
+	}
+	var out strings.Builder
+	for _, r := range stem {
+		runeLen := utf8.RuneLen(r)
+		if runeLen <= 0 {
+			runeLen = 1
+		}
+		if out.Len()+runeLen > budget {
+			break
+		}
+		out.WriteRune(r)
+	}
+	trimmed := strings.TrimRight(out.String(), ". ")
+	if trimmed == "" {
+		return ""
+	}
+	return trimmed + ext
+}
+
 func safeMediaFilename(filename, messageID, mediaType string) string {
-	name := filepath.Base(strings.TrimSpace(filename))
-	if name == "" || name == "." || name == string(filepath.Separator) {
+	trimmed := strings.TrimSpace(filename)
+	trimmed = strings.ReplaceAll(trimmed, "\\", "/")
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	var sanitized strings.Builder
+	for _, r := range trimmed {
+		switch {
+		case r < 0x20 || r == 0x7f:
+			continue
+		case strings.ContainsRune(`<>:"/\|?*`, r):
+			sanitized.WriteByte('_')
+		default:
+			sanitized.WriteRune(r)
+		}
+	}
+	name := strings.TrimRight(strings.TrimSpace(sanitized.String()), ". ")
+	name = truncateUTF8Filename(name, 180)
+	if name == "" || name == "." || name == ".." {
 		extension := map[string]string{"image": ".jpg", "video": ".mp4", "audio": ".ogg"}[mediaType]
 		sum := sha256.Sum256([]byte(messageID))
 		return fmt.Sprintf("media-%x%s", sum[:8], extension)
+	}
+	stem := name
+	if dotIdx := strings.IndexByte(name, '.'); dotIdx >= 0 {
+		stem = name[:dotIdx]
+	}
+	if isWindowsReservedDeviceName(stem) {
+		name = "_" + name
 	}
 	return name
 }
 
 func messageScopedMediaFilename(filename, messageID, mediaType string) string {
 	name := safeMediaFilename(filename, messageID, mediaType)
-	extension := filepath.Ext(name)
+	extension := boundedMediaExtension(filepath.Ext(name))
 	sum := sha256.Sum256([]byte(messageID))
 	return fmt.Sprintf("media-%x%s", sum[:8], extension)
 }
@@ -2677,14 +2852,51 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		connected := false
+		loggedIn := false
+		if client != nil {
+			connected = client.IsConnected()
+			loggedIn = client.IsLoggedIn()
+		}
+		storeID := ""
+		var opsSummary interface{} = map[string]interface{}{}
+		var protoHealth interface{} = map[string]interface{}{}
+		if messageStore != nil {
+			storeID = bridgeStoreFingerprint(messageStore.storeDir)
+			opsSummary = messageStore.operationalSummary()
+			protoHealth = whatsmeowProtocolHealth(messageStore)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]interface{}{
-			"success":     true,
-			"connected":   client.IsConnected(),
-			"logged_in":   client.IsLoggedIn(),
-			"uds_enabled": udsListener != nil,
-			"operations":  messageStore.operationalSummary(),
-			"protocol":    whatsmeowProtocolHealth(messageStore),
+			"success":        true,
+			"bridge":         "bob-whatsapp-mcp",
+			"bridge_version": bridgeVersion,
+			"store_id":       storeID,
+			"connected":      connected,
+			"logged_in":      loggedIn,
+			"uds_enabled":    udsListener != nil,
+			"operations":     opsSummary,
+			"protocol":       protoHealth,
+		})
+	})
+
+	// Token-authenticated identity check for multi-profile/side-by-side bridge isolation.
+	mux.HandleFunc("/api/bridge-identity", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		storeID := ""
+		if messageStore != nil {
+			storeID = bridgeStoreFingerprint(messageStore.storeDir)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"success":        true,
+			"bridge":         "bob-whatsapp-mcp",
+			"bridge_version": bridgeVersion,
+			"store_id":       storeID,
+			"uds_enabled":    udsListener != nil,
 		})
 	})
 
@@ -2893,12 +3105,7 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			return
 		}
 
-		var targetJID types.JID
-		if strings.Contains(req.Recipient, "@") {
-			targetJID, err = types.ParseJID(req.Recipient)
-		} else {
-			targetJID = types.JID{User: req.Recipient, Server: "s.whatsapp.net"}
-		}
+		targetJID, err := parseOutboundRecipientJID(req.Recipient)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("Invalid JID: %v", err), http.StatusBadRequest)
 			return
@@ -2962,13 +3169,7 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		var recipientJID types.JID
-		var err error
-		if strings.Contains(req.Recipient, "@") {
-			recipientJID, err = types.ParseJID(req.Recipient)
-		} else {
-			recipientJID = types.JID{User: req.Recipient, Server: types.DefaultUserServer}
-		}
+		recipientJID, err := parseOutboundRecipientJID(req.Recipient)
 		if err != nil || recipientJID.IsEmpty() || recipientJID.User == "" || recipientJID.Server == "" {
 			http.Error(w, "Invalid recipient JID", http.StatusBadRequest)
 			return
@@ -4385,6 +4586,13 @@ func runBridge() int {
 	defer messageStore.Close()
 
 	fatalExit := make(chan string, 1)
+	var offlineSyncOnce sync.Once
+	offlineSyncDone := make(chan struct{})
+	signalOfflineSyncDone := func() {
+		offlineSyncOnce.Do(func() {
+			close(offlineSyncDone)
+		})
+	}
 
 	// Setup event handling for messages and history sync
 	client.AddEventHandler(func(evt interface{}) {
@@ -4426,7 +4634,15 @@ func runBridge() int {
 				}
 			}
 			// Process history sync events
+			convCount := 0
+			if v.Data != nil {
+				convCount = len(v.Data.Conversations)
+			}
+			_ = messageStore.recordBridgeEvent("history_sync_received", fmt.Sprintf("conversations=%d", convCount))
 			handleHistorySync(client, messageStore, v, logger)
+			if convCount > 0 {
+				messageStore.publishAgentEvent("sync", "", "", "", time.Now().UTC())
+			}
 
 		case *events.Connected:
 			logger.Infof("Connected to WhatsApp")
@@ -4488,8 +4704,10 @@ func runBridge() int {
 			_ = messageStore.recordBridgeEvent("offline_sync_completed", fmt.Sprintf("count=%d", v.Count))
 			gapFillOnce.Do(func() {
 				go func() {
+					defer signalOfflineSyncDone()
 					syncAddressBookContacts(client, messageStore, logger)
 					resolveUnnamedChats(client, messageStore, logger)
+					messageStore.publishAgentEvent("sync", "", "", "", time.Now().UTC())
 					requestGapFill(client, messageStore, logger, gapFillMaxRequests)
 				}()
 			})
@@ -4576,6 +4794,22 @@ func runBridge() int {
 		return 1
 	}
 	if cfg.pairOnly {
+		if cfg.pairSyncWait > 0 {
+			fmt.Printf("WhatsApp linked! Waiting up to %s for initial contacts & recent history sync...\n", cfg.pairSyncWait)
+			pairExitChan := make(chan os.Signal, 1)
+			signal.Notify(pairExitChan, os.Interrupt, syscall.SIGTERM)
+			select {
+			case <-offlineSyncDone:
+			case <-time.After(cfg.pairSyncWait):
+			case <-pairExitChan:
+			}
+			signal.Stop(pairExitChan)
+			var syncedChats, syncedMsgs, syncedContacts int
+			_ = messageStore.db.QueryRow(`SELECT COUNT(*) FROM chats`).Scan(&syncedChats)
+			_ = messageStore.db.QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&syncedMsgs)
+			_ = messageStore.db.QueryRow(`SELECT COUNT(*) FROM contact_identities`).Scan(&syncedContacts)
+			fmt.Printf("Initial local snapshot ready (%d chats, %d messages, %d contacts).\n", syncedChats, syncedMsgs, syncedContacts)
+		}
 		fmt.Println("Pairing verified. The supervised bridge can now be started.")
 		client.Disconnect()
 		return 0
@@ -4622,11 +4856,14 @@ func runBridge() int {
 }
 
 func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) error {
+	enableUTF8VirtualConsole()
 	normalizedPhone, phoneErr := normalizePairingPhone(phone)
 	if phoneErr != nil {
 		return phoneErr
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, cancel := context.WithTimeout(sigCtx, 3*time.Minute)
 	defer cancel()
 	fmt.Println("Connecting to WhatsApp Web for device pairing (timeout: 3m)...")
 	updates, err := client.GetQRChannel(ctx)
@@ -4727,39 +4964,11 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// This is a group chat
 		logger.Infof("Resolving group metadata")
 
-		// Use conversation data if provided (from history sync)
-		if conversation != nil {
-			// Extract name from conversation if available
-			// This uses type assertions to handle different possible types
-			var displayName, convName *string
-			// Try to extract the fields we care about regardless of the exact type
-			v := reflect.ValueOf(conversation)
-			if v.Kind() == reflect.Ptr && !v.IsNil() {
-				v = v.Elem()
-
-				// Try to find DisplayName field
-				if displayNameField := v.FieldByName("DisplayName"); displayNameField.IsValid() && displayNameField.Kind() == reflect.Ptr && !displayNameField.IsNil() {
-					dn := displayNameField.Elem().String()
-					displayName = &dn
-				}
-
-				// Try to find Name field
-				if nameField := v.FieldByName("Name"); nameField.IsValid() && nameField.Kind() == reflect.Ptr && !nameField.IsNil() {
-					n := nameField.Elem().String()
-					convName = &n
-				}
-			}
-
-			// Use the name we found
-			if displayName != nil && *displayName != "" {
-				name = *displayName
-			} else if convName != nil && *convName != "" {
-				name = *convName
-			}
+		if name == "" && conversation != nil {
+			name = extractConversationDisplayName(conversation)
 		}
-
-		// If we didn't get a name, try group info
 		if name == "" {
+			// If we didn't get a name, try group info
 			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
@@ -4778,6 +4987,8 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			name = resolved
 		} else if existingName != "" {
 			name = existingName
+		} else if convName := extractConversationDisplayName(conversation); convName != "" {
+			name = convName
 		} else if sender != "" {
 			// Fallback to sender
 			name = sender
@@ -4815,25 +5026,42 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 		// Get appropriate chat name by passing the history sync conversation directly
 		name := GetChatName(client, messageStore, jid, chatJID, conversation, "", logger)
 
-		// Process messages
+		// Process messages inside one SQLite transaction per conversation so large initial syncs commit cleanly.
 		messages := conversation.Messages
 		if len(messages) > 0 {
-			// Update chat with latest message timestamp
-			latestMsg := messages[0]
-			if latestMsg == nil || latestMsg.Message == nil {
+			latestTimestamp := time.Time{}
+			if lastTS := conversation.GetLastMsgTimestamp(); lastTS != 0 {
+				latestTimestamp = time.Unix(int64(lastTS), 0).UTC()
+			}
+			for _, candidate := range messages {
+				if candidate == nil || candidate.Message == nil {
+					continue
+				}
+				if ts := candidate.Message.GetMessageTimestamp(); ts != 0 {
+					candTime := time.Unix(int64(ts), 0).UTC()
+					if latestTimestamp.IsZero() || candTime.After(latestTimestamp) {
+						latestTimestamp = candTime
+					}
+				}
+			}
+			if latestTimestamp.IsZero() {
+				latestTimestamp = time.Now().UTC()
+			}
+
+			convTx, txErr := messageStore.db.Begin()
+			if txErr != nil {
+				logger.Warnf("Failed to open history transaction: %v", txErr)
+				storeHealth.failed(messageStore, txErr)
+				continue
+			}
+			if chatErr := storeChatTx(convTx, chatJID, name, latestTimestamp); chatErr != nil {
+				_ = convTx.Rollback()
+				logger.Warnf("Failed to store history chat: %v", chatErr)
+				storeHealth.failed(messageStore, chatErr)
 				continue
 			}
 
-			// Get timestamp from message info
-			timestamp := time.Time{}
-			if ts := latestMsg.Message.GetMessageTimestamp(); ts != 0 {
-				timestamp = time.Unix(int64(ts), 0)
-			} else {
-				timestamp = time.Now()
-			}
-
-			messageStore.StoreChat(chatJID, name, timestamp)
-
+			convSynced := 0
 			// Store messages
 			for _, msg := range messages {
 				if msg == nil || msg.Message == nil {
@@ -4865,16 +5093,39 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					continue
 				}
 
-				// Determine sender
+				// Determine normalized sender (resolving LID / AD device suffixes on group participants)
 				var sender string
 				isFromMe := false
 				if msg.Message.Key != nil {
 					if msg.Message.Key.FromMe != nil {
 						isFromMe = *msg.Message.Key.FromMe
 					}
-					if !isFromMe && msg.Message.Key.Participant != nil && *msg.Message.Key.Participant != "" {
-						sender = *msg.Message.Key.Participant
-					} else if isFromMe {
+					if !isFromMe && msg.Message.Key.Participant != nil && strings.TrimSpace(*msg.Message.Key.Participant) != "" {
+						rawPart := strings.TrimSpace(*msg.Message.Key.Participant)
+						sender = rawPart
+						var canonicalPartJID types.JID
+						if parsedPart, parseErr := types.ParseJID(rawPart); parseErr == nil && !parsedPart.IsEmpty() {
+							canonicalPartJID = canonicalUserJID(context.Background(), client, parsedPart, types.EmptyJID)
+							canonicalPartJID = types.NewJID(canonicalPartJID.User, canonicalPartJID.Server)
+							if canonicalPartJID.User != "" {
+								sender = canonicalPartJID.User
+							}
+						} else if colon := strings.IndexByte(rawPart, ':'); colon > 0 {
+							sender = rawPart[:colon]
+						}
+						if pushName := strings.TrimSpace(msg.Message.GetPushName()); pushName != "" {
+							canonStr := normalizeNonADJIDString(canonicalPartJID)
+							if canonStr == "" && sender != "" && !strings.Contains(sender, "@") {
+								canonStr = sender + "@" + types.DefaultUserServer
+							}
+							if canonStr != "" {
+								_ = upsertContactIdentity(convTx, canonStr, canonStr, classifyIdentityKind(canonStr), pushName)
+								if rawPart != "" && rawPart != canonStr {
+									_ = upsertContactIdentity(convTx, canonStr, rawPart, classifyIdentityKind(rawPart), pushName)
+								}
+							}
+						}
+					} else if isFromMe && client != nil && client.Store != nil && client.Store.ID != nil {
 						sender = client.Store.ID.User
 					} else {
 						sender = jid.User
@@ -4892,12 +5143,13 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 				// Get message timestamp
 				timestamp := time.Time{}
 				if ts := msg.Message.GetMessageTimestamp(); ts != 0 {
-					timestamp = time.Unix(int64(ts), 0)
+					timestamp = time.Unix(int64(ts), 0).UTC()
 				} else {
-					timestamp = time.Now()
+					timestamp = time.Now().UTC()
 				}
 
-				err = messageStore.StoreMessage(
+				err = storeMessageTx(
+					convTx,
 					msgID,
 					chatJID,
 					sender,
@@ -4918,8 +5170,15 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					logger.Warnf("Failed to store history message: %v", err)
 					storeHealth.failed(messageStore, err)
 				} else {
-					syncedCount++
+					convSynced++
 				}
+			}
+			if commitErr := convTx.Commit(); commitErr != nil {
+				_ = convTx.Rollback()
+				logger.Warnf("Failed to commit history conversation batch: %v", commitErr)
+				storeHealth.failed(messageStore, commitErr)
+			} else {
+				syncedCount += convSynced
 			}
 		}
 	}

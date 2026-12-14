@@ -11,13 +11,15 @@ Welcome to the documentation for **BOB WhatsApp MCP** (`div197/BOB-WhatsApp-MCP`
 5. [WhatsApp Capability Matrix](WHATSAPP_USER_CAPABILITY_MATRIX.md) — 120 atomic real-user actions mapped transparently to current capability boundaries
 6. [Conversation Context Retrieval](CONTEXT_RETRIEVAL.md) — progressive recent, targeted-history, memory, and whole-history retrieval
 7. [Security Policy](../SECURITY.md) — threat model, draft/confirmation gates, HMAC audit chain, and vulnerability reporting
+8. [Resilience & Murphy Hardening](RESILIENCE.md) — progressive cross-platform hardening timeline, fail-closed policy recovery, tar-slip/filename guards, and chaos test reproduction
+9. [Contributor & Cross-Computer Agent Handoff](../AGENTS.md) — engineering invariants, live-store isolation, current `0.1.x` state, and documentation sync contract (mirrored for Claude Code in [CLAUDE.md](../CLAUDE.md))
 
 ## Multi-Agent Orchestration & Optional Memory
 
-8. [Universal Orchestration](ORCHESTRATION.md) — vendor-neutral worker loop, leases, approvals, and connector boundaries
-9. [First Conversation Agent](FIRST_AGENT.md) — day-zero registration, activation, claim, approval, and shutdown
-10. [Persistent Worker](PERSISTENT_WORKER.md) — adapter protocol and restart-safe loop
-11. [Orchestration Runbook](ORCHESTRATION_RUNBOOK.md) — recovery for crashes, escalations, dead letters, and expired approvals
-12. [Connector Onboarding](CONNECTORS.md) — adding external MCP/API capabilities without modifying WhatsApp core
-13. [Smriti SWOT](SMRITI_SWOT.md) & [Smriti Promotion Matrix](SMRITI_PROMOTION_MATRIX.md) — optional memory provider lifecycle and revalidation contract
-14. [Agent Master Prompt](AGENT_MASTER_PROMPT.md) — universal operating contract for AI agents
+10. [Universal Orchestration](ORCHESTRATION.md) — vendor-neutral worker loop, leases, approvals, and connector boundaries
+11. [First Conversation Agent](FIRST_AGENT.md) — day-zero registration, activation, claim, approval, and shutdown
+12. [Persistent Worker](PERSISTENT_WORKER.md) — adapter protocol and restart-safe loop
+13. [Orchestration Runbook](ORCHESTRATION_RUNBOOK.md) — recovery for crashes, escalations, dead letters, and expired approvals
+14. [Connector Onboarding](CONNECTORS.md) — adding external MCP/API capabilities without modifying WhatsApp core
+15. [Smriti SWOT](SMRITI_SWOT.md) & [Smriti Promotion Matrix](SMRITI_PROMOTION_MATRIX.md) — optional memory provider lifecycle and revalidation contract
+16. [Agent Master Prompt](AGENT_MASTER_PROMPT.md) — universal operating contract for AI agents

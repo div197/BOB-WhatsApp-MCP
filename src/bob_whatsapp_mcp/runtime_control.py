@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import secrets
 import sqlite3
+import sys
 from typing import Any, Literal
 import uuid
 
 from bob_whatsapp_mcp.paths import (
+    connect_sqlite,
     create_private_secret_file,
     default_state_dir,
     ensure_private_dir,
@@ -60,6 +62,33 @@ def resolve_runtime_api_base_url(state_dir: Path, configured_url: str) -> str:
     return configured_url.rstrip("/")
 
 
+def _parse_non_negative_int(value: Any, fallback: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return max(0, fallback)
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return max(0, fallback)
+    return max(0, parsed)
+
+
+def _fail_closed_profile(defaults: OwnerProfile, state_dir: Path, *, warning: str) -> OwnerProfile:
+    print(f"[bob-whatsapp] WARNING: {warning}; enforcing fail-closed policy.", file=sys.stderr)
+    return OwnerProfile(
+        profile_id=defaults.profile_id,
+        owner_name=defaults.owner_name,
+        messages_db=defaults.messages_db,
+        bridge_api_base_url=resolve_runtime_api_base_url(state_dir, defaults.bridge_api_base_url),
+        capabilities={"read": False, "write": False, "destructive": False},
+        toolset=defaults.toolset,
+        require_confirmation=True,
+        require_approved_draft_for_messages=True,
+        allowed_recipients=(),
+        blocked_recipients=(),
+        quiet_hours=None,
+        max_external_mutations_per_day=defaults.max_external_mutations_per_day,
+        min_seconds_between_external_sends=defaults.min_seconds_between_external_sends,
+    )
 @dataclass(frozen=True)
 class OwnerProfile:
     profile_id: str
@@ -100,7 +129,7 @@ class OwnerProfile:
             bridge_api_base_url=api_base_url,
             capabilities={"read": True, "write": True, "destructive": False},
             toolset=toolset,
-            min_seconds_between_external_sends=max(0, int(raw_interval)),
+            min_seconds_between_external_sends=_parse_non_negative_int(raw_interval, 0),
         )
 
 
@@ -122,33 +151,83 @@ class RuntimeControl:
         )
         profile_path = Path(profile_override).expanduser() if profile_override else (state_dir / "profile.json")
         if profile_path.exists():
-            raw = json.loads(profile_path.read_text(encoding="utf-8"))
             defaults = OwnerProfile.defaults()
+            try:
+                raw = json.loads(profile_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                return cls(_fail_closed_profile(defaults, state_dir, warning=f"corrupt profile.json ({exc})"), state_dir)
+            if not isinstance(raw, dict):
+                return cls(_fail_closed_profile(defaults, state_dir, warning="profile.json must decode to a JSON object"), state_dir)
+
+            raw_caps = raw.get("capabilities", {})
+            if raw_caps is None:
+                raw_caps = {}
+            if not isinstance(raw_caps, dict):
+                return cls(_fail_closed_profile(defaults, state_dir, warning="invalid capabilities block in profile.json"), state_dir)
+
+            raw_allowed = raw.get("allowed_recipients", [])
+            if raw_allowed is None:
+                raw_allowed = []
+            raw_blocked = raw.get("blocked_recipients", [])
+            if raw_blocked is None:
+                raw_blocked = []
+            if not isinstance(raw_allowed, (list, tuple)) or not isinstance(raw_blocked, (list, tuple)):
+                return cls(_fail_closed_profile(defaults, state_dir, warning="invalid recipient list in profile.json"), state_dir)
+
+            raw_quiet = raw.get("quiet_hours")
+            quiet_hours: tuple[str, str] | None = None
+            if raw_quiet is not None:
+                if (
+                    not isinstance(raw_quiet, (list, tuple))
+                    or len(raw_quiet) != 2
+                    or not all(isinstance(part, str) for part in raw_quiet)
+                ):
+                    return cls(_fail_closed_profile(defaults, state_dir, warning="invalid quiet_hours in profile.json"), state_dir)
+                try:
+                    time.fromisoformat(raw_quiet[0])
+                    time.fromisoformat(raw_quiet[1])
+                except ValueError:
+                    return cls(_fail_closed_profile(defaults, state_dir, warning="invalid quiet_hours timestamp in profile.json"), state_dir)
+                quiet_hours = (raw_quiet[0], raw_quiet[1])
+
+            raw_max_mutations = raw.get("max_external_mutations_per_day", 50)
+            if raw_max_mutations is None:
+                max_mutations = 50
+            elif isinstance(raw_max_mutations, bool):
+                return cls(_fail_closed_profile(defaults, state_dir, warning="invalid max_external_mutations_per_day in profile.json"), state_dir)
+            else:
+                try:
+                    max_mutations = max(0, int(raw_max_mutations))
+                except (TypeError, ValueError):
+                    return cls(_fail_closed_profile(defaults, state_dir, warning="invalid max_external_mutations_per_day in profile.json"), state_dir)
+
             raw_messages_db = (
                 os.environ.get("BOB_WHATSAPP_MESSAGES_DB", "").strip()
                 or os.environ.get("WHATSAPP_MESSAGES_DB", "").strip()
-                or str(raw.get("messages_db", defaults.messages_db))
+                or str(raw.get("messages_db") or defaults.messages_db)
             )
-            configured_url = str(raw.get("bridge_api_base_url", defaults.bridge_api_base_url))
+            configured_url = str(raw.get("bridge_api_base_url") or defaults.bridge_api_base_url)
+            raw_req_conf = raw.get("require_confirmation", True)
+            raw_req_draft = raw.get("require_approved_draft_for_messages", True)
+            min_interval = _parse_non_negative_int(
+                os.environ.get("BOB_WHATSAPP_MIN_SEND_INTERVAL") or raw.get("min_seconds_between_external_sends", 0),
+                0,
+            )
+            capabilities = {**defaults.capabilities, **{str(k): bool(v) for k, v in raw_caps.items() if isinstance(k, str)}}
             profile = OwnerProfile(
-                profile_id=str(raw.get("profile_id", defaults.profile_id)),
-                owner_name=str(raw.get("owner_name", defaults.owner_name)),
+                profile_id=str(raw.get("profile_id") or defaults.profile_id),
+                owner_name=str(raw.get("owner_name") or defaults.owner_name),
                 messages_db=raw_messages_db,
                 bridge_api_base_url=resolve_runtime_api_base_url(state_dir, configured_url),
-                capabilities={**defaults.capabilities, **raw.get("capabilities", {})},
-                toolset=os.environ.get("BOB_WHATSAPP_TOOLSET", "").strip() or str(raw.get("toolset", defaults.toolset)),
-                require_confirmation=bool(raw.get("require_confirmation", True)),
-                require_approved_draft_for_messages=bool(
-                    raw.get("require_approved_draft_for_messages", True)
-                ),
-                allowed_recipients=tuple(str(value) for value in raw.get("allowed_recipients", [])),
-                blocked_recipients=tuple(str(value) for value in raw.get("blocked_recipients", [])),
-                quiet_hours=tuple(raw["quiet_hours"]) if raw.get("quiet_hours") else None,
-                max_external_mutations_per_day=int(raw.get("max_external_mutations_per_day", 50)),
-                min_seconds_between_external_sends=max(
-                    0,
-                    int(os.environ.get("BOB_WHATSAPP_MIN_SEND_INTERVAL") or raw.get("min_seconds_between_external_sends", 0)),
-                ),
+                capabilities=capabilities,
+                toolset=os.environ.get("BOB_WHATSAPP_TOOLSET", "").strip() or str(raw.get("toolset") or defaults.toolset),
+                require_confirmation=True if raw_req_conf is None else bool(raw_req_conf),
+                require_approved_draft_for_messages=True if raw_req_draft is None else bool(raw_req_draft),
+                allowed_recipients=tuple(str(value) for value in raw_allowed),
+                blocked_recipients=tuple(str(value) for value in raw_blocked),
+                quiet_hours=quiet_hours,
+                max_external_mutations_per_day=max_mutations,
+                min_seconds_between_external_sends=min_interval,
             )
         else:
             defaults = OwnerProfile.defaults()
@@ -296,7 +375,7 @@ class RuntimeControl:
         }
 
     def _audit_connection(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.control_path, timeout=10)
+        connection = connect_sqlite(self.control_path, timeout=10)
         connection.execute("PRAGMA busy_timeout = 10000")
         connection.execute("PRAGMA journal_mode = WAL")
         return connection
@@ -345,8 +424,11 @@ class RuntimeControl:
     def _in_quiet_hours(self) -> bool:
         if not self.profile.quiet_hours:
             return False
-        start = time.fromisoformat(self.profile.quiet_hours[0])
-        end = time.fromisoformat(self.profile.quiet_hours[1])
+        try:
+            start = time.fromisoformat(self.profile.quiet_hours[0])
+            end = time.fromisoformat(self.profile.quiet_hours[1])
+        except ValueError:
+            return True
         now = datetime.now().astimezone().time().replace(tzinfo=None)
         return start <= now < end if start < end else now >= start or now < end
 
@@ -396,7 +478,7 @@ class DraftStore:
     """Local review queue plus durable at-most-once outbound state machine."""
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=10)
+        connection = connect_sqlite(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout = 10000")
         connection.execute("PRAGMA journal_mode = WAL")

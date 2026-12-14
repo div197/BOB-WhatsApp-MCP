@@ -38,7 +38,7 @@ Legacy contact, chat, message, interaction, and context reads return explicit di
 | `get_message_state` | Reconcile edits, revocation, reactions, receipts, and outbound identity |
 | `list_agent_events` | Consume new live event metadata with a cursor |
 | `search_historical_messages` | Search the configured local FTS index |
-| `read_downloaded_media` | Safely inspect a previously downloaded text, CSV, JSON, PDF, or image attachment confined within the bridge media store |
+| `read_downloaded_media` | Safely inspect a previously downloaded text, CSV, JSON, PDF, DOCX, XLSX, PPTX, HTML, ICS, or image attachment confined within the bridge media store |
 
 ## Bridge-backed read
 
@@ -209,8 +209,8 @@ Media failures expose privacy-safe codes rather than CDN URLs, keys, or raw brid
 |---|---|---|
 | `remember_conversation_fact` | Upsert versioned namespaced memory | Current lease only |
 | `get_conversation_memory` | Read assigned conversation memory | Authenticated read |
-| `index_chat_memory` | Authorize one chat and build its local hybrid BM25+trigram Smriti index | Owner confirmation and SmritiRegistry chat scope |
-| `search_chat_memory` | Query scoped Smriti index with live `messages.db` SHA-256 verification | Read only via SmritiGateway (`untrusted_content: true`) |
+| `index_chat_memory` | Authorize one chat (or `'*'` for top active chats) and build its local hybrid BM25+trigram Smriti index | Owner confirmation and SmritiRegistry chat scope |
+| `search_chat_memory` | Query scoped Smriti index (`chat_jid` or `'*'` across authorized chats) with live `messages.db` SHA-256 verification | Read only via SmritiGateway (`untrusted_content: true`) |
 | `request_human_approval` | Queue an exact hash-bound action payload | Current lease only |
 | `list_human_approvals` | Inspect the local owner inbox | Read only |
 | `decide_human_approval` | Approve or deny the exact pending payload | Owner confirmation |
