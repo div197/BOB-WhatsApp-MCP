@@ -13,6 +13,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from typing import Any
 
 from bob_whatsapp_mcp.orchestration import OrchestrationStore
@@ -135,7 +136,14 @@ class WorkerSupervisor:
     def run(self, poll_seconds: float) -> None:
         backoff = max(0.25, poll_seconds)
         error_backoff = backoff
+        last_maintenance = time.monotonic()
         while not self.stopping:
+            if time.monotonic() - last_maintenance >= 21600.0:
+                try:
+                    self.store.maintenance()
+                except (sqlite3.Error, OSError):
+                    pass
+                last_maintenance = time.monotonic()
             try:
                 result = self.run_once()
                 error_backoff = backoff

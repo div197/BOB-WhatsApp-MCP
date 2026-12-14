@@ -113,6 +113,15 @@ def sqlite_connection(
         conn.close()
 
 
+def checkpoint_and_optimize_sqlite(connection: sqlite3.Connection) -> None:
+    """Run non-blocking WAL checkpoint and planner optimize for 24/7 SQLite durability."""
+    try:
+        connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        connection.execute("PRAGMA optimize")
+    except sqlite3.Error:
+        pass
+
+
 def bridge_binary_name() -> str:
     return "bob-whatsapp-bridge.exe" if is_windows() else "bob-whatsapp-bridge"
 

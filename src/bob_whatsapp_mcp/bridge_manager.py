@@ -500,6 +500,7 @@ def ensure_bridge_running(
                 "BOB_WHATSAPP_HOME": str(state_dir),
                 "BOB_WHATSAPP_STORE_DIR": str(store_dir),
                 "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": str(token_file),
+                "BOB_WHATSAPP_BRIDGE_LOG_FILE": str(stdout_path),
             },
         )
 
@@ -670,17 +671,19 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
         _rotate_log_if_oversized(log_dir / "bridge.stdout.log")
         _rotate_log_if_oversized(log_dir / "bridge.stderr.log")
         runtime_file.unlink(missing_ok=True)
+        bridge_log_file = log_dir / "bridge.stdout.log"
         plist_payload = {
             "Label": MACOS_LABEL,
             "ProgramArguments": args,
             "WorkingDirectory": str(bridge_bin.parent),
             "RunAtLoad": True,
             "KeepAlive": {"SuccessfulExit": False},
-            "StandardOutPath": str(log_dir / "bridge.stdout.log"),
+            "StandardOutPath": str(log_dir / "bridge.boot.log"),
             "StandardErrorPath": str(log_dir / "bridge.stderr.log"),
             "EnvironmentVariables": {
                 "BOB_WHATSAPP_HOME": str(state_dir),
                 "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": str(token_file),
+                "BOB_WHATSAPP_BRIDGE_LOG_FILE": str(bridge_log_file),
             },
         }
         plist_path.write_bytes(plistlib.dumps(plist_payload))
@@ -716,12 +719,14 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
         runtime_file.unlink(missing_ok=True)
         cmd_script = ensure_private_dir(state_dir / "bridge") / "start-bridge-service.cmd"
         quoted = subprocess.list2cmdline(args)
+        bridge_log_file = log_dir / "bridge.stdout.log"
         cmd_script.write_text(
             "@echo off\r\n"
             f'set "BOB_WHATSAPP_HOME={state_dir}"\r\n'
             f'set "BOB_WHATSAPP_BRIDGE_TOKEN_FILE={token_file}"\r\n'
+            f'set "BOB_WHATSAPP_BRIDGE_LOG_FILE={bridge_log_file}"\r\n'
             f'cd /d "{bridge_bin.parent}"\r\n'
-            f'{quoted} >> "{log_dir / "bridge.stdout.log"}" 2>> "{log_dir / "bridge.stderr.log"}"\r\n',
+            f'{quoted} >> "{log_dir / "bridge.boot.log"}" 2>> "{log_dir / "bridge.stderr.log"}"\r\n',
             encoding="utf-8",
         )
         ensure_private_file(cmd_script)
@@ -807,6 +812,7 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
         f"WorkingDirectory={bridge_bin.parent}\n"
         f'Environment="BOB_WHATSAPP_HOME={state_dir}"\n'
         f'Environment="BOB_WHATSAPP_BRIDGE_TOKEN_FILE={token_file}"\n'
+        f'Environment="BOB_WHATSAPP_BRIDGE_LOG_FILE={log_dir / "bridge.stdout.log"}"\n'
         f"ExecStart={exec_start}\n"
         "Restart=on-failure\n"
         "RestartSec=5\n\n"

@@ -79,6 +79,7 @@ def main() -> None:
             worker.run(poll_seconds=0.05)
         finally:
             worker.run_once = orig_run_once  # type: ignore[method-assign]
+        store.maintenance()
         assert calls == 2 and worker.stopping is True
     print("PASS: persistent supervisor claim, secret isolation, checkpoint, completion, bounded retry, and idle contract")
 

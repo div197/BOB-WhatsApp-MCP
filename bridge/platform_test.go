@@ -163,3 +163,23 @@ func TestNormalizePairingPhone(t *testing.T) {
 		}
 	}
 }
+
+func TestRotatingLogSinkAndConfigFlag(t *testing.T) {
+	cfg, err := parseBridgeConfig([]string{"--log-file", "/tmp/bob-bridge.log"}, func(string) string { return "" })
+	if err != nil || cfg.logFile != "/tmp/bob-bridge.log" {
+		t.Fatalf("expected --log-file parsed, got cfg=%+v err=%v", cfg, err)
+	}
+	logPath := filepath.Join(t.TempDir(), "bridge.stdout.log")
+	sink, err := openRotatingLogSink(logPath, 64)
+	if err != nil {
+		t.Fatalf("openRotatingLogSink failed: %v", err)
+	}
+	defer sink.Close()
+	logger := newBridgeLogger(sink, "Client", "WARN")
+	for i := 0; i < 6; i++ {
+		logger.Warnf("long-horizon warning entry number %d", i)
+	}
+	if _, err := os.Stat(logPath + ".1"); err != nil {
+		t.Fatalf("expected rotated backup log %s.1: %v", logPath, err)
+	}
+}

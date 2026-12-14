@@ -4328,7 +4328,7 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 		}
 	})
 
-	registerExtensionRoutes(mux, client, messageStore, waLog.Stdout("Extensions", "WARN", true))
+	registerExtensionRoutes(mux, client, messageStore, newBridgeLogger(activeBridgeLogSink.Load(), "Extensions", "WARN"))
 	registerReadRoutes(mux, client, messageStore)
 
 	server := &http.Server{
@@ -4407,12 +4407,25 @@ func runBridge() int {
 		return 0
 	}
 
+	logSink, logErr := openRotatingLogSink(cfg.logFile, defaultMaxLogBytes)
+	if logErr != nil {
+		fmt.Fprintf(os.Stderr, "Failed to open rotating log file %q: %v\n", cfg.logFile, logErr)
+		return 1
+	}
+	if logSink != nil {
+		activeBridgeLogSink.Store(logSink)
+		defer func() {
+			activeBridgeLogSink.Store(nil)
+			_ = logSink.Close()
+		}()
+	}
+
 	// Set up logger
-	logger := waLog.Stdout("Client", "WARN", true)
+	logger := newBridgeLogger(logSink, "Client", "WARN")
 	logger.Infof("Starting WhatsApp client...")
 
 	// Create database connection for storing session data
-	dbLog := waLog.Stdout("Database", "WARN", true)
+	dbLog := newBridgeLogger(logSink, "Database", "WARN")
 
 	// Create directory for database if it doesn't exist
 	if err := ensurePrivateDir(cfg.storeDir); err != nil {

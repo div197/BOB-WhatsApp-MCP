@@ -14,7 +14,7 @@ import sqlite3
 from typing import Any, Iterator
 import uuid
 
-from bob_whatsapp_mcp.paths import ensure_private_dir, ensure_private_file, sqlite_connection, sqlite_ro_uri
+from bob_whatsapp_mcp.paths import checkpoint_and_optimize_sqlite, ensure_private_dir, ensure_private_file, sqlite_connection, sqlite_ro_uri
 
 
 def _now() -> datetime:
@@ -1105,3 +1105,7 @@ class OrchestrationStore:
             "agent_event_cursor": int(cursor["value"]) if cursor else 0,
             "execution_boundary": "This control plane coordinates external agents; it does not embed or host an LLM.",
         }
+
+    def maintenance(self) -> None:
+        with self._connect() as connection:
+            checkpoint_and_optimize_sqlite(connection)

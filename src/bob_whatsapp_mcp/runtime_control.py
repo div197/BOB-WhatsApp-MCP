@@ -16,6 +16,7 @@ from typing import Any, Iterator, Literal
 import uuid
 
 from bob_whatsapp_mcp.paths import (
+    checkpoint_and_optimize_sqlite,
     create_private_secret_file,
     default_state_dir,
     ensure_private_dir,
@@ -253,10 +254,12 @@ class RuntimeControl:
                 "previous_hash": previous_hash,
             }
             event_hmac = hmac.new(key, previous_hash.encode() + _canonical(event), hashlib.sha256).hexdigest()
-            connection.execute(
+            cur = connection.execute(
                 "INSERT INTO audit_events(event_json, previous_hash, event_hmac) VALUES (?, ?, ?)",
                 (json.dumps(event, sort_keys=True, ensure_ascii=False), previous_hash, event_hmac),
             )
+            if cur.lastrowid and cur.lastrowid % 500 == 0:
+                checkpoint_and_optimize_sqlite(connection)
         return event_hmac
 
     def verify_audit(self) -> tuple[bool, int, str]:

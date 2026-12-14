@@ -16,13 +16,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	waLog "go.mau.fi/whatsmeow/util/log"
 	_ "modernc.org/sqlite"
 	"rsc.io/qr"
 )
 
 const sqliteDriverName = "sqlite"
+const defaultMaxLogBytes int64 = 10 * 1024 * 1024
 
 // bridgeVersion may be overridden at build time via -ldflags "-X main.bridgeVersion=...".
 var bridgeVersion = "0.1.0"
@@ -48,6 +51,7 @@ type bridgeConfig struct {
 	udsPath     string
 	runtimeFile string
 	tokenFile   string
+	logFile     string
 	proxyURL    string
 	phone       string
 	pairOnly    bool
@@ -70,6 +74,7 @@ Flags:
   --uds <socket_path>     Optional Unix domain socket path for token-authenticated IPC (env: BOB_WHATSAPP_BRIDGE_UDS)
   --runtime-file <path>   Runtime metadata JSON file path (env: BOB_WHATSAPP_RUNTIME_FILE)
   --token-file <path>     Shared bearer token file path (env: BOB_WHATSAPP_BRIDGE_TOKEN_FILE)
+  --log-file <path>       Self-rotating bridge log file path (env: BOB_WHATSAPP_BRIDGE_LOG_FILE)
   --proxy <url>           HTTP/SOCKS5 proxy URL (env: BOB_WHATSAPP_PROXY)
   --phone <number>        Pair via 8-digit phone link code instead of QR
   --qr-web                Serve local pairing QR web page on loopback
@@ -100,6 +105,7 @@ func parseBridgeConfig(args []string, getenv func(string) string) (bridgeConfig,
 		udsPath:     strings.TrimSpace(getenv("BOB_WHATSAPP_BRIDGE_UDS")),
 		runtimeFile: strings.TrimSpace(getenv("BOB_WHATSAPP_RUNTIME_FILE")),
 		tokenFile:   strings.TrimSpace(getenv("BOB_WHATSAPP_BRIDGE_TOKEN_FILE")),
+		logFile:     strings.TrimSpace(getenv("BOB_WHATSAPP_BRIDGE_LOG_FILE")),
 		proxyURL:    strings.TrimSpace(getenv("BOB_WHATSAPP_PROXY")),
 		phone:       strings.TrimSpace(getenv("PHONE_NUMBER")),
 		qrWeb:       strings.TrimSpace(getenv("BOB_WHATSAPP_QR_WEB")) == "1",
@@ -193,6 +199,14 @@ func parseBridgeConfig(args []string, getenv func(string) string) (bridgeConfig,
 			cfg.tokenFile = val
 		case strings.HasPrefix(arg, "--token-file="):
 			cfg.tokenFile = strings.TrimSpace(strings.TrimPrefix(arg, "--token-file="))
+		case arg == "--log-file":
+			val, err := readValue(&i, arg)
+			if err != nil {
+				return cfg, err
+			}
+			cfg.logFile = val
+		case strings.HasPrefix(arg, "--log-file="):
+			cfg.logFile = strings.TrimSpace(strings.TrimPrefix(arg, "--log-file="))
 		case arg == "--proxy":
 			val, err := readValue(&i, arg)
 			if err != nil {
@@ -667,4 +681,134 @@ func (q *qrWebServer) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_ = q.server.Shutdown(ctx)
+}
+
+var activeBridgeLogSink atomic.Pointer[rotatingLogSink]
+
+type rotatingLogSink struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	size     int64
+	file     *os.File
+}
+
+func openRotatingLogSink(path string, maxBytes int64) (*rotatingLogSink, error) {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxLogBytes
+	}
+	if err := ensurePrivateDir(filepath.Dir(trimmed)); err != nil {
+		return nil, err
+	}
+	sink := &rotatingLogSink{path: trimmed, maxBytes: maxBytes}
+	if err := sink.openOrRotateLocked(); err != nil {
+		return nil, err
+	}
+	return sink, nil
+}
+
+func (s *rotatingLogSink) openOrRotateLocked() error {
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+	if info, err := os.Stat(s.path); err == nil && info.Size() >= s.maxBytes {
+		_ = os.Rename(s.path, s.path+".1")
+	}
+	file, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	_ = ensurePrivateFile(file)
+	var size int64
+	if info, err := file.Stat(); err == nil {
+		size = info.Size()
+	}
+	s.file = file
+	s.size = size
+	return nil
+}
+
+func (s *rotatingLogSink) WriteLine(line string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file == nil {
+		return
+	}
+	if !strings.HasSuffix(line, "\n") {
+		line += "\n"
+	}
+	if s.size+int64(len(line)) > s.maxBytes {
+		if err := s.openOrRotateLocked(); err != nil {
+			return
+		}
+	}
+	if n, err := s.file.WriteString(line); err == nil {
+		s.size += int64(n)
+	}
+}
+
+func (s *rotatingLogSink) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.file != nil {
+		err := s.file.Close()
+		s.file = nil
+		return err
+	}
+	return nil
+}
+
+type rotatingWALogger struct {
+	sink     *rotatingLogSink
+	module   string
+	minLevel int
+}
+
+func waLogLevelRank(level string) int {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "DEBUG":
+		return 0
+	case "INFO":
+		return 1
+	case "WARN":
+		return 2
+	case "ERROR":
+		return 3
+	default:
+		return 2
+	}
+}
+
+func (l *rotatingWALogger) log(level string, rank int, msg string, args ...any) {
+	if rank < l.minLevel || l.sink == nil {
+		return
+	}
+	ts := time.Now().Format("15:04:05.000")
+	l.sink.WriteLine(fmt.Sprintf("%s [%s %s] %s", ts, l.module, level, fmt.Sprintf(msg, args...)))
+}
+
+func (l *rotatingWALogger) Warnf(msg string, args ...any)  { l.log("WARN", 2, msg, args...) }
+func (l *rotatingWALogger) Errorf(msg string, args ...any) { l.log("ERROR", 3, msg, args...) }
+func (l *rotatingWALogger) Infof(msg string, args ...any)  { l.log("INFO", 1, msg, args...) }
+func (l *rotatingWALogger) Debugf(msg string, args ...any) { l.log("DEBUG", 0, msg, args...) }
+func (l *rotatingWALogger) Sub(module string) waLog.Logger {
+	return &rotatingWALogger{sink: l.sink, module: l.module + "/" + module, minLevel: l.minLevel}
+}
+
+func newBridgeLogger(sink *rotatingLogSink, module, minLevel string) waLog.Logger {
+	if sink == nil {
+		return waLog.Stdout(module, minLevel, true)
+	}
+	return &rotatingWALogger{sink: sink, module: module, minLevel: waLogLevelRank(minLevel)}
 }
