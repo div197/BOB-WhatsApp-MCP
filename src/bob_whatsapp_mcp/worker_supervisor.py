@@ -9,13 +9,14 @@ import os
 from pathlib import Path
 import shlex
 import signal
+import sqlite3
 import subprocess
 import sys
-import time
+import threading
 from typing import Any
 
 from bob_whatsapp_mcp.orchestration import OrchestrationStore
-from bob_whatsapp_mcp.paths import default_state_dir
+from bob_whatsapp_mcp.paths import default_state_dir, is_windows
 
 
 MAX_ADAPTER_OUTPUT = 1_000_000
@@ -41,9 +42,11 @@ class WorkerSupervisor:
         self.lease_seconds = lease_seconds
         self.adapter_timeout = adapter_timeout
         self.stopping = False
+        self._stop_event = threading.Event()
 
     def stop(self, *_args: object) -> None:
         self.stopping = True
+        self._stop_event.set()
 
     def _invoke(self, work: dict[str, Any]) -> dict[str, Any]:
         request = {
@@ -61,6 +64,8 @@ class WorkerSupervisor:
             self.adapter,
             input=json.dumps(request),
             text=True,
+            encoding="utf-8",
+            errors="replace",
             capture_output=True,
             timeout=self.adapter_timeout,
             check=False,
@@ -129,11 +134,19 @@ class WorkerSupervisor:
 
     def run(self, poll_seconds: float) -> None:
         backoff = max(0.25, poll_seconds)
+        error_backoff = backoff
         while not self.stopping:
-            result = self.run_once()
+            try:
+                result = self.run_once()
+                error_backoff = backoff
+            except (sqlite3.Error, OSError):
+                if self._stop_event.wait(error_backoff):
+                    break
+                error_backoff = min(error_backoff * 2.0, 60.0)
+                continue
             wait = backoff if result["status"] == "idle" else 0.0
-            if wait:
-                time.sleep(wait)
+            if wait and self._stop_event.wait(wait):
+                break
 
 
 def _required(name: str) -> str:
@@ -157,7 +170,7 @@ def main() -> None:
         OrchestrationStore(state_dir, messages_db),
         _required("BOB_AGENT_ID"),
         _required("BOB_AGENT_TOKEN"),
-        shlex.split(_required("BOB_AGENT_ADAPTER")),
+        shlex.split(_required("BOB_AGENT_ADAPTER"), posix=not is_windows()),
         lease_seconds=args.lease_seconds,
         adapter_timeout=args.adapter_timeout,
     )

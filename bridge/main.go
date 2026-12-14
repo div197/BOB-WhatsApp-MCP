@@ -813,6 +813,32 @@ func (store *MessageStore) Close() error {
 	return nil
 }
 
+func checkpointAndOptimizeStore(db *sql.DB) {
+	if db == nil {
+		return
+	}
+	_, _ = db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	_, _ = db.Exec(`PRAGMA optimize`)
+}
+
+func startPeriodicStoreMaintenance(stop <-chan struct{}, interval time.Duration, dbs ...*sql.DB) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			for _, db := range dbs {
+				checkpointAndOptimizeStore(db)
+			}
+		}
+	}
+}
+
 // Store a chat in the database
 func (store *MessageStore) StoreChat(jid, name string, lastMessageTime time.Time) error {
 	_, err := store.db.Exec(
@@ -4722,6 +4748,10 @@ func runBridge() int {
 		return 1
 	}
 	defer removeRuntimeFile(cfg.runtimeFile)
+
+	stopMaint := make(chan struct{})
+	defer close(stopMaint)
+	go startPeriodicStoreMaintenance(stopMaint, 6*time.Hour, messageStore.db, sessionDB)
 
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)

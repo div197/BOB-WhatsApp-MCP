@@ -1454,4 +1454,19 @@ func TestRequestIQContextAndBridgeEventRetention(t *testing.T) {
 	if count != 10000 {
 		t.Fatalf("expected bridge_events pruned to 10000 rows, got %d", count)
 	}
+
+	checkpointAndOptimizeStore(store.db)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		startPeriodicStoreMaintenance(stop, 10*time.Millisecond, store.db, nil)
+		close(done)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("periodic store maintenance did not exit cleanly")
+	}
 }
