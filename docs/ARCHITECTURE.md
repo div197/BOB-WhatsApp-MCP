@@ -34,7 +34,7 @@ Python MCP policy server
 
 Incoming messages retain encrypted-media metadata in the authoritative SQLite store. An owner-confirmed download reconstructs the complete signed direct path, streams through whatsmeow's ciphertext and plaintext integrity checks into a mode-`0600` temporary file, and atomically publishes a deterministic message-scoped filename beneath the private runtime. Failed or interrupted downloads leave no published partial file. Repeated requests for the same message resolve to the same local path.
 
-The bridge returns bounded machine error codes and never returns or logs raw CDN URLs, media keys, hashes, message bodies, or filenames in a failure diagnostic. HTTP 404/410 media recovery is asynchronous in the underlying protocol: it requires a retry receipt plus a later encrypted response tied to original message metadata. That workflow is not currently claimed or simulated by blind synchronous retries.
+The bridge returns bounded machine error codes and never returns or logs raw CDN URLs, media keys, hashes, message bodies, or filenames in a failure diagnostic. Media downloads run under a 30-second request-linked context so interrupted transfers discard temporary files cleanly and classify transient disconnects as retryable (`media_bridge_not_connected` / `media_download_interrupted`). `read_downloaded_media` inspects local text, CSV, JSON, PDF, image, and audio voice-note (`.ogg`/`.opus`/`.mp3`/`.wav`/`.m4a`/`.aac`) files strictly inside the bridge media directory, computing pure-stdlib Ogg/Opus durations and optional offline `whisper` transcriptions (never cloud APIs). HTTP 404/410 media recovery is asynchronous via `/api/media/retry`.
 
 ## Outbound acceptance and timeline consistency
 
@@ -90,9 +90,7 @@ bridge receive typed extraction. The MCP's legacy-column fallback exists only
 to return migration diagnostics before restart; it is not a second supported
 product schema.
 
-Bridge-backed Channel reads inherit request cancellation. Their 15-second
-upstream deadline is shorter than the MCP client's 20-second read timeout, so an
-unanswered experimental WhatsApp IQ cannot leave an abandoned handler running.
+All bridge-backed read and discovery HTTP handlers (`/api/groups`, `/api/group/*`, `/api/account`, `/api/status/privacy`, `/api/channel`) inherit caller request cancellation with a 15-second upstream IQ deadline—shorter than the MCP client's 20-second read timeout—so unanswered WhatsApp IQs cannot leak abandoned goroutines. `bridge_events` is capped at 10,000 rows, long-lived MCP SSE watchers self-heal across bridge restarts, and read-only `GET` helpers refresh stale loopback ports from `bridge.runtime.json` without ever retrying non-idempotent `POST` mutations.
 
 ## Incremental agent lifecycle
 

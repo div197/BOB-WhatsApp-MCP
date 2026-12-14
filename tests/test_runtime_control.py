@@ -121,6 +121,9 @@ def main() -> None:
         paced_runtime.initialize()
         first_ok, _ = paced_runtime.authorize(tool="send_message", capability="write", confirmed=True, subject="alice", external=True)
         assert first_ok
+        # Even after 25 interleaved read tool calls, the anti-ban rate guard still sees the prior send.
+        for idx in range(25):
+            assert paced_runtime.authorize(tool="list_chats", capability="read", confirmed=False, subject=str(idx))[0]
         burst_ok, burst_reason = paced_runtime.authorize(tool="send_message", capability="write", confirmed=True, subject="bob", external=True)
         assert not burst_ok and "Anti-ban rate guard" in burst_reason
 

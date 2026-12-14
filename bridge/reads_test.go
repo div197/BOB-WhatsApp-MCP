@@ -265,6 +265,10 @@ func TestBridgeReadAPIEndpointsAndUDS(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || len(fts["results"].([]interface{})) == 0 {
 		t.Fatalf("unexpected fts response: %#v", fts)
 	}
+	resp, punctFTS := doGet(tcpClient, baseTCP, "/api/reads/fts?query=invoice%3Afollow-up%2B%22")
+	if resp.StatusCode != http.StatusOK || len(punctFTS["results"].([]interface{})) == 0 {
+		t.Fatalf("expected punctuation-heavy fts query to recover cleanly, got %d %#v", resp.StatusCode, punctFTS)
+	}
 
 	if udsPath != "" {
 		udsClient := &http.Client{

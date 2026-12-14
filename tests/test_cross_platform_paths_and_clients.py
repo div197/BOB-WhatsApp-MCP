@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from bob_whatsapp_mcp import audio, clients, paths
+from bob_whatsapp_mcp import audio, clients, paths, secrets_store
 
 
 def main() -> None:
@@ -78,6 +78,13 @@ def main() -> None:
             detected = clients.detect_installed_clients()
             assert "antigravity" in detected and "cursor" in detected
 
+        # Verify Antigravity directory fallback uses ~/.gemini/antigravity/mcp_config.json
+        ag_home = root / "ag-dir-home"
+        (ag_home / ".gemini" / "antigravity").mkdir(parents=True)
+        with patch.object(Path, "home", return_value=ag_home):
+            ag_res = clients.setup_client("antigravity", toolset="core")
+            assert Path(ag_res["path"]).resolve() == (ag_home / ".gemini" / "antigravity" / "mcp_config.json").resolve()
+
         # Verify sibling binary resolution when PATH lacks bob-whatsapp-mcp
         fake_bin_dir = root / "bin-sibling"
         fake_bin_dir.mkdir()
@@ -108,6 +115,36 @@ def main() -> None:
     # Verify OS state directory helper honors override
     with patch.dict(os.environ, {"BOB_WHATSAPP_HOME": "/custom/bob-home"}):
         assert paths.default_state_dir() == Path("/custom/bob-home")
+
+    # Verify Windows .ps1 npm shims resolve safely without WinError 193
+    with tempfile.TemporaryDirectory() as shim_dir:
+        ps_shim = Path(shim_dir) / "codex.ps1"
+        ps_shim.write_text("# shim\n", encoding="utf-8")
+        with patch.object(clients, "is_windows", return_value=True), patch.object(
+            shutil, "which", return_value="powershell"
+        ):
+            wrapped = clients._cli_command_argv(str(ps_shim), "mcp", "get", "bob")
+            assert wrapped[0] == "powershell" and "-File" in wrapped and str(ps_shim) in wrapped
+            cmd_shim = Path(shim_dir) / "codex.cmd"
+            cmd_shim.write_text("@echo off\n", encoding="utf-8")
+            preferred = clients._cli_command_argv(str(ps_shim), "mcp", "get", "bob")
+            assert preferred == [str(cmd_shim), "mcp", "get", "bob"]
+
+    # Verify Linux D-Bus session bus auto-discovery when DBUS_SESSION_BUS_ADDRESS is unset
+    if hasattr(secrets_store, "_linux_dbus_address") and sys.platform != "win32":
+        import socket
+
+        with tempfile.TemporaryDirectory() as bus_root:
+            bus_sock = Path(bus_root) / "bus"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.bind(str(bus_sock))
+                with (
+                    patch.object(secrets_store, "is_windows", return_value=False),
+                    patch.object(secrets_store, "is_macos", return_value=False),
+                    patch.dict(os.environ, {"XDG_RUNTIME_DIR": bus_root}, clear=False),
+                ):
+                    os.environ.pop("DBUS_SESSION_BUS_ADDRESS", None)
+                    assert secrets_store._linux_dbus_address() == f"unix:path={bus_sock}"
 
     print("PASS: cross-platform URI paths, audio fallback, and multi-client MCP registration")
 

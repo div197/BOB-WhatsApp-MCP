@@ -27,7 +27,7 @@ atexit.register(_TEST_STATE_DIR.cleanup)
 os.environ.setdefault("BOB_WHATSAPP_HOME", _TEST_STATE_DIR.name)
 
 from bob_whatsapp_mcp import secrets_store, whatsapp
-from bob_whatsapp_mcp.server import _expand_optional_path, _watch_bridge_events_sse, mcp
+from bob_whatsapp_mcp.server import _expand_optional_path, _watch_bridge_events_sse, _watch_bridge_events_sse_forever, mcp
 from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
 
 
@@ -205,6 +205,13 @@ async def test_sse_to_mcp_subscription_bus() -> None:
     try:
         await _watch_bridge_events_sse(f"http://127.0.0.1:{port}/api")
         assert "whatsapp://status" in received
+        assert "whatsapp://chat/15550001111@s.whatsapp.net" in received
+
+        received.clear()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_watch_bridge_events_sse_forever, f"http://127.0.0.1:{port}/api")
+            await anyio.sleep(0.1)
+            tg.cancel_scope.cancel()
         assert "whatsapp://chat/15550001111@s.whatsapp.net" in received
     finally:
         unsub()

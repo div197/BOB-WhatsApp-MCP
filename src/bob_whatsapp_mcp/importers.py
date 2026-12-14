@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -62,19 +63,17 @@ def unify_lid_chats(state_dir: Path | None = None, *, dry_run: bool = False) -> 
     if not messages_db.is_file() or not whatsapp_db.is_file():
         raise FileNotFoundError(f"Expected both messages.db and whatsapp.db under {store_dir}")
 
-    conn = sqlite3.connect(messages_db.resolve().as_uri(), uri=True)
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("ATTACH DATABASE ? AS wa", (sqlite_ro_uri(whatsapp_db),))
-    pairs = conn.execute(
-        """
-        SELECT DISTINCT c.jid, l.pn FROM chats c
-        JOIN wa.whatsmeow_lid_map l ON c.jid = l.lid || '@lid'
-        WHERE l.pn <> ''
-        """
-    ).fetchall()
-
     totals = {"chats": 0, "duplicates_removed": 0, "messages_moved": 0}
-    try:
+    with closing(sqlite3.connect(messages_db.resolve().as_uri(), uri=True, timeout=5)) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("ATTACH DATABASE ? AS wa", (sqlite_ro_uri(whatsapp_db),))
+        pairs = conn.execute(
+            """
+            SELECT DISTINCT c.jid, l.pn FROM chats c
+            JOIN wa.whatsmeow_lid_map l ON c.jid = l.lid || '@lid'
+            WHERE l.pn <> ''
+            """
+        ).fetchall()
         if not dry_run and _table_exists(conn, "messages_fts"):
             for stmt in FTS_UPDATE_TRIGGER:
                 conn.execute(stmt)
@@ -156,8 +155,6 @@ def unify_lid_chats(state_dir: Path | None = None, *, dry_run: bool = False) -> 
             conn.execute("DELETE FROM chats WHERE jid = ?", (lid_jid,))
         if not dry_run:
             conn.commit()
-    finally:
-        conn.close()
     return totals
 
 
@@ -198,6 +195,9 @@ def parse_whatsapp_export_text(text: str) -> list[dict[str, Any]]:
     return entries
 
 
+_MAX_EXPORT_BYTES = 50 * 1024 * 1024
+
+
 def _read_export_text(export_path: Path) -> str:
     if export_path.suffix.lower() == ".zip":
         with zipfile.ZipFile(export_path) as archive:
@@ -205,8 +205,17 @@ def _read_export_text(export_path: Path) -> str:
             if not txt_names:
                 raise ValueError("No .txt transcript found inside WhatsApp export zip.")
             preferred = next((n for n in txt_names if n.endswith("_chat.txt")), txt_names[0])
-            return archive.read(preferred).decode("utf-8", errors="replace")
-    return export_path.read_text(encoding="utf-8", errors="replace")
+            info = archive.getinfo(preferred)
+            if info.file_size > _MAX_EXPORT_BYTES:
+                raise ValueError(f"WhatsApp export entry exceeds {_MAX_EXPORT_BYTES} bytes limit.")
+            with archive.open(info, "r") as stream:
+                raw = stream.read(_MAX_EXPORT_BYTES + 1)
+            if len(raw) > _MAX_EXPORT_BYTES:
+                raise ValueError(f"WhatsApp export entry exceeds {_MAX_EXPORT_BYTES} bytes limit.")
+            return raw.decode("utf-8", errors="replace").lstrip("\ufeff")
+    if export_path.stat().st_size > _MAX_EXPORT_BYTES:
+        raise ValueError(f"WhatsApp export file exceeds {_MAX_EXPORT_BYTES} bytes limit.")
+    return export_path.read_text(encoding="utf-8", errors="replace").lstrip("\ufeff")
 
 
 def import_whatsapp_export(
@@ -230,11 +239,10 @@ def import_whatsapp_export(
     parsed = parse_whatsapp_export_text(raw_text)
     self_set = {name.strip().lower() for name in self_sender_names if name.strip()}
 
-    conn = sqlite3.connect(messages_db)
-    conn.execute("PRAGMA busy_timeout = 5000")
     inserted = 0
     skipped = 0
-    try:
+    with closing(sqlite3.connect(messages_db, timeout=5)) as conn:
+        conn.execute("PRAGMA busy_timeout = 5000")
         if not dry_run:
             existing_chat = conn.execute("SELECT name, last_message_time FROM chats WHERE jid = ?", (chat_jid,)).fetchone()
             latest = max((e["timestamp"].isoformat() for e in parsed), default=None)
@@ -275,6 +283,4 @@ def import_whatsapp_export(
                 )
         if not dry_run:
             conn.commit()
-    finally:
-        conn.close()
     return {"parsed": len(parsed), "inserted": inserted, "skipped": skipped}

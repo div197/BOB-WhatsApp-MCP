@@ -22,10 +22,25 @@ import (
 	"rsc.io/qr"
 )
 
-const (
-	sqliteDriverName = "sqlite"
-	bridgeVersion    = "0.1.0"
-)
+const sqliteDriverName = "sqlite"
+
+// bridgeVersion may be overridden at build time via -ldflags "-X main.bridgeVersion=...".
+var bridgeVersion = "0.1.0"
+
+func envBoundedDurationSeconds(envKey string, fallbackSec, minSec, maxSec int) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(envKey))
+	if raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			if parsed < minSec {
+				parsed = minSec
+			} else if parsed > maxSec {
+				parsed = maxSec
+			}
+			return time.Duration(parsed) * time.Second
+		}
+	}
+	return time.Duration(fallbackSec) * time.Second
+}
 
 type bridgeConfig struct {
 	storeDir    string

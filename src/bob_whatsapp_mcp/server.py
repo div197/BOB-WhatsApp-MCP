@@ -13,7 +13,7 @@ from mcp.server.mcpserver import Context
 from mcp.server.subscriptions import ResourceUpdated
 from mcp.types import Completion, PromptReference, ResourceTemplateReference, ToolAnnotations
 from bob_whatsapp_mcp import __version__
-from bob_whatsapp_mcp.bridge_manager import ManagedBridge, ensure_bridge_running
+from bob_whatsapp_mcp.bridge_manager import ManagedBridge, ensure_bridge_running, read_loopback_json, read_runtime_metadata
 from bob_whatsapp_mcp.paths import sqlite_connection, sqlite_ro_uri
 from bob_whatsapp_mcp.runtime_control import DraftStore, RuntimeControl
 from bob_whatsapp_mcp.orchestration import OrchestrationStore
@@ -105,7 +105,9 @@ def _sync_runtime_targets(
     uds_path: str = "",
     *,
     enable_bridge_reads: bool = False,
+    store_dir: str = "",
 ) -> None:
+    global MESSAGES_DB_PATH
     normalized = api_base_url.rstrip("/")
     os.environ["BOB_WHATSAPP_API_BASE_URL"] = normalized
     os.environ["WHATSAPP_API_BASE_URL"] = normalized
@@ -117,36 +119,81 @@ def _sync_runtime_targets(
     if enable_bridge_reads or uds_path:
         os.environ["BOB_WHATSAPP_READ_VIA_BRIDGE"] = "1"
         _whatsapp_module.WHATSAPP_READ_VIA_BRIDGE = True
+    if store_dir.strip():
+        from pathlib import Path
+
+        db_path = str(Path(store_dir).expanduser() / "messages.db")
+        os.environ["BOB_WHATSAPP_MESSAGES_DB"] = db_path
+        os.environ["WHATSAPP_MESSAGES_DB"] = db_path
+        _whatsapp_module.MESSAGES_DB_PATH = db_path
+        MESSAGES_DB_PATH = db_path
+        object.__setattr__(RUNTIME.profile, "messages_db", db_path)
 
 
-async def _watch_bridge_events_sse(api_base_url: str, uds_path: str = "") -> None:
+async def _watch_bridge_events_sse(api_base_url: str, uds_path: str = "", *, reconnect: bool = False) -> None:
     """Forward metadata-only bridge SSE events to MCP 2026-07-28 ResourceUpdated subscriptions."""
     import httpx
 
-    client_kwargs: Dict[str, Any] = {"timeout": None}
-    if uds_path:
-        client_kwargs["transport"] = httpx.AsyncHTTPTransport(uds=uds_path)
-        stream_url = "http://bob-bridge.local/api/events/stream"
-    else:
-        stream_url = f"{api_base_url.rstrip('/')}/events/stream"
-    try:
-        async with httpx.AsyncClient(**client_kwargs) as client:
-            async with client.stream("GET", stream_url, headers=_whatsapp_module._bridge_headers()) as resp:
-                if resp.status_code != 200:
-                    return
-                async for line in resp.aiter_lines():
-                    if not line.startswith("data: "):
-                        continue
-                    try:
-                        frame = json.loads(line[6:])
-                    except json.JSONDecodeError:
-                        continue
-                    await mcp._subscriptions.publish(ResourceUpdated(uri="whatsapp://status"))
-                    chat_jid = str(frame.get("chat_jid", "")).strip()
-                    if chat_jid:
-                        await mcp._subscriptions.publish(ResourceUpdated(uri=f"whatsapp://chat/{chat_jid}"))
-    except (httpx.HTTPError, OSError, ValueError):
-        return
+    current_api = api_base_url
+    current_uds = uds_path
+    backoff = 2.0
+    cancelled_exc = anyio.get_cancelled_exc_class()
+    while True:
+        client_kwargs: Dict[str, Any] = {"timeout": None, "trust_env": False}
+        if current_uds:
+            client_kwargs["transport"] = httpx.AsyncHTTPTransport(uds=current_uds)
+            stream_url = "http://bob-bridge.local/api/events/stream"
+        else:
+            stream_url = f"{current_api.rstrip('/')}/events/stream"
+        received_any = False
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                async with client.stream("GET", stream_url, headers=_whatsapp_module._bridge_headers()) as resp:
+                    if resp.status_code != 200:
+                        if not reconnect:
+                            return
+                    else:
+                        backoff = 2.0
+                        async for line in resp.aiter_lines():
+                            if not line.startswith("data: "):
+                                continue
+                            try:
+                                frame = json.loads(line[6:])
+                            except json.JSONDecodeError:
+                                continue
+                            received_any = True
+                            await mcp._subscriptions.publish(ResourceUpdated(uri="whatsapp://status"))
+                            chat_jid = str(frame.get("chat_jid", "")).strip()
+                            if chat_jid:
+                                await mcp._subscriptions.publish(ResourceUpdated(uri=f"whatsapp://chat/{chat_jid}"))
+        except cancelled_exc:
+            raise
+        except (httpx.HTTPError, OSError, ValueError):
+            if not reconnect:
+                return
+        if not reconnect:
+            return
+        if received_any:
+            backoff = 2.0
+        await anyio.sleep(backoff)
+        backoff = min(backoff * 2.0, 30.0)
+        latest_meta = read_runtime_metadata(RUNTIME.state_dir)
+        if latest_meta and latest_meta.get("api_base_url"):
+            next_api = str(latest_meta["api_base_url"]).rstrip("/")
+            next_uds = str(latest_meta.get("uds_path", "")).strip()
+            if next_api != current_api.rstrip("/") or next_uds != current_uds:
+                current_api = next_api
+                current_uds = next_uds
+                _sync_runtime_targets(
+                    current_api,
+                    current_uds,
+                    enable_bridge_reads=True,
+                    store_dir=str(latest_meta.get("store_dir", "")).strip(),
+                )
+
+
+async def _watch_bridge_events_sse_forever(api_base_url: str, uds_path: str = "") -> None:
+    await _watch_bridge_events_sse(api_base_url, uds_path, reconnect=True)
 
 
 @asynccontextmanager
@@ -161,10 +208,15 @@ async def _server_lifespan(_server: MCPServer):
             auto_start=True,
         )
         if managed is not None:
-            _sync_runtime_targets(managed.api_base_url, managed.uds_path, enable_bridge_reads=True)
+            _sync_runtime_targets(
+                managed.api_base_url,
+                managed.uds_path,
+                enable_bridge_reads=True,
+                store_dir=managed.store_dir,
+            )
     if managed is not None:
         async with anyio.create_task_group() as tg:
-            tg.start_soon(_watch_bridge_events_sse, managed.api_base_url, managed.uds_path)
+            tg.start_soon(_watch_bridge_events_sse_forever, managed.api_base_url, managed.uds_path)
             try:
                 yield
             finally:
@@ -295,7 +347,7 @@ def whatsapp_status() -> str:
     }
     try:
         with sqlite_connection(
-            sqlite_ro_uri(MESSAGES_DB_PATH),
+            sqlite_ro_uri(_whatsapp_module.MESSAGES_DB_PATH),
             uri=True,
             timeout=5,
             pragmas=("PRAGMA busy_timeout = 5000",),
@@ -423,6 +475,7 @@ def _bridge_health() -> Dict[str, Any]:
                 transport=httpx.HTTPTransport(uds=uds_path),
                 base_url="http://bob-bridge.local",
                 timeout=2.0,
+                trust_env=False,
             ) as client:
                 resp = client.get("/api/status", headers=_whatsapp_module._bridge_headers())
                 return resp.json()
@@ -431,8 +484,7 @@ def _bridge_health() -> Dict[str, Any]:
     base_url = _whatsapp_module.WHATSAPP_API_BASE_URL or RUNTIME.profile.bridge_api_base_url
     url = f"{base_url.rstrip('/')}/status"
     try:
-        with urlopen(url, timeout=2) as response:
-            return json.loads(response.read().decode("utf-8"))
+        return read_loopback_json(url, timeout=2.0)
     except (OSError, URLError, ValueError, json.JSONDecodeError) as error:
         return {"success": False, "reachable": False, "error": str(error)}
 
@@ -446,6 +498,13 @@ def _onboarding_summary(bridge: Dict[str, Any]) -> Dict[str, Any]:
     bridge_ok = bool(bridge.get("success"))
     connected = bool(bridge.get("connected", False))
     logged_in = bool(bridge.get("logged_in", False))
+    latest_event_type = ""
+    ops = bridge.get("operations")
+    if isinstance(ops, dict):
+        latest_evt = ops.get("latest_event")
+        if isinstance(latest_evt, dict):
+            latest_event_type = str(latest_evt.get("type", "")).strip()
+    explicitly_logged_out = bool(bridge.get("logged_out", False)) or latest_event_type == "logged_out"
     action = "ready"
     next_cmd: Optional[str] = None
     if binary is None:
@@ -457,12 +516,15 @@ def _onboarding_summary(bridge: Dict[str, Any]) -> Dict[str, Any]:
     elif not bridge_ok:
         action = "start_bridge"
         next_cmd = "Enable `--auto-bridge` in your MCP client config or run `bob-whatsapp up` / `bob-whatsapp service install`."
-    elif not logged_in:
+    elif explicitly_logged_out:
         action = "relink_required"
         next_cmd = "WhatsApp session logged out; run `bob-whatsapp pair --relink`."
-    elif not connected:
+    elif not connected or not logged_in:
         action = "bridge_connecting"
-        next_cmd = "Bridge is connecting to WhatsApp Web; re-run `get_runtime_health` shortly."
+        next_cmd = (
+            "Bridge is paired and reconnecting to WhatsApp Web; re-run `get_runtime_health` shortly "
+            "(do not run `--relink` unless WhatsApp explicitly reports logged_out)."
+        )
     return {
         "bridge_binary_found": binary is not None,
         "paired": paired,
@@ -511,7 +573,7 @@ def get_runtime_health() -> Dict[str, Any]:
     database = {"available": False, "messages": 0, "latest_message": None}
     try:
         with sqlite_connection(
-            sqlite_ro_uri(MESSAGES_DB_PATH),
+            sqlite_ro_uri(_whatsapp_module.MESSAGES_DB_PATH),
             uri=True,
             timeout=5,
             pragmas=("PRAGMA busy_timeout = 5000",),
@@ -835,9 +897,20 @@ def send_message(
     except ValueError as error:
         return {"success": False, "message": str(error), "delivery": delivery}
 
-    success, status_message, delivery_status, whatsapp_message_id = whatsapp_send_message(
-        recipient, message, draft_id
-    )
+    try:
+        success, status_message, delivery_status, whatsapp_message_id = whatsapp_send_message(
+            recipient, message, draft_id
+        )
+    except Exception as error:
+        delivery = DRAFTS.finish_delivery(draft_id, "ambiguous", str(error), "")
+        return {
+            "success": False,
+            "reconciliation_required": True,
+            "message": "Delivery outcome is ambiguous; automatic resend is blocked.",
+            "delivery": delivery,
+        }
+    if delivery_status not in {"sent", "failed", "ambiguous"}:
+        delivery_status = "ambiguous"
     delivery = DRAFTS.finish_delivery(
         draft_id, delivery_status, "" if success else status_message, whatsapp_message_id
     )
@@ -854,7 +927,13 @@ def _reconcile_outbox_delivery(delivery: Dict[str, Any], result_prefixes: tuple[
         return delivery
     try:
         source_uri = sqlite_ro_uri(RUNTIME.profile.messages_db)
-        with sqlite_connection(source_uri, uri=True, timeout=5, row_factory=sqlite3.Row) as connection:
+        with sqlite_connection(
+            source_uri,
+            uri=True,
+            timeout=5,
+            row_factory=sqlite3.Row,
+            pragmas=("PRAGMA busy_timeout = 5000",),
+        ) as connection:
             operation = connection.execute(
                 """SELECT status, COALESCE(result_message, '') AS result_message,
                 COALESCE(whatsapp_message_id, '') AS whatsapp_message_id
@@ -905,8 +984,19 @@ def _deliver_approved_draft(
         DRAFTS.begin_delivery(draft_id)
     except ValueError as error:
         return {"success": False, "message": str(error), "delivery": delivery}
-    result = mutation(draft_id)
+    try:
+        result = mutation(draft_id)
+    except Exception as error:
+        delivery = DRAFTS.finish_delivery(draft_id, "ambiguous", str(error), "")
+        return {
+            "success": False,
+            "reconciliation_required": True,
+            "message": "Mutation outcome is ambiguous; automatic retry is blocked.",
+            "delivery": delivery,
+        }
     delivery_status = result.get("delivery_status", "sent" if result.get("success") else "failed")
+    if delivery_status not in {"sent", "failed", "ambiguous"}:
+        delivery_status = "ambiguous"
     delivery = DRAFTS.finish_delivery(
         draft_id,
         delivery_status,
@@ -1095,14 +1185,16 @@ def read_downloaded_media(
     chat_jid: str,
     max_chars: int = 8000,
     include_image_base64: bool = False,
+    include_audio_base64: bool = False,
 ) -> Dict[str, Any]:
-    """Inspect a previously downloaded text, CSV, JSON, PDF, or image attachment confined inside the bridge media store.
+    """Inspect a previously downloaded text, CSV, JSON, PDF, image, or audio voice-note attachment confined inside the bridge media store.
 
     Args:
         message_id: Message ID of the attachment previously saved via download_media
         chat_jid: Exact chat JID containing the message
-        max_chars: Maximum extracted text characters to return (200-32000, default 8000)
+        max_chars: Maximum extracted text/transcript characters to return (200-32000, default 8000)
         include_image_base64: Include inline base64 payload for images <= 2 MB (default False)
+        include_audio_base64: Include inline base64 payload for audio/voice notes <= 2 MB (default False)
     """
     if blocked := _read_denied("read_downloaded_media", chat_jid):
         return blocked
@@ -1112,6 +1204,7 @@ def read_downloaded_media(
             chat_jid=chat_jid,
             max_chars=max_chars,
             include_image_base64=include_image_base64,
+            include_audio_base64=include_audio_base64,
         )
     )
 
@@ -2588,6 +2681,14 @@ def apply_toolset(toolset: str | None) -> str:
     return normalized
 
 
+def _is_loopback_origin(origin: str) -> bool:
+    from urllib.parse import urlparse
+
+    parsed = urlparse(origin)
+    host = (parsed.hostname or "").strip().lower()
+    return parsed.scheme in {"http", "https"} and host in {"127.0.0.1", "localhost", "::1"}
+
+
 class _BearerAuthASGI:
     """Lightweight ASGI bearer-token + Origin DNS-rebinding gate for remote/Docker Streamable HTTP."""
 
@@ -2606,16 +2707,18 @@ class _BearerAuthASGI:
 
             headers = dict(scope.get("headers") or ())
             origin = headers.get(b"origin", b"").decode("utf-8", errors="ignore").strip().rstrip("/")
-            if origin and self.allowed_origins and origin not in self.allowed_origins:
-                await send(
-                    {
-                        "type": "http.response.start",
-                        "status": 403,
-                        "headers": [(b"content-type", b"text/plain; charset=utf-8")],
-                    }
-                )
-                await send({"type": "http.response.body", "body": b"Forbidden Origin"})
-                return
+            if origin:
+                allowed = origin in self.allowed_origins if self.allowed_origins else _is_loopback_origin(origin)
+                if not allowed:
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": 403,
+                            "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": b"Forbidden Origin"})
+                    return
             auth_header = headers.get(b"authorization", b"").decode("utf-8", errors="ignore").strip()
             provided = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
             if not provided or not hmac.compare_digest(provided.encode("utf-8"), self.expected):

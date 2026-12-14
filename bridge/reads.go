@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"go.mau.fi/whatsmeow"
 )
@@ -379,6 +380,49 @@ func resolveSenderDisplayNames(db *sql.DB, records []map[string]interface{}) {
 			record["sender_name"] = resolved
 		}
 	}
+}
+
+// sanitizeFTS5Query turns punctuation-heavy searches into quoted literal FTS5 tokens
+// so user queries containing '-', ':', '+', or unmatched quotes do not trigger syntax errors.
+func sanitizeFTS5Query(raw string) string {
+	tokens := make([]string, 0, 8)
+	var current strings.Builder
+	flush := func() {
+		if current.Len() > 0 {
+			tokens = append(tokens, `"`+current.String()+`"`)
+			current.Reset()
+		}
+	}
+	for _, r := range raw {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			current.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return strings.Join(tokens, " ")
+}
+
+func isFTSQuerySyntaxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "fts") || strings.Contains(lower, "syntax error") || strings.Contains(lower, "no such column") || strings.Contains(lower, "unterminated")
+}
+
+func queryFTSSearchRows(db *sql.DB, query, chatJID string, limit int) (*sql.Rows, error) {
+	if chatJID != "" {
+		return db.Query(
+			`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ORDER BY timestamp DESC LIMIT ?`,
+			query, "%"+chatJID+"%", limit,
+		)
+	}
+	return db.Query(
+		`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?`,
+		query, limit,
+	)
 }
 
 func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *MessageStore) {
@@ -1294,24 +1338,18 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		}
 		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
 		limit := parseReadIntParam(r, "limit", 20, 1, 200)
-		var (
-			rows *sql.Rows
-			err  error
-		)
-		if chatJID != "" {
-			rows, err = messageStore.db.Query(
-				`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ORDER BY timestamp DESC LIMIT ?`,
-				query, "%"+chatJID+"%", limit,
-			)
-		} else {
-			rows, err = messageStore.db.Query(
-				`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?`,
-				query, limit,
-			)
+		rows, err := queryFTSSearchRows(messageStore.db, query, chatJID, limit)
+		if isFTSQuerySyntaxError(err) {
+			safeQuery := sanitizeFTS5Query(query)
+			if safeQuery == "" {
+				writeReadJSON(w, http.StatusOK, map[string]interface{}{"success": true, "results": []interface{}{}})
+				return
+			}
+			rows, err = queryFTSSearchRows(messageStore.db, safeQuery, chatJID, limit)
 		}
 		if err != nil {
 			status := http.StatusBadRequest
-			if !errors.Is(err, sql.ErrNoRows) && !strings.Contains(strings.ToLower(err.Error()), "fts") {
+			if !errors.Is(err, sql.ErrNoRows) && !isFTSQuerySyntaxError(err) {
 				status = http.StatusInternalServerError
 			}
 			writeReadJSON(w, status, map[string]interface{}{"success": false, "message": err.Error(), "results": []interface{}{}})

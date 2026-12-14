@@ -585,7 +585,7 @@ func extractEventMessageSemantics(evt *waProto.EventMessage) MessageSemantics {
 }
 
 func buildForwardedMediaMessage(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, sourceChatJID, sourceMessageID, caption string) (*waProto.Message, error) {
-	success, mediaType, filename, filePath, err := downloadMedia(client, messageStore, sourceMessageID, sourceChatJID)
+	success, mediaType, filename, filePath, err := downloadMedia(ctx, client, messageStore, sourceMessageID, sourceChatJID)
 	if err != nil || !success {
 		return nil, fmt.Errorf("source media unavailable in governed store: %v", err)
 	}

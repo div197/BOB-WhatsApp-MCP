@@ -11,13 +11,15 @@ from pathlib import Path
 import plistlib
 import shlex
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import time
 from typing import Any, Iterator
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.parse import urlparse
+from urllib.request import ProxyHandler, build_opener, urlopen
 
 from bob_whatsapp_mcp.paths import (
     ensure_private_dir,
@@ -34,6 +36,30 @@ from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_se
 MACOS_LABEL = "com.bob.whatsapp-mcp.bridge"
 LINUX_UNIT = "bob-whatsapp-mcp-bridge.service"
 WINDOWS_TASK_NAME = "BOB-WhatsApp-MCP-Bridge"
+_MAX_LOG_BYTES = 10 * 1024 * 1024
+
+
+def _rotate_log_if_oversized(log_path: Path, max_bytes: int = _MAX_LOG_BYTES) -> None:
+    """Keep 24/7 bridge logs bounded by rotating oversized logs to `.1` before reuse."""
+    try:
+        if log_path.is_file() and log_path.stat().st_size > max_bytes:
+            backup = log_path.with_name(f"{log_path.name}.1")
+            os.replace(log_path, backup)
+            ensure_private_file(backup)
+    except OSError:
+        pass
+
+
+def _wait_for_service_ready(port: int, timeout: float = 15.0) -> bool:
+    """Poll the local bridge HTTP endpoint until healthy or timeout expires."""
+    if port <= 0:
+        return False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if probe_bridge_status(f"http://127.0.0.1:{port}/api", timeout=1.0) is not None:
+            return True
+        time.sleep(0.25)
+    return False
 
 
 def _windows_descendant_pids(root_pid: int) -> set[int]:
@@ -108,6 +134,39 @@ def _terminate_windows_pid(pid: int) -> None:
         kernel32.CloseHandle(handle)
 
 
+def resolve_bridge_token_env(state_dir: Path, base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return environment mapping with native keychain/DPAPI bridge token injected when plaintext file is absent."""
+    env = dict(os.environ if base_env is None else base_env)
+    token_file = state_dir / "bridge.token"
+    if (
+        not token_file.is_file()
+        and not env.get("BOB_WHATSAPP_BRIDGE_TOKEN", "").strip()
+        and not env.get("WHATSAPP_BRIDGE_TOKEN", "").strip()
+        and detect_secret_backend() != "private_file"
+    ):
+        try:
+            native_token = load_native_secret(state_dir, "bridge.token")
+            if native_token:
+                env["BOB_WHATSAPP_BRIDGE_TOKEN"] = native_token
+        except Exception:
+            pass
+    return env
+
+
+def has_bridge_token_available(state_dir: Path) -> bool:
+    """Return whether bridge.token exists on disk, in env, or in the native OS secret store."""
+    if (state_dir / "bridge.token").is_file():
+        return True
+    if os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN", "").strip() or os.environ.get("WHATSAPP_BRIDGE_TOKEN", "").strip():
+        return True
+    if detect_secret_backend() == "private_file":
+        return False
+    try:
+        return bool(load_native_secret(state_dir, "bridge.token"))
+    except Exception:
+        return False
+
+
 @dataclass
 class ManagedBridge:
     api_base_url: str
@@ -117,6 +176,7 @@ class ManagedBridge:
     process: subprocess.Popen[bytes] | None = None
     runtime_file: Path | None = None
     uds_path: str = ""
+    store_dir: str = ""
 
     def stop(self) -> None:
         if not self.started_by_us or self.process is None:
@@ -169,13 +229,29 @@ def read_runtime_metadata(state_dir: Path) -> dict[str, Any] | None:
     return None
 
 
+_LOOPBACK_OPENER = build_opener(ProxyHandler({}))
+
+
+def is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").strip().lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def read_loopback_json(url: str, timeout: float = 1.5) -> dict[str, Any]:
+    """Fetch JSON over local HTTP while bypassing ambient HTTP_PROXY/HTTPS_PROXY on loopback hosts."""
+    if is_loopback_url(url):
+        with _LOOPBACK_OPENER.open(url, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    with urlopen(url, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
 def probe_bridge_status(api_base_url: str, timeout: float = 1.5) -> dict[str, Any] | None:
     url = f"{api_base_url.rstrip('/')}/status"
     try:
-        with urlopen(url, timeout=timeout) as response:
-            payload = json.loads(response.read().decode("utf-8"))
-            if isinstance(payload, dict) and payload.get("success") is not None:
-                return payload
+        payload = read_loopback_json(url, timeout=timeout)
+        if isinstance(payload, dict) and payload.get("success") is not None:
+            return payload
     except (OSError, URLError, ValueError, json.JSONDecodeError):
         return None
     return None
@@ -254,10 +330,95 @@ def _linux_linger_enabled() -> bool | None:
     if (Path("/var/lib/systemd/linger") / user).is_file():
         return True
     if shutil.which("loginctl"):
-        res = subprocess.run(["loginctl", "show-user", user, "-p", "Linger", "--value"], check=False, capture_output=True, text=True)
-        val = res.stdout.strip().lower()
-        if val in {"yes", "no"}:
-            return val == "yes"
+        try:
+            res = subprocess.run(
+                ["loginctl", "show-user", user, "-p", "Linger", "--value"],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+            val = (res.stdout or "").strip().lower()
+            if val in {"yes", "no"}:
+                return val == "yes"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def _attach_live_runtime(state_dir: Path) -> ManagedBridge | None:
+    metadata = read_runtime_metadata(state_dir)
+    if not metadata:
+        return None
+    live_url = str(metadata["api_base_url"]).rstrip("/")
+    if probe_bridge_status(live_url) is None:
+        return None
+    return ManagedBridge(
+        api_base_url=live_url,
+        port=int(metadata.get("port", 0)),
+        pid=int(metadata["pid"]) if metadata.get("pid") else None,
+        started_by_us=False,
+        uds_path=str(metadata.get("uds_path", "")).strip(),
+        store_dir=str(metadata.get("store_dir", "")).strip(),
+    )
+
+
+def _installed_service_starting(state_dir: Path) -> bool:
+    """Return True when an OS-managed bridge service is installed and actively starting/running."""
+    if is_macos():
+        plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LABEL}.plist"
+        if not plist_path.is_file():
+            return False
+        try:
+            res = subprocess.run(
+                ["launchctl", "print", f"gui/{os.getuid()}/{MACOS_LABEL}"],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return isinstance(getattr(res, "returncode", None), int) and res.returncode == 0 and (
+            "state = running" in (res.stdout or "")
+        )
+    if is_windows():
+        cmd_script = state_dir / "bridge" / "start-bridge-service.cmd"
+        if not cmd_script.is_file() or not shutil.which("schtasks"):
+            return False
+        try:
+            res = subprocess.run(
+                ["schtasks", "/Query", "/TN", WINDOWS_TASK_NAME, "/FO", "LIST"],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return isinstance(getattr(res, "returncode", None), int) and res.returncode == 0 and (
+            "running" in (res.stdout or "").lower()
+        )
+    if shutil.which("systemctl"):
+        unit_path = Path.home() / ".config" / "systemd" / "user" / LINUX_UNIT
+        if not unit_path.is_file():
+            return False
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "is-active", "--quiet", LINUX_UNIT],
+                check=False,
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        return isinstance(getattr(res, "returncode", None), int) and res.returncode == 0
     return False
 
 
@@ -272,17 +433,17 @@ def ensure_bridge_running(
 ) -> ManagedBridge | None:
     """Attach to an existing bridge or spawn a managed loopback sidecar if already paired."""
     with _interprocess_lock(state_dir / "bridge.launch.lock"):
-        metadata = read_runtime_metadata(state_dir)
-        if metadata:
-            live_url = str(metadata["api_base_url"]).rstrip("/")
-            if probe_bridge_status(live_url) is not None:
-                return ManagedBridge(
-                    api_base_url=live_url,
-                    port=int(metadata.get("port", 0)),
-                    pid=int(metadata["pid"]) if metadata.get("pid") else None,
-                    started_by_us=False,
-                    uds_path=str(metadata.get("uds_path", "")).strip(),
-                )
+        attached = _attach_live_runtime(state_dir)
+        if attached is not None:
+            return attached
+
+        if _installed_service_starting(state_dir):
+            deadline = time.monotonic() + min(wait_seconds, 8.0)
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                attached = _attach_live_runtime(state_dir)
+                if attached is not None:
+                    return attached
 
         if configured_url and probe_bridge_status(configured_url) is not None:
             return ManagedBridge(
@@ -325,28 +486,22 @@ def ensure_bridge_running(
 
         stdout_path = log_dir / "bridge.sidecar.stdout.log"
         stderr_path = log_dir / "bridge.sidecar.stderr.log"
+        _rotate_log_if_oversized(stdout_path)
+        _rotate_log_if_oversized(stderr_path)
         stdout_stream = open(stdout_path, "ab")
         stderr_stream = open(stderr_path, "ab")
         ensure_private_file(stdout_path)
         ensure_private_file(stderr_path)
 
-        sidecar_env = {
-            **os.environ,
-            "BOB_WHATSAPP_HOME": str(state_dir),
-            "BOB_WHATSAPP_STORE_DIR": str(store_dir),
-            "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": str(token_file),
-        }
-        if (
-            not token_file.is_file()
-            and not sidecar_env.get("BOB_WHATSAPP_BRIDGE_TOKEN", "").strip()
-            and detect_secret_backend() != "private_file"
-        ):
-            try:
-                native_token = load_native_secret(state_dir, "bridge.token")
-                if native_token:
-                    sidecar_env["BOB_WHATSAPP_BRIDGE_TOKEN"] = native_token
-            except Exception:
-                pass
+        sidecar_env = resolve_bridge_token_env(
+            state_dir,
+            {
+                **os.environ,
+                "BOB_WHATSAPP_HOME": str(state_dir),
+                "BOB_WHATSAPP_STORE_DIR": str(store_dir),
+                "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": str(token_file),
+            },
+        )
 
         popen_kwargs: dict[str, Any] = {
             "cwd": str(store_dir.parent),
@@ -390,6 +545,7 @@ def ensure_bridge_running(
                             process=proc,
                             runtime_file=runtime_file,
                             uds_path=str(meta.get("uds_path", "")).strip(),
+                            store_dir=str(meta.get("store_dir", str(store_dir))).strip(),
                         )
             time.sleep(0.25)
 
@@ -403,10 +559,27 @@ def ensure_installed_bridge_binary(state_dir: Path) -> Path:
         raise FileNotFoundError(
             "Could not locate bob-whatsapp-bridge binary. Install prebuilt package wheels or build bridge/ with `go build`."
         )
-    target = ensure_private_dir(state_dir / "bridge") / found.name
+    target_dir = ensure_private_dir(state_dir / "bridge")
+    target = target_dir / found.name
+    # Replace atomically via a fresh sibling temp file so macOS Apple Silicon never reuses
+    # a stale vnode code-signing cache after overwriting an existing executable inode.
     if found.resolve() != target.resolve():
-        shutil.copy2(found, target)
-    if not is_windows():
+        import tempfile
+
+        fd, raw_tmp = tempfile.mkstemp(prefix=f".{found.name}.", dir=str(target_dir))
+        os.close(fd)
+        tmp_path = Path(raw_tmp)
+        try:
+            shutil.copy2(found, tmp_path)
+            if not is_windows():
+                tmp_path.chmod(0o700)
+                if is_macos() and shutil.which("codesign"):
+                    subprocess.run(["codesign", "--force", "--sign", "-", str(tmp_path)], check=False, capture_output=True)
+            os.replace(tmp_path, target)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+    elif not is_windows():
         if not os.access(target, os.X_OK):
             target.chmod(0o700)
         if is_macos() and shutil.which("codesign"):
@@ -418,33 +591,63 @@ def _ensure_installed_bridge_binary(state_dir: Path) -> Path:
     return ensure_installed_bridge_binary(state_dir)
 
 
+def select_loopback_port(preferred_port: int = 8080) -> int:
+    """Return `preferred_port` if bindable on loopback, falling back to an ephemeral port for default 8080/0."""
+    if preferred_port < 0 or preferred_port > 65535:
+        raise ValueError(f"Invalid port {preferred_port}: expected 0..65535")
+    if preferred_port > 0:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            try:
+                probe.bind(("127.0.0.1", preferred_port))
+                return preferred_port
+            except OSError:
+                if preferred_port != 8080:
+                    raise RuntimeError(
+                        f"Loopback port {preferred_port} is already in use; pass --port 0 or another port."
+                    )
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
+
+
 def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -> dict[str, Any]:
     """Install and start a native OS background service for the WhatsApp bridge."""
     if not is_session_paired(state_dir):
         raise RuntimeError("WhatsApp session is not paired yet. Run `bob-whatsapp pair` in a terminal first.")
 
+    actual_port = select_loopback_port(port)
     bridge_bin = _ensure_installed_bridge_binary(state_dir)
     store_dir = ensure_private_dir(state_dir / "bridge" / "store")
     log_dir = ensure_private_dir(state_dir / "logs")
     runtime_file = state_dir / "bridge.runtime.json"
     token_file = state_dir / "bridge.token"
-    if not token_file.is_file():
+    has_token_file = token_file.is_file()
+    if not has_token_file and not has_bridge_token_available(state_dir):
         raise FileNotFoundError(f"Missing {token_file}. Run `bob-whatsapp init` first.")
 
-    args = [
-        str(bridge_bin),
-        "--store-dir",
-        str(store_dir),
-        "--port",
-        str(port),
-        "--runtime-file",
-        str(runtime_file),
-        "--token-file",
-        str(token_file),
-    ]
-    uds_socket = resolve_uds_socket_path(state_dir)
-    if uds_socket:
-        args.extend(["--uds", uds_socket])
+    if has_token_file:
+        args = [
+            str(bridge_bin),
+            "--store-dir",
+            str(store_dir),
+            "--port",
+            str(actual_port),
+            "--runtime-file",
+            str(runtime_file),
+            "--token-file",
+            str(token_file),
+        ]
+        uds_socket = resolve_uds_socket_path(state_dir)
+        if uds_socket:
+            args.extend(["--uds", uds_socket])
+    else:
+        # Sealed OS secret backend: delegate startup through `bob-whatsapp up` so the
+        # token is fetched from Keychain/DPAPI at runtime rather than embedded in service files.
+        cli_bin = shutil.which("bob-whatsapp.exe" if is_windows() else "bob-whatsapp")
+        if cli_bin:
+            args = [cli_bin, "--state-dir", str(state_dir), "up", "--port", str(actual_port)]
+        else:
+            args = [sys.executable, "-m", "bob_whatsapp_mcp.cli", "--state-dir", str(state_dir), "up", "--port", str(actual_port)]
     if proxy_url.strip():
         args.extend(["--proxy", proxy_url.strip()])
 
@@ -454,6 +657,19 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
         plist_path = launch_agents / f"{MACOS_LABEL}.plist"
         uid = os.getuid()
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{MACOS_LABEL}"], check=False, capture_output=True)
+        for _ in range(15):
+            probe = subprocess.run(
+                ["launchctl", "print", f"gui/{uid}/{MACOS_LABEL}"],
+                check=False,
+                capture_output=True,
+            )
+            rc = getattr(probe, "returncode", 1)
+            if not isinstance(rc, int) or rc != 0:
+                break
+            time.sleep(0.2)
+        _rotate_log_if_oversized(log_dir / "bridge.stdout.log")
+        _rotate_log_if_oversized(log_dir / "bridge.stderr.log")
+        runtime_file.unlink(missing_ok=True)
         plist_payload = {
             "Label": MACOS_LABEL,
             "ProgramArguments": args,
@@ -469,20 +685,49 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
         }
         plist_path.write_bytes(plistlib.dumps(plist_payload))
         ensure_private_file(plist_path)
-        subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)], check=True)
-        return {"platform": "macos", "service": MACOS_LABEL, "path": str(plist_path), "installed": True}
+        boot_real = False
+        for attempt, backoff in enumerate((0.3, 0.6, 1.2, 0.0)):
+            try:
+                boot_res = subprocess.run(
+                    ["launchctl", "bootstrap", f"gui/{uid}", str(plist_path)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                boot_real = isinstance(getattr(boot_res, "returncode", None), int)
+                break
+            except subprocess.CalledProcessError:
+                if attempt == 3:
+                    raise
+                time.sleep(backoff)
+        bridge_live = _wait_for_service_ready(actual_port) if boot_real else False
+        return {
+            "platform": "macos",
+            "service": MACOS_LABEL,
+            "path": str(plist_path),
+            "port": actual_port,
+            "bridge_live": bridge_live,
+            "installed": True,
+        }
 
     if is_windows():
+        _rotate_log_if_oversized(log_dir / "bridge.stdout.log")
+        _rotate_log_if_oversized(log_dir / "bridge.stderr.log")
+        runtime_file.unlink(missing_ok=True)
         cmd_script = ensure_private_dir(state_dir / "bridge") / "start-bridge-service.cmd"
         quoted = subprocess.list2cmdline(args)
         cmd_script.write_text(
             "@echo off\r\n"
+            f'set "BOB_WHATSAPP_HOME={state_dir}"\r\n'
+            f'set "BOB_WHATSAPP_BRIDGE_TOKEN_FILE={token_file}"\r\n'
             f'cd /d "{bridge_bin.parent}"\r\n'
             f'{quoted} >> "{log_dir / "bridge.stdout.log"}" 2>> "{log_dir / "bridge.stderr.log"}"\r\n',
             encoding="utf-8",
         )
+        ensure_private_file(cmd_script)
         ps_bin = shutil.which("powershell") or shutil.which("pwsh")
         ps_registered = False
+        service_ran = False
         if ps_bin:
             escaped_cmd = str(cmd_script).replace("'", "''")
             ps_script = (
@@ -493,8 +738,18 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
                 f"Register-ScheduledTask -TaskName '{WINDOWS_TASK_NAME}' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null; "
                 f"Start-ScheduledTask -TaskName '{WINDOWS_TASK_NAME}'"
             )
-            ps_res = subprocess.run([ps_bin, "-NoProfile", "-Command", ps_script], check=False, capture_output=True, text=True)
-            ps_registered = ps_res.returncode == 0
+            ps_res = subprocess.run(
+                [ps_bin, "-NoProfile", "-Command", ps_script],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            ps_rc = getattr(ps_res, "returncode", None)
+            ps_registered = isinstance(ps_rc, int) and ps_rc == 0
+            service_ran = ps_registered
         if not ps_registered:
             subprocess.run(
                 [
@@ -513,14 +768,37 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
                 check=True,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
             )
-            subprocess.run(["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME], check=False, capture_output=True)
-        return {"platform": "windows", "service": WINDOWS_TASK_NAME, "path": str(cmd_script), "installed": True, "battery_safe": ps_registered}
+            run_res = subprocess.run(
+                ["schtasks", "/Run", "/TN", WINDOWS_TASK_NAME],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
+            run_rc = getattr(run_res, "returncode", None)
+            service_ran = isinstance(run_rc, int) and run_rc == 0
+        bridge_live = _wait_for_service_ready(actual_port) if service_ran else False
+        return {
+            "platform": "windows",
+            "service": WINDOWS_TASK_NAME,
+            "path": str(cmd_script),
+            "port": actual_port,
+            "bridge_live": bridge_live,
+            "installed": True,
+            "battery_safe": ps_registered,
+        }
 
     unit_dir = Path.home() / ".config" / "systemd" / "user"
     unit_dir.mkdir(parents=True, exist_ok=True)
     unit_path = unit_dir / LINUX_UNIT
     exec_start = " ".join(shlex.quote(item) for item in args)
+    runtime_file.unlink(missing_ok=True)
     unit_path.write_text(
         "[Unit]\n"
         "Description=BOB WhatsApp MCP Bridge\n"
@@ -536,11 +814,22 @@ def install_service(state_dir: Path, *, port: int = 8080, proxy_url: str = "") -
         "WantedBy=default.target\n",
         encoding="utf-8",
     )
+    ensure_private_file(unit_path)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    subprocess.run(["systemctl", "--user", "enable", "--now", LINUX_UNIT], check=True)
+    enable_res = subprocess.run(["systemctl", "--user", "enable", "--now", LINUX_UNIT], check=True)
+    enable_rc = getattr(enable_res, "returncode", None)
+    bridge_live = _wait_for_service_ready(actual_port) if isinstance(enable_rc, int) and enable_rc == 0 else False
     linger = _linux_linger_enabled()
     user = os.environ.get("USER") or getpass.getuser()
-    res: dict[str, Any] = {"platform": "linux", "service": LINUX_UNIT, "path": str(unit_path), "installed": True, "linger_enabled": linger}
+    res: dict[str, Any] = {
+        "platform": "linux",
+        "service": LINUX_UNIT,
+        "path": str(unit_path),
+        "port": actual_port,
+        "bridge_live": bridge_live,
+        "installed": True,
+        "linger_enabled": linger,
+    }
     if not linger:
         res["hint"] = f"Run `sudo loginctl enable-linger {user}` to keep the bridge running across SSH logouts."
     return res

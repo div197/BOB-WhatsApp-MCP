@@ -8,6 +8,7 @@ from ctypes import wintypes
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 from typing import Any
@@ -64,6 +65,34 @@ def _dpapi_unprotect(ciphertext: bytes) -> bytes:
         kernel32.LocalFree(out_blob.pbData)
 
 
+def _linux_dbus_address() -> str:
+    explicit = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip()
+    if explicit:
+        return explicit
+    if is_windows() or is_macos():
+        return ""
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not runtime_dir and hasattr(os, "getuid"):
+        runtime_dir = f"/run/user/{os.getuid()}"
+    if not runtime_dir:
+        return ""
+    bus_path = Path(runtime_dir) / "bus"
+    try:
+        if stat.S_ISSOCK(bus_path.stat().st_mode):
+            return f"unix:path={bus_path}"
+    except OSError:
+        return ""
+    return ""
+
+
+def _secret_tool_env() -> dict[str, str]:
+    env = dict(os.environ)
+    dbus_addr = _linux_dbus_address()
+    if dbus_addr:
+        env["DBUS_SESSION_BUS_ADDRESS"] = dbus_addr
+    return env
+
+
 def detect_secret_backend() -> str:
     """Return the active native OS secret backend, or private_file for headless hosts."""
     forced = os.environ.get("BOB_WHATSAPP_SECRET_BACKEND", "").strip().lower()
@@ -73,7 +102,7 @@ def detect_secret_backend() -> str:
         return "windows_dpapi"
     if is_macos() and shutil.which("security"):
         return "macos_keychain"
-    if shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip():
+    if shutil.which("secret-tool") and _linux_dbus_address():
         return "linux_secret_service"
     return "private_file"
 
@@ -115,6 +144,8 @@ def store_native_secret(state_dir: Path, name: str, value: str, *, backend: str 
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         return selected
@@ -135,7 +166,10 @@ def store_native_secret(state_dir: Path, name: str, value: str, *, backend: str 
             check=True,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
+            env=_secret_tool_env(),
         )
         return selected
 
@@ -172,6 +206,8 @@ def load_native_secret(state_dir: Path, name: str, *, backend: str | None = None
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
         if probe.returncode == 0 and probe.stdout.strip():
@@ -194,7 +230,10 @@ def load_native_secret(state_dir: Path, name: str, *, backend: str | None = None
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
+            env=_secret_tool_env(),
         )
         if probe.returncode == 0 and probe.stdout.strip():
             return probe.stdout.strip()

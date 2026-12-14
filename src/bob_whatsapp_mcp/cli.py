@@ -11,15 +11,18 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 from bob_whatsapp_mcp import __version__
 from bob_whatsapp_mcp.backup import CONFIRMATION, activate_restore, create_backup, decrypt_and_stage
 from bob_whatsapp_mcp.bridge_manager import (
     ensure_installed_bridge_binary,
+    has_bridge_token_available,
     install_service,
     is_session_paired,
     probe_bridge_status,
     read_runtime_metadata,
+    resolve_bridge_token_env,
     resolve_uds_socket_path,
     service_status,
     uninstall_service,
@@ -110,13 +113,22 @@ def _cmd_pair(args: argparse.Namespace) -> int:
             )
             return 0
         if live is not None:
+            svc_installed = bool(service_status(state_dir).get("service_installed"))
             print(
                 json.dumps(
                     {
                         "paired": True,
                         "relinked": False,
                         "bridge_live": True,
+                        "service_installed": svc_installed,
                         "error": f"Bridge PID {meta.get('pid')} is currently running. Stop the bridge/service before running `bob-whatsapp pair --relink`.",
+                        **(
+                            {
+                                "hint": "Run `bob-whatsapp service uninstall` before `bob-whatsapp pair --relink`, then re-run `bob-whatsapp service install`."
+                            }
+                            if svc_installed
+                            else {}
+                        ),
                     },
                     indent=2,
                 ),
@@ -128,7 +140,14 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         for suffix in ("", "-wal", "-shm"):
             candidate = store_dir / f"whatsapp.db{suffix}"
             if candidate.is_file():
-                shutil.move(str(candidate), str(recovery_dir / candidate.name))
+                for attempt in range(6):
+                    try:
+                        shutil.move(str(candidate), str(recovery_dir / candidate.name))
+                        break
+                    except PermissionError:
+                        if attempt == 5:
+                            raise
+                        time.sleep(0.05)
 
     store_dir = ensure_private_dir(state_dir / "bridge" / "store")
     cmd = [str(bridge_bin), "--store-dir", str(store_dir), "--pair-only"]
@@ -149,6 +168,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
     bridge_bin = _resolve_pair_binary(state_dir)
 
     store_dir = ensure_private_dir(state_dir / "bridge" / "store")
+    token_file = state_dir / "bridge.token"
     cmd = [
         str(bridge_bin),
         "--store-dir",
@@ -157,15 +177,16 @@ def _cmd_up(args: argparse.Namespace) -> int:
         str(args.port),
         "--runtime-file",
         str(state_dir / "bridge.runtime.json"),
-        "--token-file",
-        str(state_dir / "bridge.token"),
     ]
+    if token_file.is_file():
+        cmd.extend(["--token-file", str(token_file)])
     uds_socket = resolve_uds_socket_path(state_dir)
     if uds_socket:
         cmd.extend(["--uds", uds_socket])
     if args.proxy:
         cmd.extend(["--proxy", args.proxy.strip()])
-    completed = subprocess.run(cmd, cwd=str(store_dir.parent), check=False)
+    bridge_env = resolve_bridge_token_env(state_dir)
+    completed = subprocess.run(cmd, cwd=str(store_dir.parent), env=bridge_env, check=False)
     return int(completed.returncode)
 
 
@@ -215,7 +236,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     live = probe_bridge_status(str(meta["api_base_url"])) if meta and meta.get("api_base_url") else None
     runtime = RuntimeControl.from_environment()
     paired = is_session_paired(state_dir)
-    initialized = (state_dir / "profile.json").is_file() and (state_dir / "bridge.token").is_file()
+    initialized = (state_dir / "profile.json").is_file() and has_bridge_token_available(state_dir)
     detected_clients = detect_installed_clients()
     next_steps: list[str] = []
     if bridge_bin is None:

@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 from typing import Any
 
 from bob_whatsapp_mcp.paths import is_macos, is_windows
@@ -27,15 +28,44 @@ SUPPORTED_CLIENTS = (
 )
 
 
+def _cli_command_argv(binary: str, *args: str) -> list[str]:
+    """Resolve Windows PowerShell (.ps1) npm shims safely so CreateProcess never raises WinError 193."""
+    if is_windows() and binary.lower().endswith(".ps1"):
+        for ext in (".exe", ".cmd"):
+            sibling = Path(binary).with_suffix(ext)
+            if sibling.is_file():
+                return [str(sibling), *args]
+        ps_bin = shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+        return [ps_bin, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", binary, *args]
+    return [binary, *args]
+
+
+def _run_cli_mcp(binary: str, args: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        _cli_command_argv(binary, *args),
+        check=check,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+    )
+
+
 def _mcp_server_command(toolset: str, *, auto_bridge: bool = True) -> tuple[str, list[str]]:
     """Determine the cleanest cross-OS command & args to run bob-whatsapp-mcp stdio server."""
     bin_name = "bob-whatsapp-mcp.exe" if is_windows() else "bob-whatsapp-mcp"
-    exe = shutil.which("bob-whatsapp-mcp") or shutil.which(bin_name)
+    exe = shutil.which(bin_name) or shutil.which("bob-whatsapp-mcp")
     if not exe:
         candidates = [
             Path(sys.executable).resolve().parent / bin_name,
             Path.home() / ".local" / "bin" / bin_name,
         ]
+        user_scheme = "nt_user" if is_windows() else "posix_user"
+        for scheme in (None, user_scheme):
+            scripts_dir = sysconfig.get_path("scripts", scheme=scheme) if scheme else sysconfig.get_path("scripts")
+            if scripts_dir:
+                candidates.append(Path(scripts_dir) / bin_name)
         for candidate in candidates:
             if candidate.is_file() and (is_windows() or os.access(candidate, os.X_OK)):
                 exe = str(candidate)
@@ -116,9 +146,11 @@ def _claude_desktop_path() -> Path:
 def _antigravity_config_path() -> Path:
     preferred = Path.home() / ".gemini" / "config" / "mcp_config.json"
     alt = Path.home() / ".gemini" / "antigravity" / "mcp_config.json"
-    if preferred.exists() or not alt.exists():
+    if preferred.exists():
         return preferred
-    return alt
+    if alt.exists() or alt.parent.is_dir():
+        return alt
+    return preferred
 
 
 def _install_codex_skill(dry_run: bool) -> str | None:
@@ -184,8 +216,8 @@ def setup_client(
     if normalized_client == "gemini":
         gemini_bin = shutil.which("gemini")
         if gemini_bin and not dry_run:
-            subprocess.run([gemini_bin, "mcp", "remove", "--scope", "user", SERVER_NAME], check=False, capture_output=True, text=True)
-            subprocess.run([gemini_bin, "mcp", "add", "--scope", "user", SERVER_NAME, command, *args], check=True, capture_output=True, text=True)
+            _run_cli_mcp(gemini_bin, ["mcp", "remove", "--scope", "user", SERVER_NAME])
+            _run_cli_mcp(gemini_bin, ["mcp", "add", "--scope", "user", SERVER_NAME, command, *args], check=True)
             return {"client": normalized_client, "method": "cli", "command": [command, *args]}
         res = _json_config_upsert(Path.home() / ".gemini" / "settings.json", "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
         return {"client": normalized_client, "method": "json", **res}
@@ -193,10 +225,10 @@ def setup_client(
     if normalized_client == "claude-code":
         claude_bin = shutil.which("claude")
         if claude_bin and not dry_run:
-            exists = subprocess.run([claude_bin, "mcp", "get", SERVER_NAME], check=False, capture_output=True, text=True)
+            exists = _run_cli_mcp(claude_bin, ["mcp", "get", SERVER_NAME])
             if exists.returncode == 0:
-                subprocess.run([claude_bin, "mcp", "remove", "--scope", "user", SERVER_NAME], check=False, capture_output=True, text=True)
-            subprocess.run([claude_bin, "mcp", "add", "--scope", "user", SERVER_NAME, "--", command, *args], check=True, capture_output=True, text=True)
+                _run_cli_mcp(claude_bin, ["mcp", "remove", "--scope", "user", SERVER_NAME])
+            _run_cli_mcp(claude_bin, ["mcp", "add", "--scope", "user", SERVER_NAME, "--", command, *args], check=True)
             return {"client": normalized_client, "method": "cli", "command": [command, *args]}
         res = _json_config_upsert(Path.home() / ".claude.json", "mcpServers", SERVER_NAME, stdio_entry, dry_run=dry_run)
         return {"client": normalized_client, "method": "json", **res}
@@ -205,10 +237,10 @@ def setup_client(
     codex_bin = shutil.which("codex")
     skill_path = _install_codex_skill(dry_run)
     if codex_bin and not dry_run:
-        exists = subprocess.run([codex_bin, "mcp", "get", SERVER_NAME], check=False, capture_output=True, text=True)
+        exists = _run_cli_mcp(codex_bin, ["mcp", "get", SERVER_NAME])
         if exists.returncode == 0:
-            subprocess.run([codex_bin, "mcp", "remove", SERVER_NAME], check=False, capture_output=True, text=True)
-        subprocess.run([codex_bin, "mcp", "add", SERVER_NAME, "--", command, *args], check=True, capture_output=True, text=True)
+            _run_cli_mcp(codex_bin, ["mcp", "remove", SERVER_NAME])
+        _run_cli_mcp(codex_bin, ["mcp", "add", SERVER_NAME, "--", command, *args], check=True)
         return {"client": normalized_client, "method": "cli", "skill_path": skill_path, "command": [command, *args]}
     return {
         "client": normalized_client,
@@ -238,18 +270,18 @@ def uninstall_client(client: str, *, workspace_dir: Path | None = None, dry_run:
     if normalized_client == "claude-code":
         claude_bin = shutil.which("claude")
         if claude_bin and not dry_run:
-            subprocess.run([claude_bin, "mcp", "remove", "--scope", "user", SERVER_NAME], check=False, capture_output=True, text=True)
+            _run_cli_mcp(claude_bin, ["mcp", "remove", "--scope", "user", SERVER_NAME])
             return {"client": normalized_client, "removed": True}
         return {"client": normalized_client, **_json_config_remove(Path.home() / ".claude.json", "mcpServers", SERVER_NAME, dry_run=dry_run)}
     if normalized_client == "codex":
         codex_bin = shutil.which("codex")
         if codex_bin and not dry_run:
-            subprocess.run([codex_bin, "mcp", "remove", SERVER_NAME], check=False, capture_output=True, text=True)
+            _run_cli_mcp(codex_bin, ["mcp", "remove", SERVER_NAME])
         return {"client": normalized_client, "removed": True}
     if normalized_client == "gemini":
         gemini_bin = shutil.which("gemini")
         if gemini_bin and not dry_run:
-            subprocess.run([gemini_bin, "mcp", "remove", "--scope", "user", SERVER_NAME], check=False, capture_output=True, text=True)
+            _run_cli_mcp(gemini_bin, ["mcp", "remove", "--scope", "user", SERVER_NAME])
             return {"client": normalized_client, "removed": True}
         return {"client": normalized_client, **_json_config_remove(Path.home() / ".gemini" / "settings.json", "mcpServers", SERVER_NAME, dry_run=dry_run)}
     raise ValueError(f"Unsupported client {client!r}")

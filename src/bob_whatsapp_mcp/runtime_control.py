@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -318,6 +318,9 @@ class RuntimeControl:
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )"""
             )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_events_created_at ON audit_events(created_at)"
+            )
         ensure_private_file(self.control_path)
 
     def _audit_key(self) -> bytes:
@@ -357,10 +360,14 @@ class RuntimeControl:
 
     def _external_mutations_today(self) -> int:
         today = datetime.now().astimezone().date()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
         count = 0
         self._ensure_audit_schema()
         with self._audit_connection() as connection:
-            for (event_json,) in connection.execute("SELECT event_json FROM audit_events"):
+            for (event_json,) in connection.execute(
+                "SELECT event_json FROM audit_events WHERE created_at >= ? ORDER BY sequence DESC",
+                (cutoff,),
+            ):
                 event = json.loads(event_json)
                 timestamp = datetime.fromisoformat(event["timestamp"]).astimezone()
                 if (
@@ -378,9 +385,11 @@ class RuntimeControl:
             return 0
         self._ensure_audit_schema()
         now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=min_gap + 3600)).strftime("%Y-%m-%d %H:%M:%S")
         with self._audit_connection() as connection:
             rows = connection.execute(
-                "SELECT event_json FROM audit_events ORDER BY sequence DESC LIMIT 20"
+                "SELECT event_json FROM audit_events WHERE created_at >= ? ORDER BY sequence DESC",
+                (cutoff,),
             ).fetchall()
         for (event_json,) in rows:
             event = json.loads(event_json)

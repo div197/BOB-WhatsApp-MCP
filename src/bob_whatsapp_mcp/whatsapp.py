@@ -8,8 +8,12 @@ from pathlib import Path
 from typing import Optional, List, Tuple, Any, Dict
 import os
 import requests
+import shutil
+import struct
+import subprocess
 import json
 import sys
+import tempfile
 import zlib
 
 from contextlib import closing
@@ -64,6 +68,68 @@ def _normalize_bridge_path(url_or_path: str) -> str:
     return f"/api/{url_or_path.lstrip('/')}"
 
 
+def _refresh_runtime_from_state_dir() -> bool:
+    """Reload updated loopback URL or UDS path from bridge.runtime.json after a service restart."""
+    global WHATSAPP_API_BASE_URL, WHATSAPP_BRIDGE_UDS, WHATSAPP_READ_VIA_BRIDGE, MESSAGES_DB_PATH
+    state_dir = Path(
+        os.environ.get("BOB_WHATSAPP_HOME", "").strip()
+        or str(_DEFAULT_STATE_DIR)
+    ).expanduser()
+    runtime_file = state_dir / "bridge.runtime.json"
+    if not runtime_file.is_file():
+        return False
+    try:
+        meta = json.loads(runtime_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    next_api = str(meta.get("api_base_url", "")).strip().rstrip("/")
+    next_uds = str(meta.get("uds_path", "")).strip()
+    next_store = str(meta.get("store_dir", "")).strip()
+    if not next_api:
+        return False
+    if next_api == WHATSAPP_API_BASE_URL and next_uds == _active_uds_socket():
+        return False
+    WHATSAPP_API_BASE_URL = next_api
+    os.environ["BOB_WHATSAPP_API_BASE_URL"] = next_api
+    os.environ["WHATSAPP_API_BASE_URL"] = next_api
+    if next_uds:
+        WHATSAPP_BRIDGE_UDS = next_uds
+        os.environ["BOB_WHATSAPP_BRIDGE_UDS"] = next_uds
+        WHATSAPP_READ_VIA_BRIDGE = True
+        os.environ["BOB_WHATSAPP_READ_VIA_BRIDGE"] = "1"
+    if next_store:
+        db_path = str(Path(next_store).expanduser() / "messages.db")
+        MESSAGES_DB_PATH = db_path
+        os.environ["BOB_WHATSAPP_MESSAGES_DB"] = db_path
+        os.environ["WHATSAPP_MESSAGES_DB"] = db_path
+    return True
+
+
+def _default_http_read_timeout() -> int:
+    raw = os.environ.get("BOB_WHATSAPP_HTTP_TIMEOUT_SECONDS", "").strip()
+    if raw:
+        try:
+            return max(2, min(int(raw), 120))
+        except ValueError:
+            pass
+    return 20
+
+
+def _has_ambient_proxy() -> bool:
+    return any(
+        bool(os.environ.get(var, "").strip())
+        for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
+    )
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    from urllib.parse import urlparse
+
+    return (urlparse(url).hostname or "").strip().lower() in {"127.0.0.1", "localhost", "::1"}
+
+
 def _bridge_http_request(
     method: str,
     endpoint_or_url: str,
@@ -71,37 +137,53 @@ def _bridge_http_request(
     params: Optional[Dict[str, Any]] = None,
     json_payload: Optional[Dict[str, Any]] = None,
     headers: Optional[Dict[str, str]] = None,
-    timeout: Any = (3.05, 20),
+    timeout: Any = None,
 ) -> Any:
-    uds = _active_uds_socket()
     hdrs = headers if headers is not None else _bridge_headers()
-    if uds:
-        import httpx
+    upper_method = method.upper()
+    is_relative = not endpoint_or_url.startswith(("http://", "https://"))
+    eff_timeout = timeout if timeout is not None else (3.05, _default_http_read_timeout())
 
-        req_timeout = timeout[1] if isinstance(timeout, tuple) else timeout
-        try:
-            with httpx.Client(
-                transport=httpx.HTTPTransport(uds=uds),
-                base_url="http://bob-bridge.local",
-                timeout=req_timeout,
-            ) as client:
-                return client.request(
-                    method,
-                    _normalize_bridge_path(endpoint_or_url),
-                    params=params,
-                    json=json_payload,
-                    headers=hdrs,
-                )
-        except (httpx.HTTPError, OSError) as exc:
-            raise requests.RequestException(str(exc)) from exc
-    url = (
-        endpoint_or_url
-        if endpoint_or_url.startswith(("http://", "https://"))
-        else f"{WHATSAPP_API_BASE_URL}/{endpoint_or_url.lstrip('/')}"
-    )
-    if method.upper() == "GET":
-        return requests.get(url, params=params, headers=hdrs, timeout=timeout)
-    return requests.post(url, json=json_payload, headers=hdrs, timeout=timeout)
+    def _send_once() -> Any:
+        uds = _active_uds_socket()
+        if uds:
+            import httpx
+
+            req_timeout = eff_timeout[1] if isinstance(eff_timeout, tuple) else eff_timeout
+            try:
+                with httpx.Client(
+                    transport=httpx.HTTPTransport(uds=uds),
+                    base_url="http://bob-bridge.local",
+                    timeout=req_timeout,
+                    trust_env=False,
+                ) as client:
+                    return client.request(
+                        upper_method,
+                        _normalize_bridge_path(endpoint_or_url),
+                        params=params,
+                        json=json_payload,
+                        headers=hdrs,
+                    )
+            except (httpx.HTTPError, OSError) as exc:
+                raise requests.ConnectionError(str(exc)) from exc
+        url = (
+            endpoint_or_url
+            if not is_relative
+            else f"{WHATSAPP_API_BASE_URL}/{endpoint_or_url.lstrip('/')}"
+        )
+        req_kwargs: Dict[str, Any] = {"headers": hdrs, "timeout": eff_timeout}
+        if _has_ambient_proxy() and _is_loopback_http_url(url):
+            req_kwargs["proxies"] = {"http": None, "https": None}
+        if upper_method == "GET":
+            return requests.get(url, params=params, **req_kwargs)
+        return requests.post(url, json=json_payload, **req_kwargs)
+
+    try:
+        return _send_once()
+    except requests.ConnectionError:
+        if upper_method == "GET" and is_relative and _refresh_runtime_from_state_dir():
+            return _send_once()
+        raise
 
 
 def _try_bridge_read(path: str, params: Optional[Dict[str, Any]] = None) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
@@ -124,8 +206,13 @@ def _bridge_headers() -> Dict[str, str]:
         or os.environ.get("WHATSAPP_BRIDGE_TOKEN", "").strip()
     )
     if not token:
+        token_file = (
+            os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
+            or os.environ.get("WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
+            or BRIDGE_TOKEN_FILE
+        )
         try:
-            with open(BRIDGE_TOKEN_FILE, encoding="utf-8") as stream:
+            with open(token_file, encoding="utf-8") as stream:
                 token = stream.read().strip()
         except OSError:
             token = ""
@@ -1785,6 +1872,11 @@ def request_history_sync(chat_jid: str, count: int = 50, message_id: str = "") -
         return False, str(e)
 
 
+def _sanitize_fts5_query(query: str) -> str:
+    tokens = [tok for tok in re.findall(r"[^\W_]+", query) if tok]
+    return " ".join(f'"{tok}"' for tok in tokens)
+
+
 def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) -> Tuple[bool, List[Dict[str, Any]]]:
     """Search the configured local FTS5 message index by keyword or topic."""
     limit = max(1, min(limit, 200))
@@ -1797,16 +1889,25 @@ def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) 
     try:
         conn = _connect_db()
         cur = conn.cursor()
-        if chat_jid:
-            sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ORDER BY timestamp DESC LIMIT ?;"
-            cur.execute(sql, (query, f"%{chat_jid}%", limit))
-        else:
-            sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?;"
-            cur.execute(sql, (query, limit))
-        rows = cur.fetchall()
+        def _run_fts(match_query: str) -> List[Any]:
+            if chat_jid:
+                sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ORDER BY timestamp DESC LIMIT ?;"
+                cur.execute(sql, (match_query, f"%{chat_jid}%", limit))
+            else:
+                sql = "SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY timestamp DESC LIMIT ?;"
+                cur.execute(sql, (match_query, limit))
+            return cur.fetchall()
+
+        try:
+            rows = _run_fts(query)
+        except sqlite3.OperationalError:
+            safe_query = _sanitize_fts5_query(query)
+            if not safe_query:
+                return True, []
+            rows = _run_fts(safe_query)
         results = [{"id": r[0], "chat_jid": r[1], "sender": r[2], "content": r[3], "timestamp": r[4]} for r in rows]
         return True, results
-    except Exception as e:
+    except Exception:
         return False, []
     finally:
         if conn is not None:
@@ -2180,8 +2281,10 @@ def _resolve_store_media_file(chat_jid: str, message_id: str, db_filename: str, 
     if not chat_dir.is_relative_to(media_root) or not chat_dir.is_dir():
         return None
     ext_map = {"image": ".jpg", "video": ".mp4", "audio": ".ogg"}
-    base_name = Path((db_filename or "").strip()).name
-    ext = Path(base_name).suffix if base_name and base_name not in {".", ".."} else ext_map.get(media_type or "", "")
+    normalized_name = (db_filename or "").strip().replace("\\", "/").rsplit("/", 1)[-1]
+    sanitized_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", normalized_name).rstrip(". ")
+    raw_ext = Path(sanitized_name).suffix if sanitized_name and sanitized_name not in {".", ".."} else ext_map.get(media_type or "", "")
+    ext = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", raw_ext).rstrip(". ")
     exact = (chat_dir / f"media-{msg_hash}{ext}").resolve()
     if exact.is_file() and exact.is_relative_to(media_root):
         return exact
@@ -2192,11 +2295,106 @@ def _resolve_store_media_file(chat_jid: str, message_id: str, db_filename: str, 
     return None
 
 
+def _ogg_opus_duration_seconds(raw_bytes: bytes) -> Optional[float]:
+    """Best-effort pure-stdlib Ogg/Opus duration reader via OpusHead pre-skip and last granule position."""
+    pos = 0
+    total_len = len(raw_bytes)
+    pre_skip = 0
+    last_granule = 0
+    found_head = False
+    while pos + 27 <= total_len:
+        if raw_bytes[pos : pos + 4] != b"OggS":
+            idx = raw_bytes.find(b"OggS", pos + 1)
+            if idx < 0:
+                break
+            pos = idx
+            continue
+        granule = struct.unpack_from("<Q", raw_bytes, pos + 6)[0]
+        num_segments = raw_bytes[pos + 26]
+        if pos + 27 + num_segments > total_len:
+            break
+        lacing = raw_bytes[pos + 27 : pos + 27 + num_segments]
+        body_start = pos + 27 + num_segments
+        body_len = sum(lacing)
+        body_end = body_start + body_len
+        if body_end > total_len:
+            break
+        if not found_head and body_len >= 12 and raw_bytes[body_start : body_start + 8] == b"OpusHead":
+            pre_skip = struct.unpack_from("<H", raw_bytes, body_start + 10)[0]
+            found_head = True
+        if granule != 0xFFFFFFFFFFFFFFFF and granule > last_granule:
+            last_granule = granule
+        pos = body_end
+    if last_granule > pre_skip:
+        return round((last_granule - pre_skip) / 48000.0, 2)
+    return None
+
+
+def _transcribe_audio_offline(file_path: Path, max_chars: int) -> Tuple[Optional[str], Optional[str]]:
+    """Run local-only offline speech-to-text when whisper CLI tools exist on PATH (no cloud calls)."""
+    whisper_cli = shutil.which("whisper-cli") or shutil.which("whisper") or shutil.which("mlx_whisper")
+    if not whisper_cli:
+        return None, None
+    cli_name = Path(whisper_cli).name.lower()
+    try:
+        if cli_name == "whisper-cli":
+            model_env = os.environ.get("BOB_WHATSAPP_WHISPER_MODEL", "").strip()
+            if not model_env or not Path(model_env).is_file():
+                return None, "whisper-cli found but BOB_WHATSAPP_WHISPER_MODEL is not set."
+            cmd = [whisper_cli, "-m", model_env, "-f", str(file_path), "-nt"]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()[:max_chars], "whisper-cli"
+            return None, None
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            if cli_name == "mlx_whisper":
+                cmd = [whisper_cli, str(file_path), "--output-format", "txt", "--output-dir", tmp_dir]
+            else:
+                cmd = [whisper_cli, str(file_path), "--output_format", "txt", "--output_dir", tmp_dir]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+                check=False,
+            )
+            if proc.returncode == 0:
+                txt_files = sorted(Path(tmp_dir).glob("*.txt"))
+                if txt_files:
+                    text = txt_files[0].read_text(encoding="utf-8", errors="replace").strip()
+                    if text:
+                        return text[:max_chars], cli_name
+    except (subprocess.TimeoutExpired, OSError):
+        return None, "Local offline speech-to-text timed out or failed."
+    return None, None
+
+
+_MAX_INLINE_MEDIA_BYTES = 2 * 1024 * 1024
+_MAX_PDF_PREVIEW_BYTES = 4 * 1024 * 1024
+_MAX_AUDIO_HEADER_SCAN_BYTES = 8 * 1024 * 1024
+
+
+def _read_bounded_prefix(file_path: Path, max_bytes: int) -> bytes:
+    with file_path.open("rb") as stream:
+        return stream.read(max_bytes)
+
+
 def read_downloaded_media(
     message_id: str,
     chat_jid: str,
     max_chars: int = 8000,
     include_image_base64: bool = False,
+    include_audio_base64: bool = False,
 ) -> Dict[str, Any]:
     """Safely inspect a previously downloaded attachment confined inside the bridge media store."""
     if not message_id.strip() or not chat_jid.strip():
@@ -2223,7 +2421,7 @@ def read_downloaded_media(
         }
 
     ext = file_path.suffix.lower()
-    raw_bytes = file_path.read_bytes()
+    size_bytes = file_path.stat().st_size
     result: Dict[str, Any] = {
         "success": True,
         "untrusted_content": True,
@@ -2233,17 +2431,20 @@ def read_downloaded_media(
         "filename": db_filename or file_path.name,
         "file_path": str(file_path),
         "extension": ext,
-        "size_bytes": len(raw_bytes),
+        "size_bytes": size_bytes,
     }
     text_exts = {".txt", ".csv", ".tsv", ".json", ".md", ".log", ".vcf", ".yaml", ".yml", ".xml"}
     image_exts = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
+    audio_exts = {".ogg", ".opus", ".mp3", ".wav", ".m4a", ".aac"}
     if ext in text_exts:
-        decoded = raw_bytes[: max_chars * 4].decode("utf-8", errors="replace")
+        raw_head = _read_bounded_prefix(file_path, max_chars * 4 + 1)
+        decoded = raw_head.decode("utf-8", errors="replace")
         result["kind"] = "text"
         result["text"] = decoded[:max_chars]
-        result["truncated"] = len(decoded) > max_chars
+        result["truncated"] = len(decoded) > max_chars or size_bytes > len(raw_head)
     elif ext == ".pdf":
-        extracted = _extract_pdf_text_preview(raw_bytes[: 4 * 1024 * 1024], max_chars)
+        raw_pdf = _read_bounded_prefix(file_path, _MAX_PDF_PREVIEW_BYTES)
+        extracted = _extract_pdf_text_preview(raw_pdf, max_chars)
         result["kind"] = "pdf"
         result["text"] = extracted
         if not extracted:
@@ -2251,10 +2452,33 @@ def read_downloaded_media(
     elif ext in image_exts:
         result["kind"] = "image"
         if include_image_base64:
-            if len(raw_bytes) <= 2 * 1024 * 1024:
-                result["image_base64"] = base64.b64encode(raw_bytes).decode("ascii")
+            if size_bytes <= _MAX_INLINE_MEDIA_BYTES:
+                result["image_base64"] = base64.b64encode(file_path.read_bytes()).decode("ascii")
             else:
                 result["note"] = "Image exceeds 2 MB inline base64 cap; read via file_path."
+    elif ext in audio_exts:
+        result["kind"] = "audio"
+        if ext in {".ogg", ".opus"} and size_bytes <= _MAX_AUDIO_HEADER_SCAN_BYTES:
+            duration = _ogg_opus_duration_seconds(_read_bounded_prefix(file_path, _MAX_AUDIO_HEADER_SCAN_BYTES))
+            if duration is not None:
+                result["duration_seconds"] = duration
+        try:
+            transcript, backend = _transcribe_audio_offline(file_path, max_chars)
+        except Exception:
+            transcript, backend = None, None
+        if transcript:
+            result["transcript"] = transcript
+            result["transcription_backend"] = backend
+        else:
+            result["note"] = (
+                "Audio voice note ready at file_path. No local offline speech-to-text backend "
+                "(whisper / mlx_whisper / whisper-cli with BOB_WHATSAPP_WHISPER_MODEL) detected on PATH."
+            )
+        if include_audio_base64:
+            if size_bytes <= _MAX_INLINE_MEDIA_BYTES:
+                result["audio_base64"] = base64.b64encode(file_path.read_bytes()).decode("ascii")
+            else:
+                result["audio_base64_note"] = "Audio exceeds 2 MB inline base64 cap; read via file_path."
     else:
         result["kind"] = "binary"
         result["note"] = "Binary/media attachment ready at file_path."

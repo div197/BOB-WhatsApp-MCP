@@ -103,6 +103,16 @@ def main() -> None:
         )
         assert res2 == {"parsed": 2, "inserted": 0, "skipped": 2}
 
+        bom_txt = Path(directory) / "bom-chat.txt"
+        bom_txt.write_bytes(b"\xef\xbb\xbf15/08/26, 11:05 AM - Alice Example: BOM line\n")
+        res_bom = import_whatsapp_export(
+            bom_txt,
+            chat_jid="15550001111@s.whatsapp.net",
+            chat_name="Alice Example",
+            state_dir=state,
+        )
+        assert res_bom == {"parsed": 1, "inserted": 1, "skipped": 0}
+
     print("PASS: LID chat unification and idempotent iOS/Android WhatsApp export import")
 
 

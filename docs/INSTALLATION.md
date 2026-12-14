@@ -88,20 +88,21 @@ bob-whatsapp setup --client antigravity
 
 Pass `--toolset core` (default, 30 tools), `--toolset progressive` (14 tools with lazy catalog discovery), `--toolset social` (92 tools), `--toolset orchestrator` (63 tools), or `--toolset full` (127 tools).
 
-- **Default Sidecar Mode (`--auto-bridge`)**: `setup` resolves the full binary path to `bob-whatsapp-mcp` (critical for macOS/Windows GUI apps whose Finder/Desktop `PATH` omits `~/.local/bin`). On startup, `bob-whatsapp-mcp` acquires an interprocess launch lock (`bridge.launch.lock`), ensures the staged bridge binary has execute + macOS ad-hoc signature intact, attaches to an already-running bridge or starts a loopback sidecar, and forwards live SSE events into MCP `subscriptions/listen`. Set `BOB_WHATSAPP_USE_UDS=1` on macOS/Linux to additionally enable `0600` Unix domain socket IPC + bridge-owned `/api/reads/*`.
-- **24/7 Background Service**: Run `bob-whatsapp service install` to install a native `launchd` agent (macOS), `systemd --user` service (Linux), or Task Scheduler job (Windows, battery-safe).
+- **Default Sidecar Mode (`--auto-bridge`)**: `setup` resolves the full binary path to `bob-whatsapp-mcp` (critical for macOS/Windows GUI apps whose Finder/Desktop `PATH` omits `~/.local/bin`; Antigravity prefers `~/.gemini/antigravity/mcp_config.json` when present). On startup, `bob-whatsapp-mcp` acquires an interprocess launch lock (`bridge.launch.lock`), stages the bridge binary onto a fresh executable (and on macOS Apple Silicon, ad-hoc codesigned) inode under `<state_dir>/bridge/`, verifies an active linked identity in `whatsapp.db`, attaches to an already-running bridge or starts a loopback sidecar, and maintains a self-healing SSE subscription loop into MCP `subscriptions/listen`. Set `BOB_WHATSAPP_USE_UDS=1` on macOS/Linux to additionally enable `0600` Unix domain socket IPC + bridge-owned `/api/reads/*`.
+- **24/7 Background Service**: Run `bob-whatsapp service install` to install a native `launchd` agent (macOS), `systemd --user` service (Linux), or battery-safe Task Scheduler job (Windows). Service/sidecar logs auto-rotate above `10 MiB` (`*.log.1`). If secrets are sealed (`bob-whatsapp secrets seal`), service definitions delegate startup cleanly through `bob-whatsapp up` so tokens are fetched from Keychain/DPAPI/Secret Service at runtime rather than embedded in service files.
 - **Docker Streamable HTTP**: Pair once inside the named `/data` volume before starting the compose stack:
   ```sh
   docker compose run --rm -it bob-whatsapp-mcp pair --no-web   # or --phone "+1 555 123 4567"
   BOB_WHATSAPP_HTTP_TOKEN="replace-with-strong-secret" docker compose up -d
   ```
-- **Pre-Pairing Protection**: If you open your AI client before pairing, the MCP server still loads cleanly and `get_runtime_health` / `whatsapp://status` returns `"action_required": "pair_required"` with exact steps to finish linking.
+- **Pre-Pairing & Transient Disconnect Protection**: If you open your AI client before pairing, the MCP server still loads cleanly and `get_runtime_health` / `whatsapp://status` returns `"action_required": "pair_required"`. Once paired, transient disconnects or upstream Meta server errors (e.g. `500/biz vname fetch error`) report `"action_required": "bridge_connecting"` rather than telling you to re-link—only run `bob-whatsapp pair --relink` if `"logged_out": true` (`"relink_required"`).
 
 ## Troubleshooting Onboarding
 
 - **`bob-whatsapp: command not found` right after install**: Restart your terminal (or run `export PATH="$HOME/.local/bin:$PATH"` on macOS/Linux, `$env:Path += ";$env:USERPROFILE\.local\bin"` in PowerShell) so `uv tool update-shell` takes effect.
 - **Terminal QR looks garbled or skewed**: Terminal half-block characters (`▀▄█`) require UTF-8/monospace support. Run `bob-whatsapp pair --web` for the crisp browser PNG QR or `bob-whatsapp pair --phone <number>` for an 8-digit code.
 - **Multiple bridge windows / `stream_replaced` warning**: WhatsApp only permits one active daemon per `whatsapp.db` store. Use a single background `bob-whatsapp service install` OR let `--auto-bridge` share one daemon cleanly across multiple IDE windows via `bridge.runtime.json`.
+- **Transient disconnect vs. logged-out (`500/biz vname fetch error`)**: If `get_runtime_health` shows `"paired": true` and `"logged_out": false`, do **not** run `bob-whatsapp pair --relink` or unlink your phone; the bridge reconnects automatically once WhatsApp's servers recover.
 - **Linux headless server stops syncing after SSH logout**: Enable systemd lingering once: `sudo loginctl enable-linger "$USER"`.
 
 ## Verify

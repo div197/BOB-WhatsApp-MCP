@@ -7,6 +7,9 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+from unittest.mock import patch
+
+from bob_whatsapp_mcp import server as mcp_server
 from bob_whatsapp_mcp.runtime_control import DraftStore, OwnerProfile, RuntimeControl
 
 
@@ -62,6 +65,19 @@ def main() -> None:
             pass
         else:
             raise AssertionError("ambiguous delivery was automatically retried")
+
+        exc_draft = drafts.create("synthetic-recipient", "Crash guard payload")
+        drafts.approve(exc_draft["id"])
+        with patch.object(mcp_server, "DRAFTS", drafts), patch.object(mcp_server, "RUNTIME", runtime):
+            crash_res = mcp_server._deliver_approved_draft(
+                exc_draft["id"],
+                "synthetic-recipient",
+                "Crash guard payload",
+                lambda _k: (_ for _ in ()).throw(RuntimeError("unexpected socket reset")),
+                ("Message edited",),
+            )
+        assert crash_res["success"] is False and crash_res["reconciliation_required"] is True
+        assert crash_res["delivery"]["status"] == "ambiguous"
 
         assert runtime.verify_audit()[0] is True
     print("PASS: prompt injection, false approval, payload mutation, destructive action, and ambiguous retry blocked")

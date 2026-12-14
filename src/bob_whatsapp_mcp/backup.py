@@ -40,7 +40,15 @@ PBKDF2_ITERATIONS = 310_000
 
 
 def sqlite_snapshot(source: Path, target: Path) -> None:
-    with sqlite_connection(source) as src, sqlite_connection(target) as dst:
+    with (
+        sqlite_connection(
+            sqlite_ro_uri(source),
+            uri=True,
+            timeout=10,
+            pragmas=("PRAGMA busy_timeout = 10000",),
+        ) as src,
+        sqlite_connection(target) as dst,
+    ):
         src.backup(dst)
 
 
