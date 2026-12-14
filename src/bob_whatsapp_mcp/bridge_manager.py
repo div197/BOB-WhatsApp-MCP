@@ -536,6 +536,11 @@ def _attach_live_runtime(state_dir: Path) -> ManagedBridge | None:
     )
 
 
+def _posix_uid() -> int:
+    getuid = getattr(os, "getuid", None)
+    return int(getuid()) if callable(getuid) else 0
+
+
 def _installed_service_starting(state_dir: Path) -> bool:
     """Return True when an OS-managed bridge service is installed and actively starting/running."""
     if is_macos():
@@ -544,7 +549,7 @@ def _installed_service_starting(state_dir: Path) -> bool:
             return False
         try:
             res = subprocess.run(
-                ["launchctl", "print", f"gui/{os.getuid()}/{MACOS_LABEL}"],
+                ["launchctl", "print", f"gui/{_posix_uid()}/{MACOS_LABEL}"],
                 check=False,
                 capture_output=True,
                 text=True,
@@ -868,7 +873,7 @@ def install_service(state_dir: Path, *, port: int | None = 8080, proxy_url: str 
         launch_agents = Path.home() / "Library" / "LaunchAgents"
         launch_agents.mkdir(parents=True, exist_ok=True)
         plist_path = launch_agents / f"{MACOS_LABEL}.plist"
-        uid = os.getuid()
+        uid = _posix_uid()
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{MACOS_LABEL}"], check=False, capture_output=True)
         for _ in range(15):
             probe = subprocess.run(
@@ -1060,7 +1065,7 @@ def install_service(state_dir: Path, *, port: int | None = 8080, proxy_url: str 
 def uninstall_service(state_dir: Path) -> dict[str, Any]:
     if is_macos():
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LABEL}.plist"
-        uid = os.getuid()
+        uid = _posix_uid()
         subprocess.run(["launchctl", "bootout", f"gui/{uid}/{MACOS_LABEL}"], check=False, capture_output=True)
         if plist_path.exists():
             plist_path.unlink()

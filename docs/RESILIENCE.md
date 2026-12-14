@@ -39,7 +39,7 @@
 - `verify_staging()` verifies every manifest target resolves strictly inside `staging.resolve()` (`is_relative_to`) and validates `.db` integrity via `PRAGMA integrity_check`.
 
 ### Crashed Sidecars & Concurrent SQLite Contention (`bridge_manager.py`, `platform.go`, `paths.py`)
-- Malformed or stale `bridge.runtime.json` values (`"pid": "invalid"`, dead PIDs, unreachable loopback ports) are parsed defensively via `_safe_int()`, rejected by `bridge_matches_state()`, and cleaned prior to spawning a new sidecar; `removeUDSSocketFile()` removes orphaned Unix socket paths on startup.
+- Malformed or stale `bridge.runtime.json` values (`"pid": "invalid"`, dead PIDs, unreachable loopback ports) are parsed defensively via `_safe_int()`, rejected by `bridge_matches_state()`, and cleaned prior to spawning a new sidecar; `removeUDSSocketFile()` removes orphaned Unix socket paths on startup; `_posix_uid()` guards POSIX UID lookups when service tooling runs on Windows; `pairInTerminal()` exits cleanly on `Ctrl+C`/`SIGINT`; and `--print-config` exposes `store_id`, `log_file`, and `pair_sync_wait` for offline identity inspection.
 - Deterministic SQLite handle closing (`ClosingSQLiteConnection`) + `PRAGMA optimize` and `PRAGMA wal_checkpoint(TRUNCATE)` on `MessageStore.Close()` ensures clean backup snapshots, compact WAL frames, and optimized index statistics across concurrent readers and writers.
 
 ### High-Throughput Indexes, Pooled IPC & Zero-Gap SSE Replay (`bridge/main.go`, `bridge/extensions.go`, `whatsapp.py`, `server.py`)
@@ -71,5 +71,6 @@ uv run python tests/test_murphy_resilience.py
 Targeted stress coverage lives in:
 - `bridge/reads_test.go` (`TestMurphyFTSPunctuationWildcardsAndChronology`, `TestMurphySafeMediaFilenameAndNilProto`)
 - `bridge/extensions_test.go` (`TestSSEResumableLastEventIDAndIndexes`)
+- `tests/test_isolation_and_readiness.py` (`test_real_bridge_binary_cli_and_identity` offline compiled Go bridge CLI/identity parity)
 - `tests/test_bridge_manager_and_http.py` (default/allowlisted `_BearerAuthASGI` origin defense)
 - `tests/test_murphy_resilience.py` (corrupt fail-closed `profile.json`, 10-thread WAL R/W contention + online snapshots, crashed `bridge.runtime.json`, AES-GCM tamper + cross-OS tar-slip/manifest escape, punctuation/wildcard search, persistent HTTP pooling, SSE `Last-Event-ID` cursor replay, and zip-bomb/XXE-safe PDF/Office/HTML/ICS attachment extraction)

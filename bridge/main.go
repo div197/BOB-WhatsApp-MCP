@@ -4582,13 +4582,16 @@ func runBridge() int {
 		encoded, _ := json.MarshalIndent(map[string]interface{}{
 			"bridge_version": bridgeVersion,
 			"store_dir":      cfg.storeDir,
+			"store_id":       bridgeStoreFingerprint(cfg.storeDir),
 			"port":           cfg.port,
 			"uds_path":       cfg.udsPath,
 			"runtime_file":   cfg.runtimeFile,
 			"token_file":     cfg.tokenFile,
+			"log_file":       cfg.logFile,
 			"proxy_url":      cfg.proxyURL,
 			"qr_web":         cfg.qrWeb,
 			"pair_only":      cfg.pairOnly,
+			"pair_sync_wait": cfg.pairSyncWait.String(),
 		}, "", "  ")
 		fmt.Println(string(encoded))
 		return 0
@@ -5135,11 +5138,17 @@ func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) (*qrWebS
 		if err == nil {
 			return webQR, nil
 		}
-		if shouldRenewQRBatch(err, qrWeb, normalizedPhone, time.Now(), overallDeadline) {
+		if shouldRenewQRBatch(err, qrWeb, normalizedPhone, time.Now(), overallDeadline) && sigCtx.Err() == nil {
 			client.Disconnect()
 			fmt.Printf("QR batch %d expired; renewing browser QR automatically (window remaining: %s)...\n", batch, time.Until(overallDeadline).Round(time.Second))
 			time.Sleep(500 * time.Millisecond)
 			continue
+		}
+		if errors.Is(err, context.Canceled) || sigCtx.Err() != nil {
+			if webQR != nil {
+				webQR.Close()
+			}
+			return nil, errors.New("pairing cancelled by signal")
 		}
 		if webQR != nil {
 			webQR.MarkFailed(err.Error())

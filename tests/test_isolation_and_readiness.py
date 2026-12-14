@@ -693,6 +693,57 @@ def test_onboard_dry_run_and_sidecar_port_fallback() -> None:
             assert captured_cmds[0][0] == str(sidecar_state / "bridge" / pkg_bin.name)
 
 
+def test_real_bridge_binary_cli_and_identity() -> None:
+    """Invoke a real compiled Go bridge binary offline across --version, --help, and --print-config."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        state_dir = root / "isolated-real"
+        store_dir = state_dir / "bridge" / "store"
+        store_dir.mkdir(parents=True)
+        binary = None
+        if (ROOT / "bridge" / "go.mod").is_file() and shutil.which("go"):
+            bin_name = "bob-whatsapp-bridge.exe" if sys.platform == "win32" else "bob-whatsapp-bridge"
+            built = root / bin_name
+            env = {**os.environ, "CGO_ENABLED": "0"}
+            subprocess.run(["go", "build", "-o", str(built), "."], cwd=ROOT / "bridge", env=env, check=True)
+            binary = built
+        else:
+            binary = paths.find_bridge_binary(state_dir)
+        if binary is None:
+            return
+
+        ver = subprocess.run([str(binary), "--version"], capture_output=True, text=True, check=True)
+        assert ver.stdout.strip().startswith("bob-whatsapp-bridge "), ver.stdout
+
+        help_res = subprocess.run([str(binary), "--help"], capture_output=True, text=True, check=True)
+        assert "--log-file" in help_res.stdout and "--pair-sync-wait" in help_res.stdout
+
+        log_path = state_dir / "logs" / "bridge.stdout.log"
+        uds_path = "" if sys.platform == "win32" else str(state_dir / "bridge.sock")
+        cfg_cmd = [
+            str(binary),
+            "--store-dir",
+            str(store_dir),
+            "--port",
+            "0",
+            "--log-file",
+            str(log_path),
+            "--pair-sync-wait",
+            "5s",
+            "--print-config",
+        ]
+        if uds_path:
+            cfg_cmd.extend(["--uds", uds_path])
+        cfg_res = subprocess.run(cfg_cmd, capture_output=True, text=True, check=True)
+        cfg = json.loads(cfg_res.stdout)
+        assert Path(cfg["store_dir"]).resolve() == store_dir.resolve(), cfg
+        assert cfg["store_id"] == bridge_manager.compute_store_id(store_dir), cfg
+        assert Path(cfg["log_file"]).resolve() == log_path.resolve(), cfg
+        assert cfg["pair_sync_wait"] == "5s", cfg
+        if uds_path:
+            assert Path(cfg["uds_path"]).resolve() == Path(uds_path).resolve(), cfg
+
+
 def main() -> None:
     test_foreign_port_non_hijack_and_multi_store_isolation()
     test_binary_staging_skips_redundant_copy_and_warns_when_locked()
@@ -702,6 +753,7 @@ def main() -> None:
     test_python_ad_suffix_sender_resolution_and_multi_chat_smriti()
     test_get_last_interaction_and_legacy_timestamps()
     test_onboard_dry_run_and_sidecar_port_fallback()
+    test_real_bridge_binary_cli_and_identity()
     anyio.run(test_cli_state_dir_propagation_and_sse_reconnect)
     print("PASS: side-by-side port/store isolation, binary staging, sealed backup continuity, and SSE reconnect")
 
