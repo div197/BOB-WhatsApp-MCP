@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -140,6 +141,9 @@ func TestSecureBridgeHandler(t *testing.T) {
 func TestSafeMediaFilenameRejectsTraversal(t *testing.T) {
 	if got := safeMediaFilename("../../private.txt", "message-1", "document"); got != "private.txt" {
 		t.Fatalf("unsafe basename: %q", got)
+	}
+	if got := safeMediaFilename(`..\..\invoice:12*?.pdf `, "message-1", "document"); strings.ContainsAny(got, `\/:*?"<>|`) || got != "invoice_12__.pdf" {
+		t.Fatalf("unsafe Windows NTFS filename: %q", got)
 	}
 	if got := safeMediaFilename("", "message-1", "image"); got == "" || got == "." || got == ".." {
 		t.Fatalf("missing safe fallback: %q", got)
@@ -1318,5 +1322,197 @@ func TestFinishRevokedBridgeMessageUpdatesTimelineAndRollsBackSafely(t *testing.
 	_ = store.db.QueryRow(`SELECT COUNT(*) FROM agent_events WHERE dedupe_key=?`, dedupe).Scan(&agentEvents)
 	if !deletedAt.Valid || status != "sent" || operationMessageID != "revoke-stanza-1" || messageEvents != 1 || agentEvents != 1 {
 		t.Fatalf("revoke transaction incomplete: deleted=%t status=%q operationID=%q messageEvents=%d agentEvents=%d", deletedAt.Valid, status, operationMessageID, messageEvents, agentEvents)
+	}
+}
+
+func TestAnalyzeOggOpusHandlesTruncatedPagesAndShortHeaders(t *testing.T) {
+	// Missing OggS header must fail cleanly.
+	if _, _, err := analyzeOggOpus([]byte("not-ogg")); err == nil {
+		t.Fatal("expected error for non-Ogg input")
+	}
+
+	// Page claiming 1 segment of 255 bytes when data ends right after the segment table.
+	truncatedPage := make([]byte, 29)
+	copy(truncatedPage[0:4], "OggS")
+	truncatedPage[26] = 1
+	truncatedPage[27] = 255
+	duration, waveform, err := analyzeOggOpus(truncatedPage)
+	if err != nil || duration < 1 || len(waveform) == 0 {
+		t.Fatalf("truncated Ogg page failed unexpectedly: duration=%d len=%d err=%v", duration, len(waveform), err)
+	}
+
+	// Page with OpusHead marker where header ends after +12 bytes (between +12 and +16).
+	shortOpusHead := make([]byte, 27+1+22)
+	copy(shortOpusHead[0:4], "OggS")
+	shortOpusHead[26] = 1
+	shortOpusHead[27] = 22
+	copy(shortOpusHead[28:], "OpusHead123456789012")
+	duration, waveform, err = analyzeOggOpus(shortOpusHead)
+	if err != nil || duration < 1 || len(waveform) == 0 {
+		t.Fatalf("short OpusHead header failed unexpectedly: duration=%d len=%d err=%v", duration, len(waveform), err)
+	}
+}
+
+func TestWaitForAuthenticatedSession(t *testing.T) {
+	// Transitions through an initial disconnected/515 state to ready once Connected fires.
+	var ready atomic.Bool
+	authConnected := make(chan struct{}, 1)
+	fatalExit := make(chan string, 1)
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		ready.Store(true)
+		authConnected <- struct{}{}
+	}()
+	if err := waitForAuthenticatedSession(ready.Load, authConnected, fatalExit, 2*time.Second); err != nil {
+		t.Fatalf("expected session to authenticate across 515 reconnect, got %v", err)
+	}
+
+	// Fails fast when a fatal logout occurs before authentication completes.
+	authConnected = make(chan struct{}, 1)
+	fatalExit = make(chan string, 1)
+	fatalExit <- "logged out"
+	if err := waitForAuthenticatedSession(func() bool { return false }, authConnected, fatalExit, 2*time.Second); err == nil {
+		t.Fatal("expected error when fatalExit fires during authentication wait")
+	}
+
+	// Times out cleanly if neither readiness nor fatalExit occurs within deadline.
+	if err := waitForAuthenticatedSession(func() bool { return false }, make(chan struct{}, 1), make(chan string, 1), 150*time.Millisecond); err == nil {
+		t.Fatal("expected timeout error when session never authenticates")
+	}
+}
+
+func TestShouldRenewQRBatch(t *testing.T) {
+	now := time.Now()
+	if !shouldRenewQRBatch(errQRBatchExpired, true, "", now, now.Add(2*time.Minute)) {
+		t.Fatal("expected web QR batch expiration before deadline to renew")
+	}
+	if shouldRenewQRBatch(errQRBatchExpired, true, "", now, now.Add(2*time.Second)) {
+		t.Fatal("expected batch expiration inside final 5s margin not to renew")
+	}
+	if shouldRenewQRBatch(errQRBatchExpired, false, "", now, now.Add(2*time.Minute)) {
+		t.Fatal("expected non-web pairing not to auto-renew QR batches")
+	}
+	if shouldRenewQRBatch(errors.New("outdated"), true, "", now, now.Add(2*time.Minute)) {
+		t.Fatal("expected non-timeout errors not to renew QR batches")
+	}
+}
+
+func TestClassifyWrappedMediaAndLogoutLedger(t *testing.T) {
+	wrapped410 := fmt.Errorf("failed to download media: %w", whatsmeow.ErrMediaDownloadFailedWith410)
+	if code, _, retryable := classifyMediaDownloadError(wrapped410); code != "media_expired_or_unavailable" || retryable {
+		t.Fatalf("unexpected wrapped 410 classification: code=%s retryable=%v", code, retryable)
+	}
+	wrapped403 := fmt.Errorf("failed to download media: %w", whatsmeow.ErrMediaDownloadFailedWith403)
+	if code, _, retryable := classifyMediaDownloadError(wrapped403); code != "media_access_denied" || retryable {
+		t.Fatalf("unexpected wrapped 403 classification: code=%s retryable=%v", code, retryable)
+	}
+	wrappedDeadline := fmt.Errorf("failed to download media: %w", context.DeadlineExceeded)
+	if code, _, retryable := classifyMediaDownloadError(wrappedDeadline); code != "media_download_interrupted" || !retryable {
+		t.Fatalf("unexpected wrapped deadline classification: code=%s retryable=%v", code, retryable)
+	}
+	wrappedDisconnected := fmt.Errorf("failed to download media: %w", whatsmeow.ErrNotConnected)
+	if code, _, retryable := classifyMediaDownloadError(wrappedDisconnected); code != "media_bridge_not_connected" || !retryable {
+		t.Fatalf("unexpected wrapped not-connected classification: code=%s retryable=%v", code, retryable)
+	}
+
+	store, err := NewMessageStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatalf("failed to create test store: %v", err)
+	}
+	defer store.Close()
+	if isLatestBridgeEventLoggedOut(store.db) {
+		t.Fatal("fresh store should not report logged_out")
+	}
+	_ = store.recordBridgeEvent("logged_out", "on_connect=false reason=401")
+	if !isLatestBridgeEventLoggedOut(store.db) {
+		t.Fatal("expected logged_out event to mark session logged out")
+	}
+	_ = store.recordBridgeEvent("connected", "")
+	if isLatestBridgeEventLoggedOut(store.db) {
+		t.Fatal("subsequent connected event should clear logged_out state")
+	}
+}
+
+func TestRequestIQContextAndBridgeEventRetention(t *testing.T) {
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(parentCtx, http.MethodGet, "http://127.0.0.1/api/groups", nil)
+	if err != nil {
+		t.Fatalf("failed to create request: %v", err)
+	}
+	ctx, cancel := requestIQContext(req, 5*time.Second)
+	defer cancel()
+	if _, ok := ctx.Deadline(); !ok {
+		t.Fatal("expected bounded deadline on requestIQContext")
+	}
+	parentCancel()
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("expected requestIQContext to cancel when HTTP request context cancels")
+	}
+
+	nilCtx, nilCancel := requestIQContext(nil, 2*time.Second)
+	defer nilCancel()
+	if _, ok := nilCtx.Deadline(); !ok {
+		t.Fatal("expected deadline even when request is nil")
+	}
+
+	t.Setenv("BOB_WHATSAPP_IQ_TIMEOUT_SECONDS", "45")
+	if got := iqReadTimeout(); got != 45*time.Second {
+		t.Fatalf("expected configurable iqReadTimeout=45s, got %s", got)
+	}
+	t.Setenv("BOB_WHATSAPP_DOWNLOAD_TIMEOUT_SECONDS", "999")
+	if got := mediaDownloadTimeout(); got != 300*time.Second {
+		t.Fatalf("expected clamped mediaDownloadTimeout=300s, got %s", got)
+	}
+
+	store, err := NewMessageStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatalf("failed to create test store: %v", err)
+	}
+	defer store.Close()
+
+	tx, err := store.db.Begin()
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO bridge_events(event_type, detail) VALUES (?, ?)`)
+	if err != nil {
+		t.Fatalf("prepare insert: %v", err)
+	}
+	for i := 0; i < 10025; i++ {
+		if _, err := stmt.Exec("reconnect", "bulk-seed"); err != nil {
+			t.Fatalf("seed row %d: %v", i, err)
+		}
+	}
+	_ = stmt.Close()
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed rows: %v", err)
+	}
+
+	if err := store.recordBridgeEvent("connected", "after-prune"); err != nil {
+		t.Fatalf("recordBridgeEvent failed: %v", err)
+	}
+	var count int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM bridge_events`).Scan(&count); err != nil {
+		t.Fatalf("count bridge_events: %v", err)
+	}
+	if count != 10000 {
+		t.Fatalf("expected bridge_events pruned to 10000 rows, got %d", count)
+	}
+
+	checkpointAndOptimizeStore(store.db)
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		startPeriodicStoreMaintenance(stop, 10*time.Millisecond, store.db, nil)
+		close(done)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("periodic store maintenance did not exit cleanly")
 	}
 }

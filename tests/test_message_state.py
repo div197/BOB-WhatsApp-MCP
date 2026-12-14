@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify read-only message reconciliation using synthetic local state."""
 
+from contextlib import closing
 import os
 from pathlib import Path
 import sqlite3

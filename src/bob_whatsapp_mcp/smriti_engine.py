@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 from collections import Counter
+from contextlib import contextmanager
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 from bob_whatsapp_mcp.paths import (
     connect_sqlite,
     create_private_secret_file,
     ensure_private_dir,
     ensure_private_file,
+    sqlite_connection,
     sqlite_ro_uri,
 )
 from bob_whatsapp_mcp.smriti_contract import CONTRACT_VERSION, Candidate, ProviderDescriptor, SmritiGateway
@@ -97,13 +99,15 @@ class LocalHybridAdapter:
         self._init_schema()
         ensure_private_file(self.index_path)
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = connect_sqlite(self.index_path, timeout=5)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_connection(
+            self.index_path,
+            timeout=5,
+            row_factory=sqlite3.Row,
+            pragmas=("PRAGMA busy_timeout = 5000", "PRAGMA journal_mode = WAL", "PRAGMA foreign_keys = ON"),
+        ) as conn:
+            yield conn
 
     def _init_schema(self) -> None:
         with self._connect() as conn:
@@ -323,8 +327,7 @@ class LocalHybridSmritiEngine:
             )
 
     def _read_current_message(self, message_id: str, chat_jid: str) -> dict[str, Any] | None:
-        with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
-            conn.row_factory = sqlite3.Row
+        with sqlite_connection(sqlite_ro_uri(self.messages_db), uri=True, timeout=5, row_factory=sqlite3.Row) as conn:
             cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
             deleted_expr = "deleted_at" if "deleted_at" in cols else "NULL AS deleted_at"
             row = conn.execute(
@@ -347,8 +350,7 @@ class LocalHybridSmritiEngine:
 
         self.registry.transition(DEFAULT_PROVIDER_ID, "building", generation_id="gen-1")
         try:
-            with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
-                conn.row_factory = sqlite3.Row
+            with sqlite_connection(sqlite_ro_uri(self.messages_db), uri=True, timeout=5, row_factory=sqlite3.Row) as conn:
                 cols = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
                 deleted_filter = "AND deleted_at IS NULL" if "deleted_at" in cols else ""
                 rows = conn.execute(
@@ -364,7 +366,7 @@ class LocalHybridSmritiEngine:
                 chat_jid,
                 [(str(r["id"]), str(r["content"]), str(r["timestamp"] or "")) for r in rows],
             )
-            with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
+            with sqlite_connection(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as conn:
                 max_rowid_row = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM messages").fetchone()
                 last_cursor = int(max_rowid_row[0]) if max_rowid_row else 0
             self.registry.transition(

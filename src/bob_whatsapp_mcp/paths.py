@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import platform
 import shutil
 import sqlite3
 import sys
-from typing import Any
+from typing import Any, Iterator, Sequence
 
 
 APP_NAME = "bob-whatsapp-mcp"
@@ -113,6 +114,37 @@ def connect_sqlite(
 ) -> ClosingSQLiteConnection:
     """Open SQLite using ClosingSQLiteConnection to avoid Windows WinError 32 file locks."""
     return sqlite3.connect(database, uri=uri, timeout=timeout, factory=ClosingSQLiteConnection)
+
+
+@contextmanager
+def sqlite_connection(
+    database_path: str | Path,
+    *,
+    uri: bool = False,
+    timeout: float = 5.0,
+    row_factory: Any = None,
+    pragmas: Sequence[str] = (),
+) -> Iterator[sqlite3.Connection]:
+    """Open a SQLite connection, commit/rollback transactions, and close deterministically."""
+    conn = sqlite3.connect(database_path, uri=uri, timeout=timeout)
+    try:
+        if row_factory is not None:
+            conn.row_factory = row_factory
+        for pragma in pragmas:
+            conn.execute(pragma)
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
+def checkpoint_and_optimize_sqlite(connection: sqlite3.Connection) -> None:
+    """Run non-blocking WAL checkpoint and planner optimize for 24/7 SQLite durability."""
+    try:
+        connection.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        connection.execute("PRAGMA optimize")
+    except sqlite3.Error:
+        pass
 
 
 def bridge_binary_name() -> str:

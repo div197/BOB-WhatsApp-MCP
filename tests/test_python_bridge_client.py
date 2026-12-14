@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Focused contracts for Python-to-bridge calls that do not contact WhatsApp."""
 
+from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -74,6 +76,15 @@ class ExpiredDownloadResponse(SuccessfulResponse):
             "error_code": "media_expired_or_unavailable",
             "retryable": False,
         }
+
+
+class BadGatewayTextResponse:
+    status_code = 502
+    text = "Bad Gateway"
+
+    @staticmethod
+    def json() -> dict[str, object]:
+        raise json.JSONDecodeError("Expecting value", "Bad Gateway", 0)
 
 
 class PlainTextRejectedReadResponse:
@@ -292,6 +303,171 @@ def main() -> None:
         assert expired["error_code"] == "media_expired_or_unavailable"
         assert expired["retryable"] is False
         assert "private" not in expired["message"].lower()
+
+        with patch.object(whatsapp.requests, "post", return_value=BadGatewayTextResponse()):
+            ambiguous_mutation = whatsapp._post_governed_mutation(
+                "/chat/mute",
+                {"chat_jid": "15555550123@s.whatsapp.net", "idempotency_key": "mute-502"},
+            )
+            assert ambiguous_mutation["success"] is False
+            assert ambiguous_mutation["delivery_status"] == "ambiguous"
+            assert ambiguous_mutation["reconciliation_required"] is True
+
+            revoked_ok, _, revoked_status = whatsapp.revoke_message(
+                "15555550123@s.whatsapp.net",
+                "synthetic-message-id",
+                "revoke-502",
+            )
+            assert revoked_ok is False and revoked_status == "ambiguous"
+
+        # Verify dynamic BOB_WHATSAPP_BRIDGE_TOKEN_FILE resolution in _bridge_headers
+        dyn_token = Path(directory) / "dynamic.token"
+        dyn_token.write_text("dyn-secret-123\n", encoding="utf-8")
+        prev_tok_file = os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE")
+        prev_tok_env = os.environ.pop("BOB_WHATSAPP_BRIDGE_TOKEN", None)
+        os.environ["BOB_WHATSAPP_BRIDGE_TOKEN_FILE"] = str(dyn_token)
+        try:
+            hdrs = whatsapp._bridge_headers()
+            assert hdrs["X-BOB-Bridge-Token"] == "dyn-secret-123"
+        finally:
+            if prev_tok_file is None:
+                os.environ.pop("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", None)
+            else:
+                os.environ["BOB_WHATSAPP_BRIDGE_TOKEN_FILE"] = prev_tok_file
+            if prev_tok_env is not None:
+                os.environ["BOB_WHATSAPP_BRIDGE_TOKEN"] = prev_tok_env
+
+        # Verify read_downloaded_media handles audio voice notes with Ogg duration & optional base64
+        audio_store = Path(directory) / "audio-store"
+        audio_db = audio_store / "messages.db"
+        audio_store.mkdir(parents=True)
+        chat_jid = "15555550123@s.whatsapp.net"
+        msg_id = "voice-msg-1"
+        import hashlib, struct
+
+        chat_hash = hashlib.sha256(chat_jid.encode()).hexdigest()[:16]
+        msg_hash = hashlib.sha256(msg_id.encode()).hexdigest()[:16]
+        media_dir = audio_store / "media" / chat_hash
+        media_dir.mkdir(parents=True)
+        opus_head = b"OpusHead" + bytes([1, 1, 0, 0]) + struct.pack("<I", 48000) + bytes(3)
+        page1 = (
+            b"OggS\x00\x02"
+            + struct.pack("<Q", 0)
+            + struct.pack("<III", 1, 0, 0)
+            + bytes([1, len(opus_head)])
+            + opus_head
+        )
+        page2 = (
+            b"OggS\x00\x04"
+            + struct.pack("<Q", 96000)
+            + struct.pack("<III", 1, 1, 0)
+            + bytes([1, 4])
+            + b"\x00\x01\x02\x03"
+        )
+        (media_dir / f"media-{msg_hash}.ogg").write_bytes(page1 + page2)
+        with closing(sqlite3.connect(audio_db)) as conn, conn:
+            conn.execute("CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TIMESTAMP)")
+            conn.execute(
+                "CREATE TABLE messages (id TEXT, chat_jid TEXT, media_type TEXT, filename TEXT, PRIMARY KEY(id, chat_jid))"
+            )
+            conn.execute("INSERT INTO messages VALUES (?, ?, 'audio', 'voice.ogg')", (msg_id, chat_jid))
+        prev_audio_db = whatsapp.MESSAGES_DB_PATH
+        whatsapp.MESSAGES_DB_PATH = str(audio_db)
+        try:
+            with patch.object(whatsapp.shutil, "which", return_value=None):
+                audio_res = whatsapp.read_downloaded_media(msg_id, chat_jid, include_audio_base64=True)
+            assert audio_res["success"] is True and audio_res["kind"] == "audio"
+            assert audio_res["duration_seconds"] == 2.0 and "audio_base64" in audio_res
+
+            # Binary attachments (e.g., large video) must not trigger full read_bytes()
+            vid_id = "video-msg-1"
+            vid_hash = hashlib.sha256(vid_id.encode()).hexdigest()[:16]
+            (media_dir / f"media-{vid_hash}.mp4").write_bytes(b"MP4DATA")
+            with closing(sqlite3.connect(audio_db)) as conn, conn:
+                conn.execute("INSERT INTO messages VALUES (?, ?, 'video', 'clip.mp4')", (vid_id, chat_jid))
+            with patch.object(Path, "read_bytes", side_effect=AssertionError("must not read binary payload")):
+                vid_res = whatsapp.read_downloaded_media(vid_id, chat_jid)
+            assert vid_res["success"] is True and vid_res["kind"] == "binary" and vid_res["size_bytes"] == 7
+
+            # Punctuation-heavy FTS5 fallback queries recover cleanly instead of raising syntax errors
+            with closing(sqlite3.connect(audio_db)) as conn, conn:
+                conn.execute("CREATE VIRTUAL TABLE messages_fts USING fts5(id, chat_jid, sender, content, timestamp)")
+                conn.execute(
+                    "INSERT INTO messages_fts VALUES (?, ?, 'alice', 'Invoice 100 due tomorrow', '2026-12-01T10:00:00Z')",
+                    (msg_id, chat_jid),
+                )
+            with patch.object(whatsapp, "_should_read_via_bridge", return_value=False):
+                fts_ok, fts_rows = whatsapp.search_historical_messages('invoice:100-due"', chat_jid)
+            assert fts_ok is True and len(fts_rows) == 1
+
+            # Ambient proxy env vars must be bypassed automatically on loopback calls
+            with (
+                patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9"}),
+                patch.object(whatsapp.requests, "get", return_value=SuccessfulResponse()) as proxy_get,
+            ):
+                whatsapp.WHATSAPP_API_BASE_URL = "http://127.0.0.1:59999/api"
+                resp = whatsapp._bridge_http_request("GET", "reads/chats", headers={"X-BOB-Bridge-Token": "tok"})
+                assert resp.status_code == 200
+                assert proxy_get.call_args.kwargs["proxies"] == {"http": None, "https": None}
+        finally:
+            whatsapp.MESSAGES_DB_PATH = prev_audio_db
+
+        # Verify read-only GET recovers when bridge.runtime.json rotates port, while POST never retries
+        rt_home = Path(directory) / "rt-home"
+        rt_home.mkdir(parents=True)
+        (rt_home / "bridge.runtime.json").write_text(
+            json.dumps(
+                {
+                    "api_base_url": "http://127.0.0.1:59999/api",
+                    "store_dir": str(audio_store),
+                }
+            ),
+            encoding="utf-8",
+        )
+        prev_home = os.environ.get("BOB_WHATSAPP_HOME")
+        prev_url = whatsapp.WHATSAPP_API_BASE_URL
+        prev_uds = whatsapp.WHATSAPP_BRIDGE_UDS
+        os.environ["BOB_WHATSAPP_HOME"] = str(rt_home)
+        whatsapp.WHATSAPP_API_BASE_URL = "http://127.0.0.1:50001/api"
+        whatsapp.WHATSAPP_BRIDGE_UDS = ""
+        try:
+            seen_urls: list[str] = []
+
+            def fake_get(url: str, **kwargs: object) -> object:
+                seen_urls.append(url)
+                if url.startswith("http://127.0.0.1:50001/"):
+                    raise whatsapp.requests.ConnectionError("stale port")
+                return SuccessfulDownloadResponse()
+
+            post_urls: list[str] = []
+
+            def fake_post(url: str, **kwargs: object) -> object:
+                post_urls.append(url)
+                raise whatsapp.requests.ConnectionError("ambiguous")
+
+            with patch.object(whatsapp.requests, "get", side_effect=fake_get):
+                resp = whatsapp._bridge_http_request("GET", "reads/chats", headers={"X-BOB-Bridge-Token": "tok"})
+                assert resp.status_code == 200
+            assert seen_urls == [
+                "http://127.0.0.1:50001/api/reads/chats",
+                "http://127.0.0.1:59999/api/reads/chats",
+            ]
+
+            with patch.object(whatsapp.requests, "post", side_effect=fake_post):
+                try:
+                    whatsapp._bridge_http_request("POST", "send", json_payload={}, headers={"X-BOB-Bridge-Token": "tok"})
+                    raise AssertionError("POST must not retry on ConnectionError")
+                except whatsapp.requests.ConnectionError:
+                    pass
+            assert post_urls == ["http://127.0.0.1:59999/api/send"]
+        finally:
+            whatsapp.WHATSAPP_API_BASE_URL = prev_url
+            whatsapp.WHATSAPP_BRIDGE_UDS = prev_uds
+            os.environ["BOB_WHATSAPP_API_BASE_URL"] = prev_url
+            if prev_home is None:
+                os.environ.pop("BOB_WHATSAPP_HOME", None)
+            else:
+                os.environ["BOB_WHATSAPP_HOME"] = prev_home
 
     print("PASS: bridge query encoding, governed message/chat/rich/channel/Status/call contracts, media outcomes, and temporary audio cleanup")
 

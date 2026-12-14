@@ -38,7 +38,7 @@ Legacy contact, chat, message, interaction, and context reads return explicit di
 | `get_message_state` | Reconcile edits, revocation, reactions, receipts, and outbound identity |
 | `list_agent_events` | Consume new live event metadata with a cursor |
 | `search_historical_messages` | Search the configured local FTS index |
-| `read_downloaded_media` | Safely inspect a previously downloaded text, CSV, JSON, PDF, DOCX, XLSX, PPTX, HTML, ICS, or image attachment confined within the bridge media store |
+| `read_downloaded_media` | Safely inspect a previously downloaded text, CSV, JSON, PDF, DOCX, XLSX, PPTX, HTML, ICS, image, or audio voice-note attachment confined within the bridge media store (with optional bounded `include_audio_base64` and local offline transcription) |
 
 ## Bridge-backed read
 

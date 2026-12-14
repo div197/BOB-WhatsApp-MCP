@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fnmatch
 import hashlib
@@ -10,10 +11,10 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
-from typing import Any
+from typing import Any, Iterator
 import uuid
 
-from bob_whatsapp_mcp.paths import connect_sqlite, ensure_private_dir, ensure_private_file, sqlite_ro_uri
+from bob_whatsapp_mcp.paths import checkpoint_and_optimize_sqlite, ensure_private_dir, ensure_private_file, sqlite_connection, sqlite_ro_uri
 
 
 def _now() -> datetime:
@@ -22,6 +23,13 @@ def _now() -> datetime:
 
 def _iso(value: datetime | None = None) -> str:
     return (value or _now()).isoformat()
+
+
+def _utc_day_bounds() -> tuple[str, str, str]:
+    day = _now().date()
+    start = day.isoformat() + "T00:00:00"
+    end = (day + timedelta(days=1)).isoformat() + "T00:00:00"
+    return day.isoformat(), start, end
 
 
 def _json(value: Any) -> str:
@@ -51,13 +59,15 @@ class OrchestrationStore:
         self._initialize()
         ensure_private_file(self.path)
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = connect_sqlite(self.path, timeout=5)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 5000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        connection.execute("PRAGMA foreign_keys = ON")
-        return connection
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_connection(
+            self.path,
+            timeout=5,
+            row_factory=sqlite3.Row,
+            pragmas=("PRAGMA busy_timeout = 5000", "PRAGMA journal_mode = WAL", "PRAGMA foreign_keys = ON"),
+        ) as connection:
+            yield connection
 
     def _initialize(self) -> None:
         with self._connect() as connection:
@@ -207,6 +217,14 @@ class OrchestrationStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_work_evaluations_created
                     ON work_evaluations(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_work_lease_expiry
+                    ON work_items(status, lease_expires_at);
+                CREATE INDEX IF NOT EXISTS idx_work_agent_status
+                    ON work_items(lease_agent_id, status, updated_at);
+                CREATE INDEX IF NOT EXISTS idx_schedules_status_due
+                    ON schedules(status, due_at);
+                CREATE INDEX IF NOT EXISTS idx_usage_agent_recorded
+                    ON usage_events(agent_id, recorded_at);
                 """
             )
 
@@ -306,7 +324,7 @@ class OrchestrationStore:
     def _sync_events(self, connection: sqlite3.Connection, limit: int = 500) -> dict[str, int]:
         if not self.messages_db.exists():
             return {"ingested": 0, "cursor": 0}
-        with connect_sqlite(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as source:
+        with sqlite_connection(sqlite_ro_uri(self.messages_db), uri=True, timeout=5) as source:
             exists = source.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='agent_events'"
             ).fetchone()
@@ -439,11 +457,11 @@ class OrchestrationStore:
             sync = self._sync_events(connection)
             due = self._materialize_due(connection)
             recovered = self._recover_expired(connection)
-            today = _now().date().isoformat()
+            _, day_start, day_end = _utc_day_bounds()
             completed_today = connection.execute(
                 """SELECT COUNT(*) FROM work_items WHERE lease_agent_id = ? AND status = 'completed'
-                AND substr(updated_at, 1, 10) = ?""",
-                (agent_id, today),
+                AND updated_at >= ? AND updated_at < ?""",
+                (agent_id, day_start, day_end),
             ).fetchone()[0]
             if completed_today >= agent["daily_work_limit"]:
                 return {"success": False, "message": "agent daily work limit reached"}
@@ -878,6 +896,17 @@ class OrchestrationStore:
             decision, pattern = selected["decision"], selected["tool_pattern"]
         return {"success": True, "tool_name": tool_name, "decision": decision, "matched_pattern": pattern}
 
+    @staticmethod
+    def _today_usage(connection: sqlite3.Connection, agent_id: str) -> tuple[str, tuple[int, int, int]]:
+        today, day_start, day_end = _utc_day_bounds()
+        row = connection.execute(
+            """SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(cost_micros),0),
+            COALESCE(SUM(external_actions),0) FROM usage_events
+            WHERE agent_id=? AND recorded_at >= ? AND recorded_at < ?""",
+            (agent_id, day_start, day_end),
+        ).fetchone()
+        return today, (int(row[0]), int(row[1]), int(row[2]))
+
     def record_usage(
         self,
         agent_id: str,
@@ -892,13 +921,7 @@ class OrchestrationStore:
         with self._connect() as connection:
             self._leased(connection, agent_id, token, work_id, lease_token)
             agent = connection.execute("SELECT * FROM agents WHERE agent_id=?", (agent_id,)).fetchone()
-            today = _now().date().isoformat()
-            current = connection.execute(
-                """SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(cost_micros),0),
-                COALESCE(SUM(external_actions),0) FROM usage_events
-                WHERE agent_id=? AND substr(recorded_at, 1, 10)=?""",
-                (agent_id, today),
-            ).fetchone()
+            _, current = self._today_usage(connection, agent_id)
             projected = [current[index] + values[index] for index in range(3)]
             limits = [agent["daily_token_limit"], agent["daily_cost_micros"], agent["daily_external_action_limit"]]
             labels = ["token", "cost", "external action"]
@@ -914,13 +937,7 @@ class OrchestrationStore:
     def budget(self, agent_id: str, token: str) -> dict[str, Any]:
         with self._connect() as connection:
             agent = self._agent(connection, agent_id, token)
-            today = _now().date().isoformat()
-            usage = connection.execute(
-                """SELECT COALESCE(SUM(tokens),0), COALESCE(SUM(cost_micros),0),
-                COALESCE(SUM(external_actions),0) FROM usage_events
-                WHERE agent_id=? AND substr(recorded_at, 1, 10)=?""",
-                (agent_id, today),
-            ).fetchone()
+            today, usage = self._today_usage(connection, agent_id)
         return {
             "success": True,
             "agent_id": agent_id,
@@ -1088,3 +1105,7 @@ class OrchestrationStore:
             "agent_event_cursor": int(cursor["value"]) if cursor else 0,
             "execution_boundary": "This control plane coordinates external agents; it does not embed or host an LLM.",
         }
+
+    def maintenance(self) -> None:
+        with self._connect() as connection:
+            checkpoint_and_optimize_sqlite(connection)

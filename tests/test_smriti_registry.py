@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify the model-neutral Smriti lifecycle and authorization registry."""
 
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys

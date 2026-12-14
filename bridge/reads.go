@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -453,6 +454,51 @@ func resolveSenderDisplayNames(db *sql.DB, records []map[string]interface{}) {
 			record["sender_name"] = resolved
 		}
 	}
+}
+
+// sanitizeFTS5Query turns punctuation-heavy searches into quoted literal FTS5 tokens
+// so user queries containing '-', ':', '+', or unmatched quotes do not trigger syntax errors.
+func sanitizeFTS5Query(raw string) string {
+	tokens := make([]string, 0, 8)
+	var current strings.Builder
+	flush := func() {
+		if current.Len() > 0 {
+			tokens = append(tokens, `"`+current.String()+`"`)
+			current.Reset()
+		}
+	}
+	for _, r := range raw {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			current.WriteRune(r)
+		} else {
+			flush()
+		}
+	}
+	flush()
+	return strings.Join(tokens, " ")
+}
+
+func isFTSQuerySyntaxError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "fts") || strings.Contains(lower, "syntax error") || strings.Contains(lower, "no such column") || strings.Contains(lower, "unterminated")
+}
+
+func queryFTSSearchRows(db *sql.DB, query, chatJID string, limit int) (*sql.Rows, error) {
+	orderExpr := sqlTimestampJulianExpr("timestamp") + " DESC, rowid DESC"
+	if chatJID != "" {
+		escChat := "%" + sqlLikeEscaper.Replace(chatJID) + "%"
+		return db.Query(
+			`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
+			query, escChat, limit,
+		)
+	}
+	return db.Query(
+		`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY `+orderExpr+` LIMIT ?`,
+		query, limit,
+	)
 }
 
 func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *MessageStore) {
@@ -1376,18 +1422,6 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		limit := parseReadIntParam(r, "limit", 20, 1, 200)
 		orderExpr := sqlTimestampJulianExpr("timestamp") + " DESC, rowid DESC"
 		escChat := "%" + sqlLikeEscaper.Replace(chatJID) + "%"
-		queryFTS := func(matchExpr string) (*sql.Rows, error) {
-			if chatJID != "" {
-				return messageStore.db.Query(
-					`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
-					matchExpr, escChat, limit,
-				)
-			}
-			return messageStore.db.Query(
-				`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY `+orderExpr+` LIMIT ?`,
-				matchExpr, limit,
-			)
-		}
 		queryLike := func() (*sql.Rows, error) {
 			likePattern := "%" + sqlLikeEscaper.Replace(strings.ToLower(query)) + "%"
 			if chatJID != "" {
@@ -1408,17 +1442,26 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		if !hasSearchableTokenRune(query) {
 			rows, err = queryLike()
 		} else {
-			rows, err = queryFTS(query)
+			rows, err = queryFTSSearchRows(messageStore.db, query, chatJID, limit)
 			if err != nil {
 				quotedPhrase := `"` + strings.ReplaceAll(query, `"`, `""`) + `"`
-				rows, err = queryFTS(quotedPhrase)
+				rows, err = queryFTSSearchRows(messageStore.db, quotedPhrase, chatJID, limit)
+			}
+			if isFTSQuerySyntaxError(err) {
+				if safeQuery := sanitizeFTS5Query(query); safeQuery != "" {
+					rows, err = queryFTSSearchRows(messageStore.db, safeQuery, chatJID, limit)
+				}
 			}
 			if err != nil {
 				rows, err = queryLike()
 			}
 		}
 		if err != nil {
-			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error(), "results": []interface{}{}})
+			status := http.StatusBadRequest
+			if !errors.Is(err, sql.ErrNoRows) && !isFTSQuerySyntaxError(err) {
+				status = http.StatusInternalServerError
+			}
+			writeReadJSON(w, status, map[string]interface{}{"success": false, "message": err.Error(), "results": []interface{}{}})
 			return
 		}
 		defer rows.Close()

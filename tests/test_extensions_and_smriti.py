@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Verify Smriti hybrid search, poll vote aggregation, secrets backend, and SSE subscription push."""
 
+import atexit
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import hashlib
 import json
@@ -20,9 +22,13 @@ import anyio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
+_TEST_STATE_DIR = tempfile.TemporaryDirectory()
+atexit.register(_TEST_STATE_DIR.cleanup)
+os.environ.setdefault("BOB_WHATSAPP_HOME", _TEST_STATE_DIR.name)
+
 from bob_whatsapp_mcp import secrets_store, whatsapp
 from bob_whatsapp_mcp.paths import connect_sqlite
-from bob_whatsapp_mcp.server import _watch_bridge_events_sse, mcp
+from bob_whatsapp_mcp.server import _expand_optional_path, _watch_bridge_events_sse, _watch_bridge_events_sse_forever, mcp
 from bob_whatsapp_mcp.smriti_engine import LocalHybridSmritiEngine
 
 
@@ -201,6 +207,13 @@ async def test_sse_to_mcp_subscription_bus() -> None:
         await _watch_bridge_events_sse(f"http://127.0.0.1:{port}/api")
         assert "whatsapp://status" in received
         assert "whatsapp://chat/15550001111@s.whatsapp.net" in received
+
+        received.clear()
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(_watch_bridge_events_sse_forever, f"http://127.0.0.1:{port}/api")
+            await anyio.sleep(0.1)
+            tg.cancel_scope.cancel()
+        assert "whatsapp://chat/15550001111@s.whatsapp.net" in received
     finally:
         unsub()
         server.shutdown()
@@ -374,6 +387,14 @@ def test_personal_edge_cases() -> None:
             assert pending["success"] is True and pending["count"] == 1
             assert pending["pending"][0]["chat_jid"] == "120363001@g.us"
             assert pending["pending"][0]["sender_name"] == "Mom"
+
+            # 3b. get_last_interaction returns latest matching message with resolved sender_name
+            last_msg = whatsapp.get_last_interaction("120363001@g.us")
+            assert last_msg is not None
+            assert last_msg.chat_jid == "120363001@g.us"
+            assert last_msg.sender_name == "Mom"
+            assert _expand_optional_path("") == ""
+            assert _expand_optional_path("~/avatar.jpg") == os.path.expanduser("~/avatar.jpg")
 
             # 4. read_downloaded_media requires download_media first when file not present
             missing_media = whatsapp.read_downloaded_media("MSG_PDF_1", "120363001@g.us")

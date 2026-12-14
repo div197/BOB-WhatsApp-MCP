@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify modular MCP toolsets (core/social/orchestrator/full) and CLI entrypoint."""
 
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -162,9 +163,18 @@ def main() -> None:
     env = {**os.environ, "PYTHONPATH": py_path}
 
     with tempfile.TemporaryDirectory() as directory:
+        isolated_home = Path(directory) / "isolated-home"
+        isolated_env = {
+            **env,
+            "HOME": str(isolated_home),
+            "USERPROFILE": str(isolated_home),
+            "APPDATA": str(isolated_home / "AppData" / "Roaming"),
+            "LOCALAPPDATA": str(isolated_home / "AppData" / "Local"),
+            "CODEX_HOME": str(isolated_home / ".codex"),
+        }
         init_res = subprocess.run(
             [sys.executable, "-m", "bob_whatsapp_mcp.cli", "--state-dir", directory, "init", "--toolset", "core"],
-            env=env,
+            env=isolated_env,
             capture_output=True,
             text=True,
             check=True,
@@ -173,7 +183,7 @@ def main() -> None:
 
         doctor_res = subprocess.run(
             [sys.executable, "-m", "bob_whatsapp_mcp.cli", "--state-dir", directory, "doctor"],
-            env=env,
+            env=isolated_env,
             capture_output=True,
             text=True,
             check=True,
@@ -205,10 +215,13 @@ def main() -> None:
                 "progressive",
             ],
             env={
-                **env,
+                **isolated_env,
                 "PATH": os.defpath,
                 "HOME": str(fake_home),
                 "USERPROFILE": str(fake_home),
+                "APPDATA": str(fake_home / "AppData" / "Roaming"),
+                "LOCALAPPDATA": str(fake_home / "AppData" / "Local"),
+                "CODEX_HOME": str(fake_home / ".codex"),
                 "BOB_WHATSAPP_BRIDGE_BIN": str(fake_bin),
             },
             capture_output=True,
@@ -223,7 +236,7 @@ def main() -> None:
 
         tools_res = subprocess.run(
             [sys.executable, "-m", "bob_whatsapp_mcp.cli", "tools", "--toolset", "core"],
-            env=env,
+            env=isolated_env,
             capture_output=True,
             text=True,
             check=True,
@@ -232,7 +245,7 @@ def main() -> None:
 
         sec_res = subprocess.run(
             [sys.executable, "-m", "bob_whatsapp_mcp.cli", "--state-dir", directory, "secrets", "status"],
-            env={**env, "BOB_WHATSAPP_SECRET_BACKEND": "private_file"},
+            env={**isolated_env, "BOB_WHATSAPP_SECRET_BACKEND": "private_file"},
             capture_output=True,
             text=True,
             check=True,
@@ -241,7 +254,7 @@ def main() -> None:
 
         audit_res = subprocess.run(
             [sys.executable, "-m", "bob_whatsapp_mcp.cli", "--state-dir", directory, "audit", "verify"],
-            env=env,
+            env=isolated_env,
             capture_output=True,
             text=True,
             check=True,

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify cross-platform built-in AES-256-GCM encrypted backup, verification, and restore activation."""
 
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys

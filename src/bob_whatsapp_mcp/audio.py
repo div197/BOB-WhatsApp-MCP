@@ -71,9 +71,12 @@ def convert_to_opus_ogg(
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=120,
             check=True,
         )
         return output_file
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("ffmpeg timed out while converting audio") from exc
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(f"Failed to convert audio with ffmpeg: {exc.stderr}") from exc
 

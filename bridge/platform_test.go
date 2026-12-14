@@ -138,6 +138,35 @@ func TestQRWebServerLifecycle(t *testing.T) {
 		t.Fatalf("expected 200 OK after pairing, got %d", pageResp.StatusCode)
 	}
 	srv.WaitPairedScreenServed(500_000_000)
+
+	// Separate instance cleanly reports failure/expiry state via JSON and HTML.
+	failedSrv, err := startQRWebServer()
+	if err != nil {
+		t.Fatalf("startQRWebServer (failed branch) failed: %v", err)
+	}
+	defer failedSrv.Close()
+	failedSrv.MarkFailed("pairing timed out")
+	failStatusResp, err := http.Get(failedSrv.url + "qr/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failStatus map[string]interface{}
+	_ = json.NewDecoder(failStatusResp.Body).Decode(&failStatus)
+	failStatusResp.Body.Close()
+	if failStatus["failed"] != true || failStatus["error"] != "pairing timed out" {
+		t.Fatalf("unexpected failed /qr/status payload: %#v", failStatus)
+	}
+	failPageResp, err := http.Get(failedSrv.url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var failHTML bytes.Buffer
+	_, _ = failHTML.ReadFrom(failPageResp.Body)
+	failPageResp.Body.Close()
+	if failPageResp.StatusCode != http.StatusOK || !bytes.Contains(failHTML.Bytes(), []byte("QR Pairing Session Ended")) {
+		t.Fatalf("expected failure screen HTML, got status=%d", failPageResp.StatusCode)
+	}
+	failedSrv.WaitFailedScreenServed(500_000_000)
 }
 
 func TestNormalizePairingPhone(t *testing.T) {
@@ -156,5 +185,25 @@ func TestNormalizePairingPhone(t *testing.T) {
 		if _, err := normalizePairingPhone(bad); err == nil {
 			t.Fatalf("expected normalizePairingPhone(%q) to fail", bad)
 		}
+	}
+}
+
+func TestRotatingLogSinkAndConfigFlag(t *testing.T) {
+	cfg, err := parseBridgeConfig([]string{"--log-file", "/tmp/bob-bridge.log"}, func(string) string { return "" })
+	if err != nil || cfg.logFile != "/tmp/bob-bridge.log" {
+		t.Fatalf("expected --log-file parsed, got cfg=%+v err=%v", cfg, err)
+	}
+	logPath := filepath.Join(t.TempDir(), "bridge.stdout.log")
+	sink, err := openRotatingLogSink(logPath, 64)
+	if err != nil {
+		t.Fatalf("openRotatingLogSink failed: %v", err)
+	}
+	defer sink.Close()
+	logger := newBridgeLogger(sink, "Client", "WARN")
+	for i := 0; i < 6; i++ {
+		logger.Warnf("long-horizon warning entry number %d", i)
+	}
+	if _, err := os.Stat(logPath + ".1"); err != nil {
+		t.Fatalf("expected rotated backup log %s.1: %v", logPath, err)
 	}
 }

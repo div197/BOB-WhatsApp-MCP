@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime, time, timezone
+from datetime import datetime, time, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -12,15 +13,16 @@ from pathlib import Path
 import secrets
 import sqlite3
 import sys
-from typing import Any, Literal
+from typing import Any, Iterator, Literal
 import uuid
 
 from bob_whatsapp_mcp.paths import (
-    connect_sqlite,
+    checkpoint_and_optimize_sqlite,
     create_private_secret_file,
     default_state_dir,
     ensure_private_dir,
     ensure_private_file,
+    sqlite_connection,
 )
 from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
@@ -330,10 +332,12 @@ class RuntimeControl:
                 "previous_hash": previous_hash,
             }
             event_hmac = hmac.new(key, previous_hash.encode() + _canonical(event), hashlib.sha256).hexdigest()
-            connection.execute(
+            cur = connection.execute(
                 "INSERT INTO audit_events(event_json, previous_hash, event_hmac) VALUES (?, ?, ?)",
                 (json.dumps(event, sort_keys=True, ensure_ascii=False), previous_hash, event_hmac),
             )
+            if cur.lastrowid and cur.lastrowid % 500 == 0:
+                checkpoint_and_optimize_sqlite(connection)
         return event_hmac
 
     def verify_audit(self) -> tuple[bool, int, str]:
@@ -374,11 +378,14 @@ class RuntimeControl:
             "audit_head": last_hash,
         }
 
-    def _audit_connection(self) -> sqlite3.Connection:
-        connection = connect_sqlite(self.control_path, timeout=10)
-        connection.execute("PRAGMA busy_timeout = 10000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        return connection
+    @contextmanager
+    def _audit_connection(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_connection(
+            self.control_path,
+            timeout=10,
+            pragmas=("PRAGMA busy_timeout = 10000", "PRAGMA journal_mode = WAL"),
+        ) as connection:
+            yield connection
 
     def _ensure_audit_schema(self) -> None:
         ensure_private_dir(self.state_dir)
@@ -391,6 +398,9 @@ class RuntimeControl:
                     event_hmac TEXT NOT NULL UNIQUE,
                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 )"""
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_audit_events_created_at ON audit_events(created_at)"
             )
         ensure_private_file(self.control_path)
 
@@ -434,10 +444,14 @@ class RuntimeControl:
 
     def _external_mutations_today(self) -> int:
         today = datetime.now().astimezone().date()
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S")
         count = 0
         self._ensure_audit_schema()
         with self._audit_connection() as connection:
-            for (event_json,) in connection.execute("SELECT event_json FROM audit_events"):
+            for (event_json,) in connection.execute(
+                "SELECT event_json FROM audit_events WHERE created_at >= ? ORDER BY sequence DESC",
+                (cutoff,),
+            ):
                 event = json.loads(event_json)
                 timestamp = datetime.fromisoformat(event["timestamp"]).astimezone()
                 if (
@@ -455,9 +469,11 @@ class RuntimeControl:
             return 0
         self._ensure_audit_schema()
         now = datetime.now(timezone.utc)
+        cutoff = (now - timedelta(seconds=min_gap + 3600)).strftime("%Y-%m-%d %H:%M:%S")
         with self._audit_connection() as connection:
             rows = connection.execute(
-                "SELECT event_json FROM audit_events ORDER BY sequence DESC LIMIT 20"
+                "SELECT event_json FROM audit_events WHERE created_at >= ? ORDER BY sequence DESC",
+                (cutoff,),
             ).fetchall()
         for (event_json,) in rows:
             event = json.loads(event_json)
@@ -477,12 +493,15 @@ class RuntimeControl:
 class DraftStore:
     """Local review queue plus durable at-most-once outbound state machine."""
 
-    def _connect(self) -> sqlite3.Connection:
-        connection = connect_sqlite(self.path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA busy_timeout = 10000")
-        connection.execute("PRAGMA journal_mode = WAL")
-        return connection
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with sqlite_connection(
+            self.path,
+            timeout=10,
+            row_factory=sqlite3.Row,
+            pragmas=("PRAGMA busy_timeout = 10000", "PRAGMA journal_mode = WAL"),
+        ) as connection:
+            yield connection
 
     def __init__(self, state_dir: Path):
         ensure_private_dir(state_dir)

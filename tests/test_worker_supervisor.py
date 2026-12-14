@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic proof for the persistent worker supervisor."""
 
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
@@ -61,6 +62,26 @@ def main() -> None:
             raise AssertionError("unsafe lease/timeout relationship accepted")
         except ValueError:
             pass
+
+        # Persistent run() survives transient SQLite contention and exits immediately on stop()
+        calls = 0
+
+        def transient_then_stop() -> dict[str, str]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise sqlite3.OperationalError("database is locked")
+            worker.stop()
+            return {"status": "idle"}
+
+        orig_run_once = worker.run_once
+        worker.run_once = transient_then_stop  # type: ignore[method-assign]
+        try:
+            worker.run(poll_seconds=0.05)
+        finally:
+            worker.run_once = orig_run_once  # type: ignore[method-assign]
+        store.maintenance()
+        assert calls == 2 and worker.stopping is True
     print("PASS: persistent supervisor claim, secret isolation, checkpoint, completion, bounded retry, and idle contract")
 
 

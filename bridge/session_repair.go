@@ -71,7 +71,8 @@ func syncAddressBookContacts(client *whatsmeow.Client, messageStore *MessageStor
 	if client == nil || client.Store == nil || client.Store.Contacts == nil || messageStore == nil || messageStore.db == nil {
 		return 0
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	contacts, err := client.Store.Contacts.GetAllContacts(ctx)
 	if err != nil {
 		logger.Warnf("Failed to load phonebook contacts: %v", err)
@@ -122,7 +123,10 @@ func resolveUnnamedChats(client *whatsmeow.Client, messageStore *MessageStore, l
 		if err != nil || !isUnresolvedChatName(name, jid) {
 			continue
 		}
-		if resolved := resolveContactName(context.Background(), client, jid); resolved != "" {
+		lookupCtx, lookupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		resolved := resolveContactName(lookupCtx, client, jid)
+		lookupCancel()
+		if resolved != "" {
 			updates = append(updates, pending{rawJID, resolved})
 		}
 	}
@@ -193,7 +197,10 @@ func requestGapFill(client *whatsmeow.Client, messageStore *MessageStore, logger
 			MessageSource: types.MessageSource{Chat: chatJID, Sender: chatJID, IsFromMe: anchor.isFromMe},
 			ID:            anchor.id,
 		}
-		if _, err := client.SendPeerMessage(context.Background(), client.BuildHistorySyncRequest(lastKnown, 50)); err != nil {
+		gapCtx, gapCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_, err = client.SendPeerMessage(gapCtx, client.BuildHistorySyncRequest(lastKnown, 50))
+		gapCancel()
+		if err != nil {
 			logger.Warnf("Gap-fill request failed: %v", err)
 			continue
 		}

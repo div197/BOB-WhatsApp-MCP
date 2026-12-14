@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verify private cursor-based agent event consumption using synthetic metadata."""
 
+from contextlib import closing
 import importlib
 import os
 from pathlib import Path

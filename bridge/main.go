@@ -658,6 +658,17 @@ func (store *MessageStore) recordReceipt(receipt *events.Receipt) error {
 	return nil
 }
 
+func isLatestBridgeEventLoggedOut(db *sql.DB) bool {
+	if db == nil {
+		return false
+	}
+	var eventType string
+	err := db.QueryRow(
+		`SELECT event_type FROM bridge_events WHERE event_type IN ('logged_out', 'connected') ORDER BY id DESC LIMIT 1`,
+	).Scan(&eventType)
+	return err == nil && eventType == "logged_out"
+}
+
 func (store *MessageStore) operationalSummary() map[string]interface{} {
 	if store == nil || store.db == nil {
 		return map[string]interface{}{
@@ -870,6 +881,32 @@ func (store *MessageStore) Close() error {
 		return store.db.Close()
 	}
 	return nil
+}
+
+func checkpointAndOptimizeStore(db *sql.DB) {
+	if db == nil {
+		return
+	}
+	_, _ = db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	_, _ = db.Exec(`PRAGMA optimize`)
+}
+
+func startPeriodicStoreMaintenance(stop <-chan struct{}, interval time.Duration, dbs ...*sql.DB) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			for _, db := range dbs {
+				checkpointAndOptimizeStore(db)
+			}
+		}
+	}
 }
 
 func storeChatTx(exec sqlExecutor, jid, name string, lastMessageTime time.Time) error {
@@ -2431,6 +2468,10 @@ func classifyMediaDownloadError(err error) (code, message string, retryable bool
 		errors.Is(err, whatsmeow.ErrInvalidMediaSHA256),
 		errors.Is(err, whatsmeow.ErrInvalidUnencryptedMediaSHA256):
 		return "media_integrity_failed", "Downloaded media failed cryptographic integrity verification", false
+	case errors.Is(err, whatsmeow.ErrNotConnected),
+		errors.Is(err, whatsmeow.ErrNotLoggedIn),
+		errors.Is(err, whatsmeow.ErrIQTimedOut):
+		return "media_bridge_not_connected", "WhatsApp bridge is reconnecting; wait until the session is connected and retry", true
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
 		return "media_download_interrupted", "Media download was interrupted", true
 	case err == nil:
@@ -2583,8 +2624,29 @@ func (d *MediaDownloader) GetMediaType() whatsmeow.MediaType {
 	return d.MediaType
 }
 
+func iqReadTimeout() time.Duration {
+	return envBoundedDurationSeconds("BOB_WHATSAPP_IQ_TIMEOUT_SECONDS", 15, 2, 120)
+}
+
+func mediaDownloadTimeout() time.Duration {
+	return envBoundedDurationSeconds("BOB_WHATSAPP_DOWNLOAD_TIMEOUT_SECONDS", 30, 5, 300)
+}
+
+// requestIQContext derives a bounded request context so hung WhatsApp IQs
+// or cancelled HTTP callers cannot leak goroutines across 24/7 uptime.
+func requestIQContext(r *http.Request, timeout time.Duration) (context.Context, context.CancelFunc) {
+	parent := context.Background()
+	if r != nil && r.Context() != nil {
+		parent = r.Context()
+	}
+	return context.WithTimeout(parent, timeout)
+}
+
 // Function to download media from a message
-func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *MessageStore, messageID, chatJID string) (bool, string, string, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	// Query the database for the message
 	var mediaType, filename, url string
 	var mediaKey, fileSHA256, fileEncSHA256 []byte
@@ -2645,6 +2707,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
 		return false, "", "", "", fmt.Errorf("incomplete media information for download")
 	}
+	if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
+		return false, "", "", "", whatsmeow.ErrNotConnected
+	}
 
 	fmt.Printf("Attempting governed media download...\n")
 
@@ -2698,9 +2763,9 @@ func downloadMedia(client *whatsmeow.Client, messageStore *MessageStore, message
 		tempFile.Close()
 		return false, "", "", "", fmt.Errorf("failed to secure temporary media file: %v", err)
 	}
-	if err := client.DownloadToFile(context.Background(), downloader, tempFile); err != nil {
+	if err := client.DownloadToFile(ctx, downloader, tempFile); err != nil {
 		tempFile.Close()
-		return false, "", "", "", fmt.Errorf("failed to download media: %v", err)
+		return false, "", "", "", fmt.Errorf("failed to download media: %w", err)
 	}
 	if err := tempFile.Sync(); err != nil {
 		tempFile.Close()
@@ -2769,25 +2834,30 @@ func truncateUTF8Filename(name string, maxBytes int) string {
 	return trimmed + ext
 }
 
-func safeMediaFilename(filename, messageID, mediaType string) string {
-	trimmed := strings.TrimSpace(filename)
-	trimmed = strings.ReplaceAll(trimmed, "\\", "/")
-	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
-		trimmed = trimmed[idx+1:]
+func sanitizeNTFSFilenameComponent(raw string) string {
+	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "\\", "/")
+	if idx := strings.LastIndexByte(cleaned, '/'); idx >= 0 {
+		cleaned = cleaned[idx+1:]
 	}
-	var sanitized strings.Builder
-	for _, r := range trimmed {
-		switch {
-		case r < 0x20 || r == 0x7f:
+	var out strings.Builder
+	for _, r := range cleaned {
+		if r == 0x7f {
 			continue
-		case strings.ContainsRune(`<>:"/\|?*`, r):
-			sanitized.WriteByte('_')
-		default:
-			sanitized.WriteRune(r)
+		}
+		if r < 0x20 || strings.ContainsRune(`<>:"/\|?*`, r) {
+			if r < 0x20 {
+				continue
+			}
+			out.WriteByte('_')
+		} else {
+			out.WriteRune(r)
 		}
 	}
-	name := strings.TrimRight(strings.TrimSpace(sanitized.String()), ". ")
-	name = truncateUTF8Filename(name, 180)
+	return strings.TrimRight(strings.TrimSpace(out.String()), ". ")
+}
+
+func safeMediaFilename(filename, messageID, mediaType string) string {
+	name := truncateUTF8Filename(sanitizeNTFSFilenameComponent(filename), 180)
 	if name == "" || name == "." || name == ".." {
 		extension := map[string]string{"image": ".jpg", "video": ".mp4", "audio": ".ogg"}[mediaType]
 		sum := sha256.Sum256([]byte(messageID))
@@ -2852,17 +2922,16 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		connected := false
-		loggedIn := false
-		if client != nil {
-			connected = client.IsConnected()
-			loggedIn = client.IsLoggedIn()
-		}
+		paired := client != nil && client.Store != nil && client.Store.ID != nil
+		connected := client != nil && client.IsConnected()
+		loggedIn := client != nil && client.IsLoggedIn()
 		storeID := ""
+		loggedOut := !paired
 		var opsSummary interface{} = map[string]interface{}{}
 		var protoHealth interface{} = map[string]interface{}{}
 		if messageStore != nil {
 			storeID = bridgeStoreFingerprint(messageStore.storeDir)
+			loggedOut = !paired || isLatestBridgeEventLoggedOut(messageStore.db)
 			opsSummary = messageStore.operationalSummary()
 			protoHealth = whatsmeowProtocolHealth(messageStore)
 		}
@@ -2872,8 +2941,10 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			"bridge":         "bob-whatsapp-mcp",
 			"bridge_version": bridgeVersion,
 			"store_id":       storeID,
+			"paired":         paired,
 			"connected":      connected,
 			"logged_in":      loggedIn,
+			"logged_out":     loggedOut,
 			"uds_enabled":    udsListener != nil,
 			"operations":     opsSummary,
 			"protocol":       protoHealth,
@@ -3044,8 +3115,10 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			return
 		}
 
-		// Download the media
-		success, mediaType, filename, path, err := downloadMedia(client, messageStore, req.MessageID, req.ChatJID)
+		// Download the media under a bounded request-linked context.
+		dlCtx, cancel := requestIQContext(r, mediaDownloadTimeout())
+		defer cancel()
+		success, mediaType, filename, path, err := downloadMedia(dlCtx, client, messageStore, req.MessageID, req.ChatJID)
 
 		// Set response headers
 		w.Header().Set("Content-Type", "application/json")
@@ -3520,7 +3593,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		groups, err := client.GetJoinedGroups(context.Background())
+		ctx, cancel := requestIQContext(r, iqReadTimeout())
+		defer cancel()
+		groups, err := client.GetJoinedGroups(ctx)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -3535,8 +3610,10 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		ctx, cancel := requestIQContext(r, iqReadTimeout())
+		defer cancel()
 		if code := strings.TrimSpace(r.URL.Query().Get("code")); code != "" {
-			info, err := client.GetGroupInfoFromLink(context.Background(), code)
+			info, err := client.GetGroupInfoFromLink(ctx, code)
 			w.Header().Set("Content-Type", "application/json")
 			if err != nil {
 				w.WriteHeader(http.StatusUnprocessableEntity)
@@ -3551,7 +3628,7 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		link, err := client.GetGroupInviteLink(context.Background(), groupJID, false)
+		link, err := client.GetGroupInviteLink(ctx, groupJID, false)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -3571,7 +3648,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		requests, err := client.GetGroupRequestParticipants(context.Background(), groupJID)
+		ctx, cancel := requestIQContext(r, iqReadTimeout())
+		defer cancel()
+		requests, err := client.GetGroupRequestParticipants(ctx, groupJID)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -3591,7 +3670,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		groups, err := client.GetSubGroups(context.Background(), communityJID)
+		ctx, cancel := requestIQContext(r, iqReadTimeout())
+		defer cancel()
+		groups, err := client.GetSubGroups(ctx, communityJID)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -3734,7 +3815,8 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			return
 		}
 		action := r.URL.Query().Get("action")
-		ctx := context.Background()
+		ctx, cancel := requestIQContext(r, iqReadTimeout())
+		defer cancel()
 		var result interface{}
 		var err error
 		switch action {
@@ -4036,7 +4118,7 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 		// Bound upstream IQ waits below the MCP client's 20-second read timeout.
 		// WhatsApp may leave unsupported newsletter update queries unanswered;
 		// request cancellation prevents abandoned handlers and goroutine buildup.
-		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+		ctx, cancel := requestIQContext(r, iqReadTimeout())
 		defer cancel()
 		var result interface{}
 		var err error
@@ -4194,7 +4276,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		privacy, err := client.GetStatusPrivacy(context.Background())
+		ctx, cancel := requestIQContext(r, iqReadTimeout())
+		defer cancel()
+		privacy, err := client.GetStatusPrivacy(ctx)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusUnprocessableEntity)
@@ -4377,7 +4461,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, "Invalid group JID", http.StatusBadRequest)
 			return
 		}
-		info, err := client.GetGroupInfo(context.Background(), groupJID)
+		ctx, cancel := requestIQContext(r, iqReadTimeout())
+		defer cancel()
+		info, err := client.GetGroupInfo(ctx, groupJID)
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -4429,7 +4515,7 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 		}
 	})
 
-	registerExtensionRoutes(mux, client, messageStore, waLog.Stdout("Extensions", "WARN", true))
+	registerExtensionRoutes(mux, client, messageStore, newBridgeLogger(activeBridgeLogSink.Load(), "Extensions", "WARN"))
 	registerReadRoutes(mux, client, messageStore)
 
 	server := &http.Server{
@@ -4508,12 +4594,25 @@ func runBridge() int {
 		return 0
 	}
 
+	logSink, logErr := openRotatingLogSink(cfg.logFile, defaultMaxLogBytes)
+	if logErr != nil {
+		fmt.Fprintf(os.Stderr, "Failed to open rotating log file %q: %v\n", cfg.logFile, logErr)
+		return 1
+	}
+	if logSink != nil {
+		activeBridgeLogSink.Store(logSink)
+		defer func() {
+			activeBridgeLogSink.Store(nil)
+			_ = logSink.Close()
+		}()
+	}
+
 	// Set up logger
-	logger := waLog.Stdout("Client", "WARN", true)
+	logger := newBridgeLogger(logSink, "Client", "WARN")
 	logger.Infof("Starting WhatsApp client...")
 
 	// Create database connection for storing session data
-	dbLog := waLog.Stdout("Database", "WARN", true)
+	dbLog := newBridgeLogger(logSink, "Database", "WARN")
 
 	// Create directory for database if it doesn't exist
 	if err := ensurePrivateDir(cfg.storeDir); err != nil {
@@ -4569,6 +4668,7 @@ func runBridge() int {
 		return 1
 	}
 	client.EnableAutoReconnect = true
+	client.InitialAutoReconnect = true
 	client.UseRetryMessageStore = true
 	if cfg.proxyURL != "" {
 		if err := client.SetProxyAddress(cfg.proxyURL); err != nil {
@@ -4593,9 +4693,10 @@ func runBridge() int {
 			close(offlineSyncDone)
 		})
 	}
+	authConnected := make(chan struct{}, 1)
 
 	// Setup event handling for messages and history sync
-	client.AddEventHandler(func(evt interface{}) {
+	handlerID := client.AddEventHandler(func(evt interface{}) {
 		switch v := evt.(type) {
 		case *events.Message:
 			rawChat, rawSender, rawSenderAlt, rawRecipientAlt := v.Info.Chat, v.Info.Sender, v.Info.SenderAlt, v.Info.RecipientAlt
@@ -4648,6 +4749,10 @@ func runBridge() int {
 			logger.Infof("Connected to WhatsApp")
 			if err := messageStore.recordBridgeEvent("connected", ""); err != nil {
 				logger.Errorf("Failed to record connection event: %v", err)
+			}
+			select {
+			case authConnected <- struct{}{}:
+			default:
 			}
 
 		case *events.Disconnected:
@@ -4774,9 +4879,18 @@ func runBridge() int {
 	})
 
 	// Connect to WhatsApp
-	if client.Store.ID == nil {
-		if err := pairInTerminal(client, cfg.phone, cfg.qrWeb); err != nil {
-			logger.Errorf("WhatsApp pairing failed: %v", err)
+	var webQR *qrWebServer
+	defer func() {
+		if webQR != nil {
+			webQR.Close()
+		}
+	}()
+	justPaired := client.Store.ID == nil
+	if justPaired {
+		var pairErr error
+		webQR, pairErr = pairInTerminal(client, cfg.phone, cfg.qrWeb)
+		if pairErr != nil {
+			logger.Errorf("WhatsApp pairing failed: %v", pairErr)
 			client.Disconnect()
 			return 1
 		}
@@ -4788,10 +4902,44 @@ func runBridge() int {
 		}
 	}
 
-	if !client.WaitForConnection(30 * time.Second) {
-		logger.Errorf("Failed to establish an authenticated WhatsApp connection")
-		client.Disconnect()
-		return 1
+	if justPaired || cfg.pairOnly {
+		authTimeout := 30 * time.Second
+		if justPaired {
+			// Post-QR pairing always triggers a WhatsApp 515 stream restart before login completes.
+			authTimeout = 45 * time.Second
+		}
+		if err := waitForAuthenticatedSession(func() bool {
+			return client.IsConnected() && client.IsLoggedIn()
+		}, authConnected, fatalExit, authTimeout); err != nil {
+			logger.Errorf("Failed to establish an authenticated WhatsApp connection: %v", err)
+			if webQR != nil {
+				webQR.MarkFailed(err.Error())
+				webQR.WaitFailedScreenServed(1500 * time.Millisecond)
+			}
+			client.RemoveEventHandler(handlerID)
+			client.Disconnect()
+			return 1
+		}
+	} else {
+		// Brief grace window for fast handshakes, while never failing daemon startup on transient
+		// reconnect waits so local reads and whatsmeow exponential backoff remain active.
+		_ = waitForAuthenticatedSession(func() bool {
+			return client.IsConnected() && client.IsLoggedIn()
+		}, authConnected, fatalExit, 3*time.Second)
+		select {
+		case reason := <-fatalExit:
+			logger.Errorf("Exiting for supervised restart: %s", reason)
+			client.RemoveEventHandler(handlerID)
+			client.Disconnect()
+			return 3
+		default:
+		}
+	}
+	if webQR != nil {
+		webQR.MarkPaired()
+		webQR.WaitPairedScreenServed(2 * time.Second)
+		webQR.Close()
+		webQR = nil
 	}
 	if cfg.pairOnly {
 		if cfg.pairSyncWait > 0 {
@@ -4811,6 +4959,7 @@ func runBridge() int {
 			fmt.Printf("Initial local snapshot ready (%d chats, %d messages, %d contacts).\n", syncedChats, syncedMsgs, syncedContacts)
 		}
 		fmt.Println("Pairing verified. The supervised bridge can now be started.")
+		client.RemoveEventHandler(handlerID)
 		client.Disconnect()
 		return 0
 	}
@@ -4818,9 +4967,11 @@ func runBridge() int {
 	server, serverExit, err := startRESTServerWithUDS(client, messageStore, cfg.port, loadBridgeToken(cfg.tokenFile), cfg.udsPath)
 	if err != nil {
 		logger.Errorf("Could not bind the loopback REST API: %v", err)
+		client.RemoveEventHandler(handlerID)
 		client.Disconnect()
 		return 1
 	}
+	defer client.RemoveEventHandler(handlerID)
 	defer server.Close()
 	defer removeUDSSocketFile(cfg.udsPath)
 
@@ -4831,12 +4982,20 @@ func runBridge() int {
 	}
 	defer removeRuntimeFile(cfg.runtimeFile)
 
+	stopMaint := make(chan struct{})
+	defer close(stopMaint)
+	go startPeriodicStoreMaintenance(stopMaint, 6*time.Hour, messageStore.db, sessionDB)
+
 	// Create a channel to keep the main goroutine alive
 	exitChan := make(chan os.Signal, 1)
 	signal.Notify(exitChan, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(exitChan)
 
-	fmt.Printf("WhatsApp authenticated; REST server listening at %s.\n", server.Addr)
+	if client.IsConnected() && client.IsLoggedIn() {
+		fmt.Printf("WhatsApp authenticated; REST server listening at %s.\n", server.Addr)
+	} else {
+		fmt.Printf("WhatsApp reconnecting in background; REST server listening at %s.\n", server.Addr)
+	}
 
 	// Wait for termination signal, or a fatal session event
 	select {
@@ -4855,30 +5014,65 @@ func runBridge() int {
 	}
 }
 
-func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) error {
+func waitForAuthenticatedSession(
+	isReady func() bool,
+	authConnected <-chan struct{},
+	fatalExit <-chan string,
+	timeout time.Duration,
+) error {
+	if isReady() {
+		return nil
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-authConnected:
+			if isReady() {
+				return nil
+			}
+		case <-ticker.C:
+			if isReady() {
+				return nil
+			}
+		case reason := <-fatalExit:
+			return fmt.Errorf("session terminated during connect (%s)", reason)
+		case <-deadline.C:
+			return errors.New("timed out waiting for authenticated WhatsApp connection")
+		}
+	}
+}
+
+var errQRBatchExpired = errors.New("pairing code expired; retry in the terminal")
+
+func shouldRenewQRBatch(err error, qrWeb bool, phone string, now time.Time, deadline time.Time) bool {
+	return qrWeb && strings.TrimSpace(phone) == "" && errors.Is(err, errQRBatchExpired) && now.Add(5*time.Second).Before(deadline)
+}
+
+func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) (*qrWebServer, error) {
 	enableUTF8VirtualConsole()
 	normalizedPhone, phoneErr := normalizePairingPhone(phone)
 	if phoneErr != nil {
-		return phoneErr
+		return nil, phoneErr
 	}
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	ctx, cancel := context.WithTimeout(sigCtx, 3*time.Minute)
-	defer cancel()
-	fmt.Println("Connecting to WhatsApp Web for device pairing (timeout: 3m)...")
-	updates, err := client.GetQRChannel(ctx)
-	if err != nil {
-		return errors.New("could not initialize the pairing channel")
+	pairingWindow := 3 * time.Minute
+	if qrWeb && normalizedPhone == "" {
+		// Keep browser QR pairing open across WhatsApp's ~2m QR batch resets.
+		pairingWindow = 10 * time.Minute
 	}
-	if err := client.Connect(); err != nil {
-		return errors.New("could not connect to WhatsApp for pairing")
-	}
+	overallDeadline := time.Now().Add(pairingWindow)
+	fmt.Printf("Connecting to WhatsApp Web for device pairing (timeout: %s)...\n", pairingWindow)
+
 	var webQR *qrWebServer
 	if qrWeb && normalizedPhone == "" {
 		var webErr error
 		webQR, webErr = startQRWebServer()
 		if webErr == nil {
-			defer webQR.Close()
 			if openBrowserURL(webQR.url) {
 				fmt.Printf("\nBrowser QR pairing page opened: %s\n", webQR.url)
 			} else {
@@ -4886,37 +5080,74 @@ func pairInTerminal(client *whatsmeow.Client, phone string, qrWeb bool) error {
 			}
 		}
 	}
+
 	phoneCodeShown := false
 	qrAttempt := 0
-	err = waitForPairing(ctx, updates, func(code string) error {
-		if normalizedPhone == "" {
-			qrAttempt++
-			if webQR != nil {
-				_ = webQR.UpdateCode(code)
-			}
-			fmt.Printf("\n[Attempt %d] Scan this QR with WhatsApp → Settings → Linked Devices → Link a device:\n", qrAttempt)
-			qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
-			if webQR != nil {
-				fmt.Printf("Prefer browser QR? Open: %s\n", webQR.url)
-			} else {
-				fmt.Println("Tip: if terminal blocks look misaligned, re-run with `--web` or `--phone <E164>`.")
-			}
-		} else if !phoneCodeShown {
-			pairingCode, err := client.PairPhone(ctx, normalizedPhone, true, whatsmeow.PairClientChrome, defaultCompanionDisplayName())
-			if err != nil {
-				return errors.New("could not generate a phone pairing code")
-			}
-			fmt.Println("\nWhatsApp → Settings → Linked Devices → Link a device → Link with phone number instead")
-			fmt.Printf("Enter pairing code: %s\n", pairingCode)
-			phoneCodeShown = true
+	for batch := 1; ; batch++ {
+		if client.Store.ID != nil {
+			return webQR, nil
 		}
-		return nil
-	})
-	if err == nil && webQR != nil {
-		webQR.MarkPaired()
-		webQR.WaitPairedScreenServed(1500 * time.Millisecond)
+		batchCtx, batchCancel := context.WithDeadline(sigCtx, overallDeadline)
+		updates, err := client.GetQRChannel(batchCtx)
+		if err != nil {
+			batchCancel()
+			if webQR != nil {
+				webQR.MarkFailed("could not initialize the pairing channel")
+				webQR.WaitFailedScreenServed(1500 * time.Millisecond)
+				webQR.Close()
+			}
+			return nil, errors.New("could not initialize the pairing channel")
+		}
+		if err := client.Connect(); err != nil {
+			batchCancel()
+			if webQR != nil {
+				webQR.MarkFailed("could not connect to WhatsApp for pairing")
+				webQR.WaitFailedScreenServed(1500 * time.Millisecond)
+				webQR.Close()
+			}
+			return nil, errors.New("could not connect to WhatsApp for pairing")
+		}
+		err = waitForPairing(batchCtx, updates, func(code string) error {
+			if normalizedPhone == "" {
+				qrAttempt++
+				if webQR != nil {
+					_ = webQR.UpdateCode(code)
+				}
+				fmt.Printf("\n[Attempt %d] Scan this QR with WhatsApp → Settings → Linked Devices → Link a device:\n", qrAttempt)
+				qrterminal.GenerateHalfBlock(code, qrterminal.L, os.Stdout)
+				if webQR != nil {
+					fmt.Printf("Prefer browser QR? Open: %s\n", webQR.url)
+				} else {
+					fmt.Println("Tip: if terminal blocks look misaligned, re-run with `--web` or `--phone <E164>`.")
+				}
+			} else if !phoneCodeShown {
+				pairingCode, err := client.PairPhone(batchCtx, normalizedPhone, true, whatsmeow.PairClientChrome, defaultCompanionDisplayName())
+				if err != nil {
+					return errors.New("could not generate a phone pairing code")
+				}
+				fmt.Println("\nWhatsApp → Settings → Linked Devices → Link a device → Link with phone number instead")
+				fmt.Printf("Enter pairing code: %s\n", pairingCode)
+				phoneCodeShown = true
+			}
+			return nil
+		})
+		batchCancel()
+		if err == nil {
+			return webQR, nil
+		}
+		if shouldRenewQRBatch(err, qrWeb, normalizedPhone, time.Now(), overallDeadline) {
+			client.Disconnect()
+			fmt.Printf("QR batch %d expired; renewing browser QR automatically (window remaining: %s)...\n", batch, time.Until(overallDeadline).Round(time.Second))
+			time.Sleep(500 * time.Millisecond)
+			continue
+		}
+		if webQR != nil {
+			webQR.MarkFailed(err.Error())
+			webQR.WaitFailedScreenServed(1500 * time.Millisecond)
+			webQR.Close()
+		}
+		return nil, err
 	}
-	return err
 }
 
 func waitForPairing(ctx context.Context, updates <-chan whatsmeow.QRChannelItem, showCode func(string) error) error {
@@ -4936,7 +5167,7 @@ func waitForPairing(ctx context.Context, updates <-chan whatsmeow.QRChannelItem,
 			case whatsmeow.QRChannelSuccess.Event:
 				return nil
 			case whatsmeow.QRChannelTimeout.Event:
-				return errors.New("pairing code expired; retry in the terminal")
+				return errQRBatchExpired
 			case whatsmeow.QRChannelClientOutdated.Event:
 				return errors.New("WhatsApp rejected the bridge version")
 			default:
@@ -4968,8 +5199,9 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 			name = extractConversationDisplayName(conversation)
 		}
 		if name == "" {
-			// If we didn't get a name, try group info
-			groupInfo, err := client.GetGroupInfo(context.Background(), jid)
+			infoCtx, infoCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			groupInfo, err := client.GetGroupInfo(infoCtx, jid)
+			infoCancel()
 			if err == nil && groupInfo.Name != "" {
 				name = groupInfo.Name
 			} else {
@@ -4983,7 +5215,10 @@ func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types
 		// This is an individual contact
 		logger.Infof("Resolving contact metadata")
 
-		if resolved := resolveContactName(context.Background(), client, jid); resolved != "" {
+		lookupCtx, lookupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		resolved := resolveContactName(lookupCtx, client, jid)
+		lookupCancel()
+		if resolved != "" {
 			name = resolved
 		} else if existingName != "" {
 			name = existingName
@@ -5269,17 +5504,22 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 
 		// Check if we're looking at an OpusHead packet (should be in first few pages)
 		if !foundOpusHead && pageSeqNum <= 1 {
+			if i+pageSize > len(data) {
+				break
+			}
 			// Look for "OpusHead" marker in this page
 			pageData := data[i : i+pageSize]
 			headPos := bytes.Index(pageData, []byte("OpusHead"))
-			if headPos >= 0 && headPos+12 < len(pageData) {
+			if headPos >= 0 {
 				// Found OpusHead, extract sample rate and pre-skip
 				// OpusHead format: Magic(8) + Version(1) + Channels(1) + PreSkip(2) + SampleRate(4) + ...
 				headPos += 8 // Skip "OpusHead" marker
-				// PreSkip is 2 bytes at offset 10
-				if headPos+12 <= len(pageData) {
+				if headPos+16 <= len(pageData) {
 					preSkip = binary.LittleEndian.Uint16(pageData[headPos+10 : headPos+12])
-					sampleRate = binary.LittleEndian.Uint32(pageData[headPos+12 : headPos+16])
+					parsedRate := binary.LittleEndian.Uint32(pageData[headPos+12 : headPos+16])
+					if parsedRate > 0 {
+						sampleRate = parsedRate
+					}
 					foundOpusHead = true
 					fmt.Printf("Found OpusHead: sampleRate=%d, preSkip=%d\n", sampleRate, preSkip)
 				}
@@ -5300,7 +5540,7 @@ func analyzeOggOpus(data []byte) (duration uint32, waveform []byte, err error) {
 	}
 
 	// Calculate duration based on granule position
-	if lastGranule > 0 {
+	if lastGranule > uint64(preSkip) && sampleRate > 0 {
 		// Formula for duration: (lastGranule - preSkip) / sampleRate
 		durationSeconds := float64(lastGranule-uint64(preSkip)) / float64(sampleRate)
 		duration = uint32(math.Ceil(durationSeconds))

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic lifecycle proof for the vendor-neutral conversation control plane."""
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path

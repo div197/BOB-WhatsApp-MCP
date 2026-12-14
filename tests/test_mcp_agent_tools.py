@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Safe cross-platform end-to-end stdio MCP contract test for BOB WhatsApp MCP."""
 
+from contextlib import closing
 import hashlib
 import json
 import os

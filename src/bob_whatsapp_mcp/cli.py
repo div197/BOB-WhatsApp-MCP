@@ -11,18 +11,21 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 
 from bob_whatsapp_mcp import __version__
 from bob_whatsapp_mcp.backup import CONFIRMATION, activate_restore, create_backup, decrypt_and_stage
 from bob_whatsapp_mcp.bridge_manager import (
     bridge_matches_state,
     ensure_installed_bridge_binary,
+    has_bridge_token_available,
     install_service,
     is_local_port_in_use,
     is_session_paired,
     load_bridge_secret_token,
     probe_bridge_status,
     read_runtime_metadata,
+    resolve_bridge_token_env,
     resolve_preferred_listen_port,
     resolve_uds_socket_path,
     service_status,
@@ -132,13 +135,22 @@ def _cmd_pair(args: argparse.Namespace) -> int:
             )
             return 0
         if live is not None:
+            svc_installed = bool(service_status(state_dir).get("service_installed"))
             print(
                 json.dumps(
                     {
                         "paired": True,
                         "relinked": False,
                         "bridge_live": True,
+                        "service_installed": svc_installed,
                         "error": f"Bridge PID {meta.get('pid')} is currently running. Stop the bridge/service before running `bob-whatsapp pair --relink`.",
+                        **(
+                            {
+                                "hint": "Run `bob-whatsapp service uninstall` before `bob-whatsapp pair --relink`, then re-run `bob-whatsapp service install`."
+                            }
+                            if svc_installed
+                            else {}
+                        ),
                     },
                     indent=2,
                 ),
@@ -150,7 +162,14 @@ def _cmd_pair(args: argparse.Namespace) -> int:
         for suffix in ("", "-wal", "-shm"):
             candidate = store_dir / f"whatsapp.db{suffix}"
             if candidate.is_file():
-                shutil.move(str(candidate), str(recovery_dir / candidate.name))
+                for attempt in range(6):
+                    try:
+                        shutil.move(str(candidate), str(recovery_dir / candidate.name))
+                        break
+                    except PermissionError:
+                        if attempt == 5:
+                            raise
+                        time.sleep(0.05)
 
     store_dir = ensure_private_dir(state_dir / "bridge" / "store")
     cmd = [str(bridge_bin), "--store-dir", str(store_dir), "--pair-only"]
@@ -184,6 +203,7 @@ def _cmd_up(args: argparse.Namespace) -> int:
         )
 
     store_dir = ensure_private_dir(state_dir / "bridge" / "store")
+    token_file = state_dir / "bridge.token"
     cmd = [
         str(bridge_bin),
         "--store-dir",
@@ -192,22 +212,22 @@ def _cmd_up(args: argparse.Namespace) -> int:
         str(selected_port),
         "--runtime-file",
         str(state_dir / "bridge.runtime.json"),
-        "--token-file",
-        str(state_dir / "bridge.token"),
     ]
+    if token_file.is_file():
+        cmd.extend(["--token-file", str(token_file)])
     uds_socket = resolve_uds_socket_path(state_dir)
     if uds_socket:
         cmd.extend(["--uds", uds_socket])
     if args.proxy:
         cmd.extend(["--proxy", args.proxy.strip()])
-    pair_env = dict(os.environ)
+    bridge_env = resolve_bridge_token_env(state_dir)
     sync_wait = str(getattr(args, "sync_wait", "") or "").strip()
     if sync_wait:
-        pair_env["BOB_WHATSAPP_PAIR_SYNC_WAIT"] = sync_wait
-    elif sys.stdout.isatty() and "BOB_WHATSAPP_PAIR_SYNC_WAIT" not in pair_env:
-        pair_env["BOB_WHATSAPP_PAIR_SYNC_WAIT"] = "8s"
+        bridge_env["BOB_WHATSAPP_PAIR_SYNC_WAIT"] = sync_wait
+    elif sys.stdout.isatty() and "BOB_WHATSAPP_PAIR_SYNC_WAIT" not in bridge_env:
+        bridge_env["BOB_WHATSAPP_PAIR_SYNC_WAIT"] = "8s"
 
-    completed = subprocess.run(cmd, cwd=str(store_dir.parent), env=pair_env, check=False)
+    completed = subprocess.run(cmd, cwd=str(store_dir.parent), env=bridge_env, check=False)
     return int(completed.returncode)
 
 
@@ -282,7 +302,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         live = None
     runtime = RuntimeControl.from_environment()
     paired = is_session_paired(state_dir)
-    has_token = (state_dir / "bridge.token").is_file() or bool(load_bridge_secret_token(state_dir))
+    has_token = has_bridge_token_available(state_dir) or bool(load_bridge_secret_token(state_dir))
     initialized = (state_dir / "profile.json").is_file() and has_token
     detected_clients = detect_installed_clients()
     default_8080_busy_other = is_local_port_in_use(8080) and not bridge_matches_state(

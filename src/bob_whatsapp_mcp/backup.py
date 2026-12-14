@@ -29,6 +29,7 @@ from bob_whatsapp_mcp.paths import (
     ensure_private_dir,
     ensure_private_file,
     resolve_system_binary,
+    sqlite_connection,
     sqlite_ro_uri,
 )
 from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
@@ -42,7 +43,15 @@ PBKDF2_ITERATIONS = 310_000
 
 
 def sqlite_snapshot(source: Path, target: Path) -> None:
-    with connect_sqlite(source) as src, connect_sqlite(target) as dst:
+    with (
+        sqlite_connection(
+            sqlite_ro_uri(source),
+            uri=True,
+            timeout=10,
+            pragmas=("PRAGMA busy_timeout = 10000",),
+        ) as src,
+        sqlite_connection(target) as dst,
+    ):
         src.backup(dst)
 
 
@@ -223,7 +232,7 @@ def verify_staging(staging: Path) -> dict[str, Any]:
         if digest != item["sha256"] or path.stat().st_size != item["bytes"]:
             raise ValueError(f"backup integrity failure: {item['name']}")
         if path.suffix == ".db":
-            with connect_sqlite(sqlite_ro_uri(path), uri=True) as connection:
+            with sqlite_connection(sqlite_ro_uri(path), uri=True) as connection:
                 result = connection.execute("PRAGMA integrity_check").fetchone()[0]
                 if result != "ok":
                     raise ValueError(f"SQLite integrity failure for {item['name']}: {result}")
