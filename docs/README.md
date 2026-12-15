@@ -12,7 +12,8 @@ Welcome to the documentation for **BOB WhatsApp MCP** (`div197/BOB-WhatsApp-MCP`
 6. [Conversation Context Retrieval](CONTEXT_RETRIEVAL.md) — progressive recent, targeted-history, memory, and whole-history retrieval
 7. [Security Policy](../SECURITY.md) — threat model, draft/confirmation gates, HMAC audit chain, and vulnerability reporting
 8. [Resilience & Murphy Hardening](RESILIENCE.md) — progressive cross-platform hardening timeline, fail-closed policy recovery, tar-slip/filename guards, and chaos test reproduction
-9. [Contributor & Cross-Computer Agent Handoff](../AGENTS.md) — engineering invariants, live-store isolation, current `0.1.x` state, and documentation sync contract (mirrored for Claude Code in [CLAUDE.md](../CLAUDE.md))
+9. [Release & Publication Runbook (`v0.1.0`)](RELEASE.md) — pre-release verification, multi-OS wheel/binary builds, manifest checksum updates, and GitHub/PyPI/Docker release workflow
+10. [Contributor & Cross-Computer Agent Handoff](../AGENTS.md) — engineering invariants, live-store isolation, current `0.1.x` state, and documentation sync contract (mirrored for Claude Code in [CLAUDE.md](../CLAUDE.md))
 
 ## Multi-Agent Orchestration & Optional Memory
 

@@ -4,8 +4,12 @@
 
 [![Version](https://img.shields.io/badge/version-0.1.0-0f766e)](VERSION)
 [![License: MIT](https://img.shields.io/badge/license-MIT-111827)](LICENSE)
+[![Author](https://img.shields.io/badge/author-Divyanshu%20Singh%20Chouhan%20(@div197)-16a34a)](https://github.com/div197)
+[![Powered by ABCsteps](https://img.shields.io/badge/powered%20by-ABCsteps.com-2563eb)](https://abcsteps.com/)
 [![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20Docker-111827)](#quick-start)
 [![Tools](https://img.shields.io/badge/MCP%20tools-127%20(5%20profiles)-111827)](#modular-toolsets)
+
+> Developed as part of the **BOB Series (Break Ordinary Boundaries)** by **Divyanshu Singh Chouhan** ([@div197](https://github.com/div197)) & [**ABCsteps.com**](https://abcsteps.com/) — bridging WhatsApp and every AI agent cleanly on macOS, Windows, and Linux.
 
 Connect **Antigravity, Claude Code, Claude Desktop, Codex, Gemini CLI, Cursor, Windsurf, VS Code, or any MCP-capable agent** to your **personal or WhatsApp Business mobile account** via standard Linked Devices—with local SQLite + FTS5 history, preallocated idempotent delivery, explicit human confirmation gates, tamper-evident audit logs, encrypted cross-platform backups, and **zero Go/C compiler required** when installed from platform wheels or Docker.
 
@@ -151,4 +155,34 @@ bob-whatsapp import-export ./WhatsApp-Chat.zip --chat-jid 15550001111@s.whatsapp
 - **No Call Media**: Call tools expose signalling metadata (`list_call_events`) and exact incoming offer rejection (`reject_incoming_call`)—no WebRTC audio/video calling or recording.
 - **Untrusted Inbound Content**: All inbound messages are treated as untrusted data. Outbound sends never run automatically on incoming messages; text sends/replies/edits require approved single-use drafts plus `confirm=true`.
 
-See [docs/README.md](docs/README.md) and [docs/RESILIENCE.md](docs/RESILIENCE.md) for architecture, capability matrix, security policy, Murphy's-Law resilience hardening, and connector contracts.
+See [docs/README.md](docs/README.md), [docs/RESILIENCE.md](docs/RESILIENCE.md), and [docs/RELEASE.md](docs/RELEASE.md) for architecture, capability matrix, security policy, Murphy's-Law resilience hardening, release packaging, and connector contracts.
+
+---
+
+## Credits, Maintainer & About ABCsteps
+
+**BOB WhatsApp MCP** (`div197/BOB-WhatsApp-MCP`) is engineered and maintained by **Divyanshu Singh Chouhan** ([@div197](https://github.com/div197)) and [**ABCsteps**](https://abcsteps.com/) (ABC Steps Technologies Pvt Ltd, Jodhpur, Rajasthan, India) as part of the **Break Ordinary Boundaries (BOB)** developer tools series.
+
+### Open-Source Acknowledgements
+- **[`lharries/whatsapp-mcp`](https://github.com/lharries/whatsapp-mcp)**: Original MIT-licensed WhatsApp MCP bridge foundation extended across cross-OS pure-Go portability, fail-closed safety gates, identity unification, hybrid retrieval, and durable multi-agent orchestration (retained notice in [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- **[`go.mau.fi/whatsmeow`](https://go.mau.fi/whatsmeow)**: Pure-Go WhatsApp Web multi-device protocol client.
+- **[`modernc.org/sqlite`](https://pkg.go.dev/modernc.org/sqlite)**: CGO-free pure-Go SQLite engine with FTS5 (`CGO_ENABLED=0` across Windows, macOS, and Linux).
+- **[Model Context Protocol SDK](https://modelcontextprotocol.io/)**: Standard `stdio` + `streamable-http` protocol transport, Resources, Completions, and Tool Annotations.
+
+---
+
+## Legal Disclaimer & Trademark Notice
+
+**BOB WhatsApp MCP** is an independent open-source software tool created for local personal productivity, interoperability, and educational systems research.
+- **No Affiliation:** Not affiliated with, endorsed by, sponsored by, or officially connected with Meta Platforms Inc., WhatsApp LLC, Anthropic PBC, OpenAI Inc., or Google LLC.
+- **Trademarks:** "WhatsApp", "Meta", "Claude", "ChatGPT", "Codex", "Gemini", "Cursor", "Windsurf", and "VS Code" are trademarks of their respective owners and are referenced strictly for compatibility description.
+- **Compliance:** Users remain solely responsible for complying with applicable laws and WhatsApp Terms of Service when operating their linked devices.
+
+---
+
+## License & Citation
+
+- **License:** [MIT License](LICENSE) — `Copyright (c) 2026 Divyanshu Singh Chouhan (@div197)` (retaining upstream `2025 Luke Harries` MIT attribution; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- **Cite This Project:** Machine-readable citation metadata is included in [CITATION.cff](CITATION.cff).
+
+*Dedicated in the spirit of **Niṣkāma Karma Yoga** — fearless, truth-grounded engineering.*

@@ -3,6 +3,8 @@ set -euo pipefail
 
 # BOB WhatsApp MCP — Universal macOS & Linux Installer
 REPO_URL="${BOB_WHATSAPP_REPO:-https://github.com/div197/BOB-WhatsApp-MCP.git}"
+REPO_SLUG="${BOB_WHATSAPP_REPO_SLUG:-div197/BOB-WhatsApp-MCP}"
+RELEASE_VERSION="${BOB_WHATSAPP_VERSION:-0.1.0}"
 SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 ROOT_DIR=""
 if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
@@ -61,10 +63,49 @@ elif command -v git >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then
   echo "==> Installing bob-whatsapp-mcp with bundled bridge binary..."
   uv tool install --force "$TMP_DIR/repo"
 else
-  echo "==> Installing bob-whatsapp-mcp package (prebuilt wheel path)..."
-  if ! uv tool install --force bob-whatsapp-mcp; then
-    echo "Prebuilt PyPI wheel unavailable; install Go 1.26+ and Git to build from $REPO_URL cleanly, or use Docker." >&2
-    exit 1
+  echo "==> Resolving prebuilt release wheel (no Go toolchain required)..."
+  OS_NAME="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  ARCH_NAME="$(uname -m)"
+  WHEEL_NEEDLE=""
+  if [[ "$OS_NAME" == "darwin" && "$ARCH_NAME" == "arm64" ]]; then
+    WHEEL_NEEDLE="macosx_11_0_arm64.whl"
+  elif [[ "$OS_NAME" == "darwin" && ( "$ARCH_NAME" == "x86_64" || "$ARCH_NAME" == "amd64" ) ]]; then
+    WHEEL_NEEDLE="macosx_10_15_x86_64.whl"
+  elif [[ "$OS_NAME" == "linux" && ( "$ARCH_NAME" == "x86_64" || "$ARCH_NAME" == "amd64" ) ]]; then
+    WHEEL_NEEDLE="x86_64.whl"
+  elif [[ "$OS_NAME" == "linux" && ( "$ARCH_NAME" == "aarch64" || "$ARCH_NAME" == "arm64" ) ]]; then
+    WHEEL_NEEDLE="aarch64.whl"
+  fi
+  INSTALLED_PREBUILT=0
+  if [[ -n "$WHEEL_NEEDLE" ]]; then
+    TMP_REL="$(mktemp -d)"
+    trap 'rm -rf "$TMP_REL"' EXIT
+    RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/v${RELEASE_VERSION}"
+    if curl -fsSL "${RELEASE_BASE}/CHECKSUMS.txt" -o "$TMP_REL/CHECKSUMS.txt" 2>/dev/null; then
+      MATCH_LINE="$(awk -v needle="$WHEEL_NEEDLE" '$2 ~ needle "$" && $2 !~ /^binaries\// {print; exit}' "$TMP_REL/CHECKSUMS.txt")"
+      if [[ -n "$MATCH_LINE" ]]; then
+        EXPECTED_SHA="$(awk '{print $1}' <<<"$MATCH_LINE")"
+        REL_WHEEL="$(awk '{print $2}' <<<"$MATCH_LINE")"
+        WHEEL_OUT="$TMP_REL/$(basename "$REL_WHEEL")"
+        echo "==> Downloading verified release wheel $(basename "$REL_WHEEL")..."
+        if curl -fsSL "${RELEASE_BASE}/$(basename "$REL_WHEEL")" -o "$WHEEL_OUT"; then
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "$EXPECTED_SHA  $WHEEL_OUT" | sha256sum -c -
+          elif command -v shasum >/dev/null 2>&1; then
+            echo "$EXPECTED_SHA  $WHEEL_OUT" | shasum -a 256 -c -
+          fi
+          uv tool install --force "$WHEEL_OUT"
+          INSTALLED_PREBUILT=1
+        fi
+      fi
+    fi
+  fi
+  if [[ "$INSTALLED_PREBUILT" -eq 0 ]]; then
+    echo "==> Falling back to PyPI wheel installation..."
+    if ! uv tool install --force bob-whatsapp-mcp; then
+      echo "Prebuilt GitHub Release/PyPI wheel unavailable; install Go 1.26+ and Git to build from $REPO_URL cleanly, or use Docker." >&2
+      exit 1
+    fi
   fi
 fi
 

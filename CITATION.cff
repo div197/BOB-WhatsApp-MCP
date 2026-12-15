@@ -1,0 +1,23 @@
+cff-version: 1.2.0
+title: "BOB WhatsApp MCP (Break Ordinary Boundaries)"
+message: "If you use or build on BOB WhatsApp MCP in your software or research, please cite it using the metadata below."
+type: software
+version: "0.1.0"
+date-released: "2026-12-15"
+license: MIT
+repository-code: "https://github.com/div197/BOB-WhatsApp-MCP"
+url: "https://github.com/div197/BOB-WhatsApp-MCP"
+authors:
+  - family-names: "Chouhan"
+    given-names: "Divyanshu Singh"
+    alias: "div197"
+    affiliation: "ABCsteps (ABC Steps Technologies Pvt Ltd, Jodhpur, India)"
+keywords:
+  - whatsapp
+  - mcp
+  - model-context-protocol
+  - ai-agents
+  - whatsmeow
+  - sqlite
+  - fts5
+  - cross-platform

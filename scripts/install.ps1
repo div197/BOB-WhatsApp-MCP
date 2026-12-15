@@ -3,6 +3,8 @@ $ErrorActionPreference = "Stop"
 Write-Host "==> BOB WhatsApp MCP Installer (Windows)"
 
 $RepoUrl = if ($env:BOB_WHATSAPP_REPO) { $env:BOB_WHATSAPP_REPO } else { "https://github.com/div197/BOB-WhatsApp-MCP.git" }
+$RepoSlug = if ($env:BOB_WHATSAPP_REPO_SLUG) { $env:BOB_WHATSAPP_REPO_SLUG } else { "div197/BOB-WhatsApp-MCP" }
+$ReleaseVersion = if ($env:BOB_WHATSAPP_VERSION) { $env:BOB_WHATSAPP_VERSION } else { "0.1.0" }
 $RootDir = ""
 $ScriptPath = $MyInvocation.MyCommand.Path
 if ($ScriptPath -and (Test-Path $ScriptPath)) {
@@ -76,10 +78,41 @@ if ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TempRoot
     }
 } else {
-    Write-Host "==> Installing bob-whatsapp-mcp package (prebuilt wheel path)..."
-    uv tool install --force bob-whatsapp-mcp
-    if ($LASTEXITCODE -ne 0) {
-        throw "Prebuilt PyPI wheel unavailable; install Go 1.26+ and Git to build from $RepoUrl cleanly, or use Docker."
+    Write-Host "==> Resolving prebuilt release wheel (no Go toolchain required)..."
+    $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    $WheelNeedle = if ($Arch -eq "arm64") { "win_arm64.whl" } else { "win_amd64.whl" }
+    $InstalledPrebuilt = $false
+    $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("bob-wa-rel-" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $TempRoot | Out-Null
+    try {
+        $ReleaseBase = "https://github.com/$RepoSlug/releases/download/v$ReleaseVersion"
+        $ChecksumsFile = Join-Path $TempRoot "CHECKSUMS.txt"
+        Invoke-WebRequest -Uri "$ReleaseBase/CHECKSUMS.txt" -OutFile $ChecksumsFile -ErrorAction Stop
+        $MatchLine = Get-Content $ChecksumsFile | Where-Object { $_ -match "$WheelNeedle$" -and $_ -notmatch "\sbinaries/" } | Select-Object -First 1
+        if ($MatchLine) {
+            $Parts = $MatchLine -split "\s+", 2
+            $ExpectedSha = $Parts[0].Trim().ToLowerInvariant()
+            $WheelName = [System.IO.Path]::GetFileName($Parts[1].Trim())
+            $WheelOut = Join-Path $TempRoot $WheelName
+            Write-Host "==> Downloading verified release wheel $WheelName..."
+            Invoke-WebRequest -Uri "$ReleaseBase/$WheelName" -OutFile $WheelOut -ErrorAction Stop
+            $ActualSha = (Get-FileHash -Path $WheelOut -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($ActualSha -ne $ExpectedSha) {
+                throw "Release wheel SHA-256 mismatch: expected $ExpectedSha, got $ActualSha"
+            }
+            uv tool install --force $WheelOut
+            if ($LASTEXITCODE -eq 0) { $InstalledPrebuilt = $true }
+        }
+    } catch {
+        Write-Host "GitHub Release wheel not fetched ($($_.Exception.Message)); falling back to PyPI..."
+    } finally {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TempRoot
+    }
+    if (-not $InstalledPrebuilt) {
+        uv tool install --force bob-whatsapp-mcp
+        if ($LASTEXITCODE -ne 0) {
+            throw "Prebuilt GitHub Release/PyPI wheel unavailable; install Go 1.26+ and Git to build from $RepoUrl cleanly, or use Docker."
+        }
     }
 }
 
