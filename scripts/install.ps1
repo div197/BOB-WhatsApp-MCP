@@ -1,4 +1,8 @@
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 
 Write-Host "==> BOB WhatsApp MCP Installer (Windows)"
 
@@ -34,7 +38,7 @@ function Try-PrebuiltWheel {
     try {
         $ReleaseBase = "https://github.com/$RepoSlug/releases/download/v$ReleaseVersion"
         $ChecksumsFile = Join-Path $TempRoot "CHECKSUMS.txt"
-        Invoke-WebRequest -Uri "$ReleaseBase/CHECKSUMS.txt" -OutFile $ChecksumsFile -TimeoutSec 30 -ErrorAction Stop
+        Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseBase/CHECKSUMS.txt" -OutFile $ChecksumsFile -TimeoutSec 30 -ErrorAction Stop
         $MatchLine = Get-Content $ChecksumsFile | Where-Object { $_ -match "$WheelNeedle$" -and $_ -notmatch "^[0-9a-f]+\s+binaries/" } | Select-Object -First 1
         if ($MatchLine) {
             $Parts = $MatchLine -split "\s+", 2
@@ -42,7 +46,7 @@ function Try-PrebuiltWheel {
             $WheelName = [System.IO.Path]::GetFileName($Parts[1].Trim())
             $WheelOut = Join-Path $TempRoot $WheelName
             Write-Host "==> Downloading verified release wheel $WheelName..."
-            Invoke-WebRequest -Uri "$ReleaseBase/$WheelName" -OutFile $WheelOut -TimeoutSec 180 -ErrorAction Stop
+            Invoke-WebRequest -UseBasicParsing -Uri "$ReleaseBase/$WheelName" -OutFile $WheelOut -TimeoutSec 180 -ErrorAction Stop
             $ActualSha = (Get-FileHash -Path $WheelOut -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($ActualSha -ne $ExpectedSha) {
                 throw "Release wheel SHA-256 mismatch: expected $ExpectedSha, got $ActualSha"
@@ -61,7 +65,7 @@ function Try-PrebuiltWheel {
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "Installing uv (Astral Python package runner)..."
     Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
-    $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:Path"
+    $env:Path = "$env:USERPROFILE\.local\bin;$env:USERPROFILE\.cargo\bin;$env:LOCALAPPDATA\Programs\uv;$env:LOCALAPPDATA\Microsoft\WinGet\Links;$env:Path"
 }
 try { uv tool update-shell 2>$null | Out-Null } catch {}
 
@@ -71,7 +75,7 @@ if ($env:BOB_WHATSAPP_WHEEL_URL) {
     try {
         $WheelFile = Join-Path $TempRoot "bob_whatsapp_mcp.whl"
         Write-Host "==> Downloading verified platform wheel..."
-        Invoke-WebRequest -Uri $env:BOB_WHATSAPP_WHEEL_URL -OutFile $WheelFile -TimeoutSec 180
+        Invoke-WebRequest -UseBasicParsing -Uri $env:BOB_WHATSAPP_WHEEL_URL -OutFile $WheelFile -TimeoutSec 180
         if ($env:BOB_WHATSAPP_WHEEL_SHA256) {
             $ActualHash = (Get-FileHash -Path $WheelFile -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($ActualHash -ne $env:BOB_WHATSAPP_WHEEL_SHA256.ToLowerInvariant()) {

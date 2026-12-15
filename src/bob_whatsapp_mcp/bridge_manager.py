@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 from dataclasses import dataclass
 import getpass
@@ -1020,8 +1021,11 @@ def install_service(state_dir: Path, *, port: int | None = 8080, proxy_url: str 
         service_ran = False
         if ps_bin:
             escaped_cmd = str(cmd_script).replace("'", "''")
+            hidden_cmd = f"& cmd.exe /d /s /c '\"{escaped_cmd}\"'"
+            encoded_cmd = base64.b64encode(hidden_cmd.encode("utf-16le")).decode("ascii")
             ps_script = (
-                f"$action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c \"{escaped_cmd}\"'; "
+                "$action = New-ScheduledTaskAction -Execute 'powershell.exe' "
+                f"-Argument '-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand {encoded_cmd}'; "
                 "$trigger = New-ScheduledTaskTrigger -AtLogOn; "
                 "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
                 "-ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); "
@@ -1107,18 +1111,32 @@ def install_service(state_dir: Path, *, port: int | None = 8080, proxy_url: str 
         encoding="utf-8",
     )
     ensure_private_file(unit_path)
-    subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-    was_active = subprocess.run(
-        ["systemctl", "--user", "is-active", "--quiet", LINUX_UNIT],
-        check=False,
-        capture_output=True,
-    )
-    enable_res = subprocess.run(["systemctl", "--user", "enable", "--now", LINUX_UNIT], check=True)
-    enable_rc = getattr(enable_res, "returncode", None)
-    if isinstance(getattr(was_active, "returncode", None), int) and was_active.returncode == 0:
-        enable_res = subprocess.run(["systemctl", "--user", "restart", LINUX_UNIT], check=True)
+    try:
+        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+        was_active = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", LINUX_UNIT],
+            check=False,
+            capture_output=True,
+        )
+        enable_res = subprocess.run(["systemctl", "--user", "enable", "--now", LINUX_UNIT], check=True)
         enable_rc = getattr(enable_res, "returncode", None)
-    bridge_live = _wait_for_service_ready(actual_port) if isinstance(enable_rc, int) and enable_rc == 0 else False
+        if isinstance(getattr(was_active, "returncode", None), int) and was_active.returncode == 0:
+            enable_res = subprocess.run(["systemctl", "--user", "restart", LINUX_UNIT], check=True)
+            enable_rc = getattr(enable_res, "returncode", None)
+        bridge_live = _wait_for_service_ready(actual_port) if isinstance(enable_rc, int) and enable_rc == 0 else False
+    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+        return {
+            "platform": "linux",
+            "service": LINUX_UNIT,
+            "path": str(unit_path),
+            "port": actual_port,
+            "port_auto_selected": port_auto_selected,
+            "bridge_live": False,
+            "installed": False,
+            "fallback": "auto-bridge",
+            "reason": f"systemd --user unavailable on this Linux environment ({exc}).",
+            "hint": "Use MCP `--auto-bridge` (enabled by default in `bob-whatsapp setup`) or run `bob-whatsapp up` inside tmux/screen/Docker.",
+        }
     linger = _linux_linger_enabled()
     user = os.environ.get("USER") or getpass.getuser()
     res: dict[str, Any] = {

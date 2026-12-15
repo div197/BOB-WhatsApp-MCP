@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -247,9 +248,9 @@ def main() -> None:
                     bridge_manager, "_ensure_installed_bridge_binary", return_value=sealed_state / "bridge" / "bin"
                 ), patch.object(bridge_manager, "is_macos", return_value=False), patch.object(
                     bridge_manager, "is_windows", return_value=True
-                ), patch.object(bridge_manager.Path, "home", return_value=cross_home), patch.object(
-                    bridge_manager.subprocess, "run"
-                ) as win_run:
+                ), patch.object(bridge_manager.shutil, "which", side_effect=lambda n: "powershell" if n == "powershell" else None), patch.object(
+                    bridge_manager.Path, "home", return_value=cross_home
+                ), patch.object(bridge_manager.subprocess, "run") as win_run:
                     win_res = install_service(sealed_state, port=0)
                     cmd_file = Path(win_res["path"])
                     assert win_res["platform"] == "windows" and "bridge_live" in win_res
@@ -257,6 +258,8 @@ def main() -> None:
                     cmd_text = cmd_file.read_text(encoding="utf-8")
                     assert "BOB_WHATSAPP_HOME=" in cmd_text and "BOB_WHATSAPP_BRIDGE_TOKEN_FILE=" in cmd_text
                     assert win_run.called
+                    ps_calls = [str(call.args[0]) for call in win_run.call_args_list if call.args]
+                    assert any("-WindowStyle Hidden" in item and "-EncodedCommand" in item for item in ps_calls)
                     with patch.object(bridge_manager.shutil, "which", return_value="schtasks"), patch.object(
                         bridge_manager.subprocess,
                         "run",
@@ -277,6 +280,18 @@ def main() -> None:
                     assert lin_res["platform"] == "linux" and "bridge_live" in lin_res
                     assert not (sealed_state / "bridge.runtime.json").exists()
                     assert "BOB_WHATSAPP_HOME=" in unit_file.read_text(encoding="utf-8") and lin_run.called
+
+                # Linux environments without systemd (Docker, Alpine, WSL2 without systemd) must fail cleanly
+                for err in (FileNotFoundError("systemctl"), subprocess.CalledProcessError(1, ["systemctl"])):
+                    with patch.object(bridge_manager, "is_session_paired", return_value=True), patch.object(
+                        bridge_manager, "_ensure_installed_bridge_binary", return_value=sealed_state / "bridge" / "bin"
+                    ), patch.object(bridge_manager, "is_macos", return_value=False), patch.object(
+                        bridge_manager, "is_windows", return_value=False
+                    ), patch.object(bridge_manager.Path, "home", return_value=cross_home), patch.object(
+                        bridge_manager.subprocess, "run", side_effect=err
+                    ):
+                        no_sys_res = install_service(sealed_state, port=0)
+                        assert no_sys_res["installed"] is False and no_sys_res["fallback"] == "auto-bridge"
 
             status = service_status(state_dir)
             assert status["bridge_live"] is True and status["paired"] is False

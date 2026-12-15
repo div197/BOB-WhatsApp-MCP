@@ -334,6 +334,13 @@ def _diagnostic(*args: Any, **kwargs: Any) -> None:
     print(*args, file=sys.stderr, **kwargs)
 
 
+def _report_db_error(error: sqlite3.Error) -> None:
+    """Log genuine SQLite errors while keeping uninitialized Day-1 stderr logs quiet."""
+    if not Path(_active_messages_db_path()).expanduser().is_file():
+        return
+    _diagnostic(f"Database error: {error}")
+
+
 def _active_messages_db_path() -> str:
     if MESSAGES_DB_PATH != _INITIAL_MESSAGES_DB_PATH:
         return MESSAGES_DB_PATH
@@ -942,7 +949,7 @@ def list_messages(
         return result
         
     except sqlite3.Error as e:
-        _diagnostic(f"Database error: {e}")
+        _report_db_error(e)
         return []
     finally:
         if 'conn' in locals():
@@ -1075,7 +1082,7 @@ def get_message_context(
         )
         
     except sqlite3.Error as e:
-        _diagnostic(f"Database error: {e}")
+        _report_db_error(e)
         raise
     finally:
         if 'conn' in locals():
@@ -1172,7 +1179,7 @@ def list_chats(
         return result
         
     except sqlite3.Error as e:
-        _diagnostic(f"Database error: {e}")
+        _report_db_error(e)
         return []
     finally:
         if 'conn' in locals():
@@ -1245,7 +1252,7 @@ def search_contacts(query: str) -> List[Contact]:
         ]
 
     except sqlite3.Error as e:
-        _diagnostic(f"Database error: {e}")
+        _report_db_error(e)
         return []
 
 
@@ -1309,7 +1316,7 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:
         return result
         
     except sqlite3.Error as e:
-        _diagnostic(f"Database error: {e}")
+        _report_db_error(e)
         return []
     finally:
         if 'conn' in locals():
@@ -1397,7 +1404,7 @@ def get_last_interaction(jid: str) -> Optional[Message]:
         return message
         
     except sqlite3.Error as e:
-        _diagnostic(f"Database error: {e}")
+        _report_db_error(e)
         return None
     finally:
         if 'conn' in locals():
@@ -1462,7 +1469,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> Optional[Chat]
         )
         
     except sqlite3.Error as e:
-        _diagnostic(f"Database error: {e}")
+        _report_db_error(e)
         return None
     finally:
         if 'conn' in locals():
@@ -1564,7 +1571,7 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> Optional[Chat]:
         )
         
     except sqlite3.Error as e:
-        _diagnostic(f"Database error: {e}")
+        _report_db_error(e)
         return None
     finally:
         if 'conn' in locals():

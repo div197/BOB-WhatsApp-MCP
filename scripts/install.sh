@@ -64,10 +64,11 @@ try_prebuilt_wheel() {
       wheel_out="$tmp_rel/$(basename "$rel_wheel")"
       echo "==> Downloading verified release wheel $(basename "$rel_wheel")..."
       if curl -fsSL --connect-timeout 15 --max-time 180 "${release_base}/$(basename "$rel_wheel")" -o "$wheel_out"; then
-        verify_sha256 "$expected_sha" "$wheel_out"
-        uv tool install --force "$wheel_out"
-        rm -rf "$tmp_rel"
-        return 0
+        if verify_sha256 "$expected_sha" "$wheel_out" && uv tool install --force "$wheel_out"; then
+          rm -rf "$tmp_rel"
+          return 0
+        fi
+        rm -f "$wheel_out"
       fi
     fi
   fi
@@ -76,6 +77,11 @@ try_prebuilt_wheel() {
 }
 
 echo "==> BOB WhatsApp MCP Installer (macOS / Linux)"
+
+if ! command -v curl >/dev/null 2>&1; then
+  echo "Error: curl is required to install BOB WhatsApp MCP. Install curl via your OS package manager and retry." >&2
+  exit 1
+fi
 
 if ! command -v uv >/dev/null 2>&1; then
   echo "Installing uv (Astral Python package runner)..."

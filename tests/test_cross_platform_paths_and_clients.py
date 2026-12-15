@@ -113,16 +113,54 @@ def main() -> None:
             assert Path(resolved_cmd).resolve() == sibling_mcp.resolve()
             assert resolved_args == ["--toolset", "progressive", "--auto-bridge"]
 
-        # Verify read-only SQLite access never creates a spurious empty messages.db
+        # Verify UTF-8 BOM JSON configs upsert cleanly and failing CLI falls back to JSON
+        bom_home = root / "bom-home"
+        bom_cursor = bom_home / ".cursor" / "mcp.json"
+        bom_cursor.parent.mkdir(parents=True)
+        bom_cursor.write_text("\ufeff" + '{"mcpServers":{"other":{"command":"echo"}}}\n', encoding="utf-8")
+        with patch.object(Path, "home", return_value=bom_home):
+            clients.setup_client("cursor", toolset="core")
+            bom_after = json.loads(bom_cursor.read_text(encoding="utf-8"))
+            assert "other" in bom_after["mcpServers"] and clients.SERVER_NAME in bom_after["mcpServers"]
+            import subprocess as _sp
+            with patch.object(clients, "_find_client_cli", return_value="claude"), patch.object(
+                clients, "_run_cli_mcp", side_effect=_sp.CalledProcessError(1, ["claude"])
+            ):
+                claude_res = clients.setup_client("claude-code", toolset="core")
+                assert claude_res["method"] == "json" and (bom_home / ".claude.json").is_file()
+
+        # Verify symlinked venv sys.executable resolves sibling entrypoint before .resolve()
+        if sys.platform != "win32":
+            real_py_dir = root / "real-python" / "bin"
+            real_py_dir.mkdir(parents=True)
+            real_py = real_py_dir / "python3"
+            real_py.write_text("#!/bin/sh\n", encoding="utf-8")
+            venv_bin = root / "uv-venv" / "bin"
+            venv_bin.mkdir(parents=True)
+            venv_mcp = venv_bin / "bob-whatsapp-mcp"
+            venv_mcp.write_text("#!/bin/sh\n", encoding="utf-8")
+            venv_mcp.chmod(0o755)
+            venv_py = venv_bin / "python"
+            venv_py.symlink_to(real_py)
+            with patch.object(shutil, "which", return_value=None), patch.object(sys, "executable", str(venv_py)):
+                resolved_venv_cmd, _ = clients._mcp_server_command("core")
+                assert Path(resolved_venv_cmd) == venv_mcp
+
+        # Verify read-only SQLite access never creates a spurious empty messages.db and stays quiet on Day 1
         missing_db = root / "missing-store" / "messages.db"
         missing_db.parent.mkdir(parents=True)
         from bob_whatsapp_mcp import whatsapp
+        import io as _io
 
         prev_db = whatsapp.MESSAGES_DB_PATH
         whatsapp.MESSAGES_DB_PATH = str(missing_db)
+        stderr_buf = _io.StringIO()
         try:
-            assert whatsapp.search_contacts("alice") == []
+            with patch.object(sys, "stderr", stderr_buf):
+                assert whatsapp.search_contacts("alice") == []
+                assert whatsapp.list_chats(limit=1) == []
             assert not missing_db.exists()
+            assert stderr_buf.getvalue() == ""
         finally:
             whatsapp.MESSAGES_DB_PATH = prev_db
 
