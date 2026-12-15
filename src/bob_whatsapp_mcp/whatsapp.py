@@ -214,6 +214,7 @@ def _bridge_http_request(
     json_payload: Optional[Dict[str, Any]] = None,
     headers: Optional[Dict[str, str]] = None,
     timeout: Any = None,
+    allow_stale_port_recovery: Optional[bool] = None,
 ) -> Any:
     hdrs = headers if headers is not None else _bridge_headers()
     upper_method = method.upper()
@@ -257,10 +258,11 @@ def _bridge_http_request(
             return requests.post(url, json=json_payload, **req_kwargs)
         return _get_tcp_session().post(url, json=json_payload, **req_kwargs)
 
+    can_recover = (upper_method == "GET") if allow_stale_port_recovery is None else bool(allow_stale_port_recovery)
     try:
         return _send_once(endpoint_or_url)
     except requests.ConnectionError:
-        if upper_method == "GET" and is_bridge_url and _refresh_runtime_from_state_dir():
+        if can_recover and is_bridge_url and _refresh_runtime_from_state_dir():
             rewritten = endpoint_or_url
             if not is_relative and old_base and endpoint_or_url.startswith(old_base + "/"):
                 rewritten = f"{WHATSAPP_API_BASE_URL.rstrip('/')}/{endpoint_or_url[len(old_base) + 1:].lstrip('/')}"
@@ -1943,7 +1945,14 @@ def download_media(message_id: str, chat_jid: str) -> Dict[str, Any]:
             "chat_jid": chat_jid
         }
         
-        response = _bridge_http_request("POST", url, json_payload=payload, headers=_bridge_headers(), timeout=(3.05, 60))
+        response = _bridge_http_request(
+            "POST",
+            url,
+            json_payload=payload,
+            headers=_bridge_headers(),
+            timeout=(3.05, 60),
+            allow_stale_port_recovery=True,
+        )
         
         result = response.json()
         if response.status_code == 200 and result.get("success", False):

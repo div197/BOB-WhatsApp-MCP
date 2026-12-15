@@ -322,18 +322,27 @@ def uninstall_client(
     if normalized_client == "claude-code":
         claude_bin = _find_client_cli("claude")
         if claude_bin and not dry_run:
-            _run_cli_mcp(claude_bin, ["mcp", "remove", "--scope", "user", target_server_name])
-            return {"client": normalized_client, "removed": True}
+            try:
+                _run_cli_mcp(claude_bin, ["mcp", "remove", "--scope", "user", target_server_name])
+                return {"client": normalized_client, "removed": True}
+            except (subprocess.SubprocessError, OSError):
+                pass
         return {"client": normalized_client, **_json_config_remove(Path.home() / ".claude.json", "mcpServers", target_server_name, dry_run=dry_run)}
     if normalized_client == "codex":
         codex_bin = _find_client_cli("codex")
         if codex_bin and not dry_run:
-            _run_cli_mcp(codex_bin, ["mcp", "remove", target_server_name])
+            try:
+                _run_cli_mcp(codex_bin, ["mcp", "remove", target_server_name])
+            except (subprocess.SubprocessError, OSError):
+                pass
         return {"client": normalized_client, "removed": True}
     if normalized_client == "gemini":
         gemini_bin = _find_client_cli("gemini")
         if gemini_bin and not dry_run:
-            _run_cli_mcp(gemini_bin, ["mcp", "remove", "--scope", "user", target_server_name])
-            return {"client": normalized_client, "removed": True}
+            try:
+                _run_cli_mcp(gemini_bin, ["mcp", "remove", "--scope", "user", target_server_name])
+                return {"client": normalized_client, "removed": True}
+            except (subprocess.SubprocessError, OSError):
+                pass
         return {"client": normalized_client, **_json_config_remove(Path.home() / ".gemini" / "settings.json", "mcpServers", target_server_name, dry_run=dry_run)}
     raise ValueError(f"Unsupported client {client!r}")

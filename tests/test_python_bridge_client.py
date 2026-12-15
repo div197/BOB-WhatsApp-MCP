@@ -503,6 +503,27 @@ def main() -> None:
                     os.environ.pop("BOB_WHATSAPP_MESSAGES_DB", None)
                 else:
                     os.environ["BOB_WHATSAPP_MESSAGES_DB"] = prev_db_env
+
+            # download_media recovers cleanly from stale port via bridge.runtime.json, while mutations do not
+            fresh_state = Path(directory) / "fresh-download-state"
+            fresh_state.mkdir(parents=True)
+            (fresh_state / "bridge.runtime.json").write_text(
+                json.dumps({"api_base_url": "http://127.0.0.1:49999/api"}),
+                encoding="utf-8",
+            )
+            os.environ["BOB_WHATSAPP_HOME"] = str(fresh_state)
+            whatsapp.WHATSAPP_API_BASE_URL = "http://127.0.0.1:48888/api"
+            seen_download_urls = []
+
+            def fake_post(url, **kwargs):
+                seen_download_urls.append(url)
+                if "48888" in url:
+                    raise whatsapp.requests.ConnectionError("stale port")
+                return SuccessfulDownloadResponse()
+
+            with patch.object(whatsapp.requests, "post", side_effect=fake_post):
+                recovered_dl = whatsapp.download_media("m-stale", "c-stale")
+            assert recovered_dl["success"] is True and len(seen_download_urls) == 2 and "49999" in seen_download_urls[1]
         finally:
             whatsapp.WHATSAPP_API_BASE_URL = prev_url
             whatsapp.WHATSAPP_BRIDGE_UDS = prev_uds

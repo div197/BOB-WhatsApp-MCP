@@ -491,12 +491,12 @@ func queryFTSSearchRows(db *sql.DB, query, chatJID string, limit int) (*sql.Rows
 	if chatJID != "" {
 		escChat := "%" + sqlLikeEscaper.Replace(chatJID) + "%"
 		return db.Query(
-			`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
+			`SELECT id, chat_jid, COALESCE(sender, ''), COALESCE(content, ''), timestamp FROM messages_fts WHERE messages_fts MATCH ? AND chat_jid LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
 			query, escChat, limit,
 		)
 	}
 	return db.Query(
-		`SELECT id, chat_jid, sender, content, timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY `+orderExpr+` LIMIT ?`,
+		`SELECT id, chat_jid, COALESCE(sender, ''), COALESCE(content, ''), timestamp FROM messages_fts WHERE messages_fts MATCH ? ORDER BY `+orderExpr+` LIMIT ?`,
 		query, limit,
 	)
 }
@@ -964,7 +964,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			params = append(params, chatJID)
 		}
 		rows, err := messageStore.db.Query(
-			`SELECT id, chat_jid, sender, content, timestamp, is_from_me, media_type, COALESCE(filename, ''),
+			`SELECT id, chat_jid, COALESCE(sender, ''), COALESCE(content, ''), timestamp, is_from_me, COALESCE(media_type, ''), COALESCE(filename, ''),
 			        edited_at, deleted_at, COALESCE(message_kind, ''), COALESCE(structured_data, '{}'),
 			        COALESCE(quoted_message_id, ''), COALESCE(quoted_sender_jid, ''),
 			        COALESCE(is_forwarded, 0), COALESCE(forwarding_score, 0)
@@ -1036,7 +1036,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			}
 			eventsOut := make([]map[string]interface{}, 0)
 			if evRows, evErr := messageStore.db.Query(
-				`SELECT event_kind, actor_jid, value, source_message_id, occurred_at
+				`SELECT event_kind, COALESCE(actor_jid, ''), COALESCE(value, ''), COALESCE(source_message_id, ''), occurred_at
 				 FROM message_events WHERE target_message_id = ? AND (? = '' OR chat_jid = ?)
 				 ORDER BY occurred_at`,
 				messageID, tc, tc,
@@ -1058,7 +1058,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			}
 			reactionsOut := make([]map[string]interface{}, 0)
 			if rxRows, rxErr := messageStore.db.Query(
-				`SELECT actor_jid, emoji, updated_at FROM message_reactions
+				`SELECT COALESCE(actor_jid, ''), COALESCE(emoji, ''), updated_at FROM message_reactions
 				 WHERE target_message_id = ? AND (? = '' OR chat_jid = ?) ORDER BY updated_at`,
 				messageID, tc, tc,
 			); rxErr == nil {
@@ -1077,7 +1077,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			}
 			receiptsOut := make([]map[string]interface{}, 0)
 			if rcRows, rcErr := messageStore.db.Query(
-				`SELECT receipt_type, receipt_timestamp, message_sender FROM message_receipts
+				`SELECT receipt_type, receipt_timestamp, COALESCE(message_sender, '') FROM message_receipts
 				 WHERE message_id = ? AND (? = '' OR chat_jid = ?) ORDER BY receipt_timestamp`,
 				messageID, tc, tc,
 			); rcErr == nil {
@@ -1254,10 +1254,10 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			return
 		}
 		chatJID := strings.TrimSpace(r.URL.Query().Get("chat_jid"))
-		query := `SELECT id, chat_jid, sender, timestamp, COALESCE(structured_data, '{}') FROM messages WHERE id = ? AND message_kind = 'poll' AND deleted_at IS NULL`
+		query := `SELECT id, chat_jid, COALESCE(sender, ''), timestamp, COALESCE(structured_data, '{}') FROM messages WHERE id = ? AND message_kind = 'poll' AND deleted_at IS NULL`
 		args := []interface{}{pollID}
 		if chatJID != "" {
-			query = `SELECT id, chat_jid, sender, timestamp, COALESCE(structured_data, '{}') FROM messages WHERE id = ? AND chat_jid = ? AND message_kind = 'poll' AND deleted_at IS NULL`
+			query = `SELECT id, chat_jid, COALESCE(sender, ''), timestamp, COALESCE(structured_data, '{}') FROM messages WHERE id = ? AND chat_jid = ? AND message_kind = 'poll' AND deleted_at IS NULL`
 			args = append(args, chatJID)
 		}
 		rows, err := messageStore.db.Query(query, args...)
@@ -1308,7 +1308,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			}
 		}
 		voteRows, err := messageStore.db.Query(
-			`SELECT id, sender, timestamp, COALESCE(structured_data, '{}') FROM messages
+			`SELECT id, COALESCE(sender, ''), timestamp, COALESCE(structured_data, '{}') FROM messages
 			 WHERE chat_jid = ? AND message_kind = 'poll_vote' AND deleted_at IS NULL
 			 ORDER BY `+messageTimestampJulianExpr+` ASC, rowid ASC`,
 			targetChat,
@@ -1432,12 +1432,12 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			likePattern := "%" + sqlLikeEscaper.Replace(strings.ToLower(query)) + "%"
 			if chatJID != "" {
 				return messageStore.db.Query(
-					`SELECT id, chat_jid, sender, content, timestamp FROM messages WHERE LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\' AND chat_jid LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
+					`SELECT id, chat_jid, COALESCE(sender, ''), COALESCE(content, ''), timestamp FROM messages WHERE LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\' AND chat_jid LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
 					likePattern, escChat, limit,
 				)
 			}
 			return messageStore.db.Query(
-				`SELECT id, chat_jid, sender, content, timestamp FROM messages WHERE LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
+				`SELECT id, chat_jid, COALESCE(sender, ''), COALESCE(content, ''), timestamp FROM messages WHERE LOWER(COALESCE(content, '')) LIKE ? ESCAPE '\' ORDER BY `+orderExpr+` LIMIT ?`,
 				likePattern, limit,
 			)
 		}
@@ -1505,7 +1505,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			groupFilter = " AND c.jid NOT LIKE '%@g.us'"
 		}
 		rows, err := messageStore.db.Query(
-			`SELECT c.jid, COALESCE(c.name, ''), latest.id, latest.sender, COALESCE(latest.content, ''),
+			`SELECT c.jid, COALESCE(c.name, ''), latest.id, COALESCE(latest.sender, ''), COALESCE(latest.content, ''),
 			        latest.timestamp, COALESCE(latest.message_kind, ''), COALESCE(latest.media_type, ''),
 			        (
 			            SELECT COUNT(*) FROM messages prev

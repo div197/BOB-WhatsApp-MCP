@@ -128,6 +128,9 @@ def main() -> None:
             ):
                 claude_res = clients.setup_client("claude-code", toolset="core")
                 assert claude_res["method"] == "json" and (bom_home / ".claude.json").is_file()
+                claude_rm = clients.uninstall_client("claude-code")
+                assert claude_rm["removed"] is True
+                assert clients.SERVER_NAME not in json.loads((bom_home / ".claude.json").read_text(encoding="utf-8"))["mcpServers"]
 
         # Verify symlinked venv sys.executable resolves sibling entrypoint before .resolve()
         if sys.platform != "win32":

@@ -716,7 +716,7 @@ func registerExtensionRoutes(mux *http.ServeMux, client *whatsmeow.Client, messa
 		if rawLastEventID != "" && messageStore.db != nil {
 			if sinceSeq, parseErr := strconv.ParseInt(rawLastEventID, 10, 64); parseErr == nil && sinceSeq >= 0 {
 				replayRows, queryErr := messageStore.db.Query(
-					`SELECT sequence, event_kind, message_id, chat_jid, actor_jid, occurred_at
+					`SELECT sequence, event_kind, COALESCE(message_id, ''), COALESCE(chat_jid, ''), COALESCE(actor_jid, ''), occurred_at
 					 FROM agent_events
 					 WHERE sequence > ?
 					 ORDER BY sequence ASC

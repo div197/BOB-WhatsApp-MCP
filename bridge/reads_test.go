@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -907,5 +908,57 @@ func TestMurphySafeMediaFilenameAndNilProto(t *testing.T) {
 	}
 	if ctx := messageContextInfo(nil); ctx != nil {
 		t.Fatalf("expected nil context info for nil proto, got %#v", ctx)
+	}
+}
+
+func TestReadMessageStateHandlesSQLNullFields(t *testing.T) {
+	store, err := NewMessageStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewMessageStoreAt: %v", err)
+	}
+	defer store.Close()
+
+	mux := http.NewServeMux()
+	registerReadRoutes(mux, nil, store)
+
+	if _, err := store.db.Exec(
+		`INSERT INTO chats (jid, name, last_message_time) VALUES ('15550001111@s.whatsapp.net', 'Null Fields Chat', '2026-12-15 10:00:00')`,
+	); err != nil {
+		t.Fatalf("insert chat: %v", err)
+	}
+	if _, err := store.db.Exec(
+		`INSERT INTO messages (id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename)
+		 VALUES ('MSG-NULL-1', '15550001111@s.whatsapp.net', NULL, NULL, '2026-12-15 10:00:00', 0, NULL, NULL)`,
+	); err != nil {
+		t.Fatalf("insert nullable message: %v", err)
+	}
+	if _, err := store.db.Exec(
+		`INSERT INTO message_events (target_message_id, chat_jid, event_kind, actor_jid, value, source_message_id, occurred_at)
+		 VALUES ('MSG-NULL-1', '15550001111@s.whatsapp.net', 'edit', '15550001111@s.whatsapp.net', '', 'SRC-1', '2026-12-15 10:01:00')`,
+	); err != nil {
+		t.Fatalf("insert nullable event: %v", err)
+	}
+	if _, err := store.db.Exec(
+		`INSERT INTO message_receipts (message_id, chat_jid, receipt_type, receipt_timestamp, message_sender)
+		 VALUES ('MSG-NULL-1', '15550001111@s.whatsapp.net', 'read', '2026-12-15 10:02:00', '')`,
+	); err != nil {
+		t.Fatalf("insert nullable receipt: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/reads/message-state?message_id=MSG-NULL-1&chat_jid=15550001111@s.whatsapp.net", nil)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 for /api/reads/message-state with SQL NULL columns, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Success bool                     `json:"success"`
+		States  []map[string]interface{} `json:"states"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !payload.Success || len(payload.States) != 1 || payload.States[0]["message"] == nil {
+		t.Fatalf("expected valid populated message state despite NULL columns, got %+v", payload)
 	}
 }

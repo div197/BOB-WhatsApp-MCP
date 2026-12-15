@@ -404,7 +404,7 @@ def whatsapp_status() -> str:
     }
     try:
         with sqlite_connection(
-            sqlite_ro_uri(_whatsapp_module.MESSAGES_DB_PATH),
+            sqlite_ro_uri(_whatsapp_module._active_messages_db_path()),
             uri=True,
             timeout=5,
             pragmas=("PRAGMA busy_timeout = 5000",),
@@ -548,6 +548,15 @@ def _bridge_health() -> Dict[str, Any]:
     try:
         return read_loopback_json(url, timeout=2.0)
     except (OSError, URLError, ValueError, json.JSONDecodeError) as error:
+        if _whatsapp_module._refresh_runtime_from_state_dir():
+            refreshed_uds = _whatsapp_module._active_uds_socket()
+            if refreshed_uds:
+                return _bridge_health()
+            refreshed_url = f"{(_whatsapp_module.WHATSAPP_API_BASE_URL or '').rstrip('/')}/status"
+            try:
+                return read_loopback_json(refreshed_url, timeout=2.0)
+            except (OSError, URLError, ValueError, json.JSONDecodeError) as retry_error:
+                error = retry_error
         return {"success": False, "reachable": False, "error": str(error)}
 
 
@@ -665,7 +674,7 @@ def get_runtime_health() -> Dict[str, Any]:
     database: Dict[str, Any] = {"available": False, "chats": 0, "messages": 0, "latest_message": None}
     try:
         with sqlite_connection(
-            sqlite_ro_uri(_whatsapp_module.MESSAGES_DB_PATH),
+            sqlite_ro_uri(_whatsapp_module._active_messages_db_path()),
             uri=True,
             timeout=5,
             pragmas=("PRAGMA busy_timeout = 5000",),
