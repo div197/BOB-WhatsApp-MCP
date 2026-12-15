@@ -12,13 +12,13 @@ Installers:
   - Architecture: x64
     InstallerType: portable
     InstallerUrl: https://github.com/div197/BOB-WhatsApp-MCP/releases/download/v0.1.0/bob-whatsapp-bridge-windows-amd64.exe
-    InstallerSha256: ab9671f8bb0cb674c2d72b27606469a54f820287eb124d2bd60fab39da9f6643
+    InstallerSha256: 0cd9e36b803b88201d2c9b645eb8f9027aa842ac69b2102372a7b857a10b177d
     Commands:
       - bob-whatsapp-bridge
   - Architecture: arm64
     InstallerType: portable
     InstallerUrl: https://github.com/div197/BOB-WhatsApp-MCP/releases/download/v0.1.0/bob-whatsapp-bridge-windows-arm64.exe
-    InstallerSha256: 201c5a6a65eea4d5b2d2a03af72487848a069311ef196bc2d78bad042d7227d3
+    InstallerSha256: 5f98ff90ef86e45fb2a06e6086b40658e094dc3430b482415b4cb5d3f2561063
     Commands:
       - bob-whatsapp-bridge
 ManifestType: singleton
