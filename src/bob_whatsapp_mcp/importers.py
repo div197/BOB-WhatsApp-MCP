@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -11,7 +10,7 @@ import sqlite3
 from typing import Any
 import zipfile
 
-from bob_whatsapp_mcp.paths import default_state_dir, sqlite_ro_uri
+from bob_whatsapp_mcp.paths import default_state_dir, sqlite_connection, sqlite_ro_uri
 
 
 DEPENDENT_TABLES = (
@@ -36,12 +35,12 @@ FTS_UPDATE_TRIGGER = (
     """,
 )
 
-# Matches both iOS "[DD/MM/YY, HH:MM:SS AM/PM] Sender: Message" and Android "DD/MM/YYYY, HH:MM - Sender: Message"
+# Matches iOS "[DD/MM/YY, HH:MM:SS AM/PM]" and Android "DD/MM/YYYY, HH:MM - ..." (including NNBSP \u202f and dot dates)
 _IOS_LINE = re.compile(
-    r"^[\u200e\u200f]*\[(\d{1,2}/\d{1,2}/\d{2,4}),\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap][Mm])?)\]\s*(.+)$"
+    r"^[\u200e\u200f]*\[(\d{1,2}[./]\d{1,2}[./]\d{2,4}),\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap][Mm])?)\]\s*(.+)$"
 )
 _ANDROID_LINE = re.compile(
-    r"^[\u200e\u200f]*(\d{1,2}/\d{1,2}/\d{2,4}),\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap][Mm])?)\s*-\s*(.+)$"
+    r"^[\u200e\u200f]*(\d{1,2}[./]\d{1,2}[./]\d{2,4}),\s*(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[APap][Mm])?)\s*-\s*(.+)$"
 )
 
 
@@ -78,8 +77,12 @@ def unify_lid_chats(state_dir: Path | None = None, *, dry_run: bool = False) -> 
         raise FileNotFoundError(f"Expected both messages.db and whatsapp.db under {store_dir}")
 
     totals = {"chats": 0, "duplicates_removed": 0, "messages_moved": 0}
-    with closing(sqlite3.connect(messages_db.resolve().as_uri(), uri=True, timeout=5)) as conn:
-        conn.execute("PRAGMA busy_timeout = 5000")
+    with sqlite_connection(
+        messages_db.resolve().as_uri(),
+        uri=True,
+        timeout=5,
+        pragmas=("PRAGMA busy_timeout = 5000",),
+    ) as conn:
         conn.execute("ATTACH DATABASE ? AS wa", (sqlite_ro_uri(whatsapp_db),))
         pairs = conn.execute(
             """
@@ -173,8 +176,9 @@ def unify_lid_chats(state_dir: Path | None = None, *, dry_run: bool = False) -> 
 
 
 def _parse_export_datetime(date_part: str, time_part: str) -> datetime | None:
-    cleaned_date = date_part.strip()
+    cleaned_date = date_part.strip().replace(".", "/")
     cleaned_time = " ".join(time_part.strip().upper().split())
+    cleaned_time = re.sub(r"(\d)(AM|PM)$", r"\1 \2", cleaned_time)
     for dfmt in ("%d/%m/%y", "%d/%m/%Y", "%m/%d/%y", "%m/%d/%Y"):
         for tfmt in ("%I:%M:%S %p", "%I:%M %p", "%H:%M:%S", "%H:%M"):
             try:
@@ -255,11 +259,10 @@ def import_whatsapp_export(
 
     inserted = 0
     skipped = 0
-    with closing(sqlite3.connect(messages_db, timeout=5)) as conn:
-        conn.execute("PRAGMA busy_timeout = 5000")
+    with sqlite_connection(messages_db, timeout=5, pragmas=("PRAGMA busy_timeout = 5000",)) as conn:
         if not dry_run:
             existing_chat = conn.execute("SELECT name, last_message_time FROM chats WHERE jid = ?", (chat_jid,)).fetchone()
-            latest = max((e["timestamp"].isoformat() for e in parsed), default=None)
+            latest = max(parsed, key=lambda e: e["timestamp"])["timestamp"].isoformat() if parsed else None
             if existing_chat is None:
                 conn.execute("INSERT INTO chats(jid, name, last_message_time) VALUES (?, ?, ?)", (chat_jid, chat_name or chat_jid, latest))
             elif latest and (not existing_chat[1] or _timestamp_sort_key(latest) > _timestamp_sort_key(existing_chat[1])):

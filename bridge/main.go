@@ -805,7 +805,7 @@ func bridgeOperationFingerprint(operation string, values ...string) string {
 func (store *MessageStore) messageIdentity(messageID, chatJID string) (sender, content string, fromMe, deleted bool, err error) {
 	var deletedAt sql.NullTime
 	err = store.db.QueryRow(
-		`SELECT sender, content, is_from_me, deleted_at FROM messages WHERE id = ? AND chat_jid = ?`,
+		`SELECT COALESCE(sender, ''), COALESCE(content, ''), is_from_me, deleted_at FROM messages WHERE id = ? AND chat_jid = ?`,
 		messageID, chatJID,
 	).Scan(&sender, &content, &fromMe, &deletedAt)
 	return sender, content, fromMe, deletedAt.Valid, err
@@ -814,7 +814,7 @@ func (store *MessageStore) messageIdentity(messageID, chatJID string) (sender, c
 func (store *MessageStore) statusMessageIdentity(messageID string) (sender string, timestamp time.Time, deleted bool, err error) {
 	var deletedAt sql.NullTime
 	err = store.db.QueryRow(
-		`SELECT sender, timestamp, deleted_at FROM messages WHERE id = ? AND chat_jid = ?`,
+		`SELECT COALESCE(sender, ''), timestamp, deleted_at FROM messages WHERE id = ? AND chat_jid = ?`,
 		messageID, types.StatusBroadcastJID.String(),
 	).Scan(&sender, &timestamp, &deletedAt)
 	return sender, timestamp, deletedAt.Valid, err
@@ -1439,7 +1439,8 @@ func (store *MessageStore) applyMessageMutation(msg *events.Message) (bool, erro
 // Get messages from a chat
 func (store *MessageStore) GetMessages(chatJID string, limit int) ([]Message, error) {
 	rows, err := store.db.Query(
-		"SELECT sender, content, timestamp, is_from_me, media_type, filename FROM messages WHERE chat_jid = ? ORDER BY timestamp DESC LIMIT ?",
+		`SELECT COALESCE(sender, ''), COALESCE(content, ''), timestamp, is_from_me, COALESCE(media_type, ''), COALESCE(filename, '')
+		 FROM messages WHERE chat_jid = ? ORDER BY `+sqlTimestampJulianExpr("timestamp")+` DESC, rowid DESC LIMIT ?`,
 		chatJID, limit,
 	)
 	if err != nil {
@@ -2732,7 +2733,7 @@ func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *
 	if err != nil {
 		// Try to get basic info if extended info isn't available
 		err = messageStore.db.QueryRow(
-			"SELECT media_type, filename FROM messages WHERE id = ? AND chat_jid = ?",
+			"SELECT COALESCE(media_type, ''), COALESCE(filename, '') FROM messages WHERE id = ? AND chat_jid = ?",
 			messageID, chatJID,
 		).Scan(&mediaType, &filename)
 
@@ -5288,7 +5289,7 @@ func waitForPairing(ctx context.Context, updates <-chan whatsmeow.QRChannelItem,
 func GetChatName(client *whatsmeow.Client, messageStore *MessageStore, jid types.JID, chatJID string, conversation interface{}, sender string, logger waLog.Logger) string {
 	// First, check if chat already exists in database with a name
 	var existingName string
-	err := messageStore.db.QueryRow("SELECT name FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
+	err := messageStore.db.QueryRow("SELECT COALESCE(name, '') FROM chats WHERE jid = ?", chatJID).Scan(&existingName)
 	if err == nil && existingName != "" && !isUnresolvedChatName(existingName, jid) {
 		// Chat exists with a name, use that
 		logger.Infof("Using existing local chat metadata")

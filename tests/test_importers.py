@@ -135,6 +135,22 @@ def main() -> None:
                 == "2026-08-15 12:00:00+00:00"
             )
 
+        # Unicode narrow no-break space, compact am/pm, and European dot dates parse cleanly without leaking locks
+        intl_txt = Path(directory) / "intl-chat.txt"
+        intl_txt.write_text(
+            "[15.12.26, 10:15\u202fam] Alice Example: NNBSP dot date line\n"
+            "15/12/26, 10:16am - Me: Compact meridiem line\n",
+            encoding="utf-8",
+        )
+        res_intl = import_whatsapp_export(
+            intl_txt,
+            chat_jid="15550001111@s.whatsapp.net",
+            chat_name="Alice Example",
+            self_sender_names=("Me",),
+            state_dir=state,
+        )
+        assert res_intl == {"parsed": 2, "inserted": 2, "skipped": 0}
+
     print("PASS: LID chat unification and idempotent iOS/Android WhatsApp export import")
 
 

@@ -1589,4 +1589,21 @@ func TestGetMediaInfoNullableColumnsAndDirectPathCheck(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT direct_path FROM messages WHERE id = 'dp-ingest-1' AND chat_jid = ?`, chat).Scan(&storedDP); err != nil || storedDP != "/v/t62.7117-24/ephemeral-voice.ogg" {
 		t.Fatalf("expected persisted direct_path, got %q err=%v", storedDP, err)
 	}
+
+	// Captionless/imported media rows with SQL NULL sender/content must not break messageIdentity or GetMessages.
+	if _, err := store.db.Exec(
+		`INSERT INTO messages(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename)
+		 VALUES ('null-ident-1', ?, NULL, NULL, '2026-12-15 11:00:00', 0, 'image', NULL)`,
+		chat,
+	); err != nil {
+		t.Fatalf("insert null-ident-1 failed: %v", err)
+	}
+	idSender, idContent, idFromMe, idDeleted, idErr := store.messageIdentity("null-ident-1", chat)
+	if idErr != nil || idSender != "" || idContent != "" || idFromMe || idDeleted {
+		t.Fatalf("expected clean null-safe messageIdentity, got sender=%q content=%q fromMe=%v deleted=%v err=%v", idSender, idContent, idFromMe, idDeleted, idErr)
+	}
+	msgsOut, gmErr := store.GetMessages(chat, 10)
+	if gmErr != nil || len(msgsOut) < 2 {
+		t.Fatalf("expected null-safe GetMessages to succeed, got len=%d err=%v", len(msgsOut), gmErr)
+	}
 }
