@@ -1550,4 +1550,25 @@ func TestGetMediaInfoNullableColumnsAndDirectPathCheck(t *testing.T) {
 	if !errors.Is(dlErr, whatsmeow.ErrNotConnected) {
 		t.Fatalf("expected ErrNotConnected for direct_path-only download with nil client, got: %v", dlErr)
 	}
+
+	wrappedAudio := &waProto.Message{
+		EphemeralMessage: &waProto.FutureProofMessage{
+			Message: &waProto.Message{
+				AudioMessage: &waProto.AudioMessage{
+					DirectPath: proto.String("/v/t62.7117-24/ephemeral-voice.ogg"),
+				},
+			},
+		},
+	}
+	if dp := extractMediaDirectPath(wrappedAudio); dp != "/v/t62.7117-24/ephemeral-voice.ogg" {
+		t.Fatalf("expected unwrapped direct_path, got %q", dp)
+	}
+	if err := store.StoreMessage("dp-ingest-1", chat, chat, "", time.Now().UTC(), false, "audio", "voice.ogg", "", []byte("k"), []byte("s"), []byte("e"), 10, MessageSemantics{}, false); err != nil {
+		t.Fatalf("StoreMessage dp-ingest-1 failed: %v", err)
+	}
+	storeMessageDirectPath(store.db, "dp-ingest-1", chat, extractMediaDirectPath(wrappedAudio))
+	var storedDP string
+	if err := store.db.QueryRow(`SELECT direct_path FROM messages WHERE id = 'dp-ingest-1' AND chat_jid = ?`, chat).Scan(&storedDP); err != nil || storedDP != "/v/t62.7117-24/ephemeral-voice.ogg" {
+		t.Fatalf("expected persisted direct_path, got %q err=%v", storedDP, err)
+	}
 }

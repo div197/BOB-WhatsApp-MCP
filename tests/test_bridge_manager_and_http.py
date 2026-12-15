@@ -326,6 +326,33 @@ s.serve_forever()
         server.shutdown()
         server.server_close()
 
+    # Owned live bridge port on a fallback port (e.g. 18080) must be reused across service upgrades (no port drift).
+    with tempfile.TemporaryDirectory() as drift_dir:
+        drift_state = Path(drift_dir)
+        drift_store = drift_state / "bridge" / "store"
+        drift_store.mkdir(parents=True)
+        store_id = bridge_manager.compute_store_id(drift_store)
+        (drift_state / "bridge.runtime.json").write_text(
+            json.dumps(
+                {
+                    "api_base_url": "http://127.0.0.1:18080/api",
+                    "port": 18080,
+                    "store_id": store_id,
+                    "store_dir": str(drift_store),
+                }
+            ),
+            encoding="utf-8",
+        )
+        with patch.object(bridge_manager, "is_local_port_in_use", return_value=True), patch.object(
+            bridge_manager,
+            "probe_bridge_status",
+            side_effect=lambda url, **kw: {"success": True, "bridge": "bob-whatsapp-mcp", "store_id": store_id}
+            if "18080" in url
+            else {"success": True, "bridge": "other-app"},
+        ):
+            reused_port, auto_sel = bridge_manager.resolve_preferred_listen_port(drift_state, None)
+            assert reused_port == 18080 and auto_sel is True, (reused_port, auto_sel)
+
     # Remote Streamable HTTP without bearer token must fail closed
     try:
         run_server(transport="streamable-http", host="0.0.0.0", port=8765)

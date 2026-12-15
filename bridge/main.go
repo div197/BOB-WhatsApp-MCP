@@ -1029,6 +1029,17 @@ func storeMessageTxSeq(tx *sql.Tx, id, chatJID, sender, content string, timestam
 	return 0, nil
 }
 
+func storeMessageDirectPath(exec sqlExecutor, id, chatJID, directPath string) {
+	dp := strings.TrimSpace(directPath)
+	if exec == nil || dp == "" || strings.TrimSpace(id) == "" || strings.TrimSpace(chatJID) == "" {
+		return
+	}
+	_, _ = exec.Exec(
+		`UPDATE messages SET direct_path = ? WHERE id = ? AND chat_jid = ? AND direct_path = ''`,
+		dp, id, chatJID,
+	)
+}
+
 func (store *MessageStore) finishSentBridgeMessage(
 	key, resultMessage, messageID, chatJID, sender string,
 	message *waProto.Message, sentAt time.Time,
@@ -1059,6 +1070,7 @@ func (store *MessageStore) finishSentBridgeMessage(
 	if err != nil {
 		return err
 	}
+	storeMessageDirectPath(tx, messageID, chatJID, extractMediaDirectPath(message))
 	result, err := tx.Exec(
 		`UPDATE bridge_operations SET status = 'sent', result_message = ?, whatsapp_message_id = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE idempotency_key = ? AND status = 'pending'`,
@@ -2248,7 +2260,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 		}
 
 		// Upload media to WhatsApp servers
-		resp, err := client.Upload(context.Background(), mediaData, descriptor.MediaType)
+		uploadCtx, uploadCancel := outboundSendContext(90 * time.Second)
+		resp, err := client.Upload(uploadCtx, mediaData, descriptor.MediaType)
+		uploadCancel()
 		if err != nil {
 			return nil, fmt.Errorf("error uploading media: %w", err)
 		}
@@ -2315,7 +2329,9 @@ func sendWhatsAppMessage(client *whatsmeow.Client, recipient string, message str
 	}
 
 	// Send message
-	sendResponse, err := client.SendMessage(context.Background(), recipientJID, msg, whatsmeow.SendRequestExtra{ID: messageID})
+	sendCtx, sendCancel := outboundSendContext(90 * time.Second)
+	sendResponse, err := client.SendMessage(sendCtx, recipientJID, msg, whatsmeow.SendRequestExtra{ID: messageID})
+	sendCancel()
 
 	if err != nil {
 		return nil, &ambiguousOutboundSendError{err: fmt.Errorf("error sending message: %w", err)}
@@ -2368,6 +2384,27 @@ func extractMediaInfo(msg *waProto.Message) (mediaType string, filename string, 
 	}
 
 	return "", "", "", nil, nil, nil, 0
+}
+
+func extractMediaDirectPath(msg *waProto.Message) string {
+	msg, _, _ = unwrapWhatsAppMessage(msg)
+	if msg == nil {
+		return ""
+	}
+	switch {
+	case msg.GetImageMessage() != nil:
+		return strings.TrimSpace(msg.GetImageMessage().GetDirectPath())
+	case msg.GetVideoMessage() != nil:
+		return strings.TrimSpace(msg.GetVideoMessage().GetDirectPath())
+	case msg.GetAudioMessage() != nil:
+		return strings.TrimSpace(msg.GetAudioMessage().GetDirectPath())
+	case msg.GetDocumentMessage() != nil:
+		return strings.TrimSpace(msg.GetDocumentMessage().GetDirectPath())
+	case msg.GetStickerMessage() != nil:
+		return strings.TrimSpace(msg.GetStickerMessage().GetDirectPath())
+	default:
+		return ""
+	}
 }
 
 // Handle regular incoming messages with media support
@@ -2434,6 +2471,7 @@ func handleMessage(client *whatsmeow.Client, messageStore *MessageStore, msg *ev
 		logger.Warnf("Failed to store message: %v", err)
 		storeHealth.failed(messageStore, err)
 	} else {
+		storeMessageDirectPath(messageStore.db, msg.Info.ID, chatJID, extractMediaDirectPath(msg.Message))
 		// Content, contact identifiers, and filenames belong in the governed
 		// database, never in persistent service logs.
 		logger.Infof("Stored live message (from_me=%t media=%t)", msg.Info.IsFromMe, mediaType != "")
@@ -2642,6 +2680,12 @@ func requestIQContext(r *http.Request, timeout time.Duration) (context.Context, 
 		parent = r.Context()
 	}
 	return context.WithTimeout(parent, timeout)
+}
+
+// outboundSendContext bounds non-idempotent outbound sends without cancelling
+// mid-flight if the local HTTP caller disconnects early.
+func outboundSendContext(timeout time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), timeout)
 }
 
 // Function to download media from a message
@@ -3163,6 +3207,15 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, "Recipient is required", http.StatusBadRequest)
 			return
 		}
+		targetJID, err := parseOutboundRecipientJID(req.Recipient)
+		if err != nil {
+			http.Error(w, fmt.Sprintf("Invalid JID: %v", err), http.StatusBadRequest)
+			return
+		}
+
+		iqCtx, iqCancel := requestIQContext(r, iqReadTimeout())
+		defer iqCancel()
+
 		var chatPresence types.ChatPresence
 		var isChatPresence bool
 		switch strings.ToLower(req.Presence) {
@@ -3173,22 +3226,16 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			chatPresence = types.ChatPresencePaused
 			isChatPresence = true
 		case "available", "online":
-			err = client.SendPresence(context.Background(), types.PresenceAvailable)
+			err = client.SendPresence(iqCtx, types.PresenceAvailable)
 		case "unavailable", "offline":
-			err = client.SendPresence(context.Background(), types.PresenceUnavailable)
+			err = client.SendPresence(iqCtx, types.PresenceUnavailable)
 		default:
 			http.Error(w, "Unsupported presence value", http.StatusBadRequest)
 			return
 		}
 
-		targetJID, err := parseOutboundRecipientJID(req.Recipient)
-		if err != nil {
-			http.Error(w, fmt.Sprintf("Invalid JID: %v", err), http.StatusBadRequest)
-			return
-		}
-
 		if isChatPresence {
-			err = client.SendChatPresence(context.Background(), targetJID, chatPresence, types.ChatPresenceMediaText)
+			err = client.SendChatPresence(iqCtx, targetJID, chatPresence, types.ChatPresenceMediaText)
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -3220,7 +3267,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			http.Error(w, "Invalid chat JID", http.StatusBadRequest)
 			return
 		}
-		err = client.MarkRead(context.Background(), req.MessageIDs, time.Now(), chatJID, types.EmptyJID)
+		readCtx, readCancel := requestIQContext(r, iqReadTimeout())
+		err = client.MarkRead(readCtx, req.MessageIDs, time.Now(), chatJID, types.EmptyJID)
+		readCancel()
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -3271,7 +3320,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			return
 		}
 		msg := client.BuildReaction(recipientJID, targetSenderJID, req.MessageID, req.Emoji)
-		response, err := client.SendMessage(context.Background(), recipientJID, msg)
+		reactCtx, reactCancel := outboundSendContext(90 * time.Second)
+		response, err := client.SendMessage(reactCtx, recipientJID, msg)
+		reactCancel()
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", err.Error(), "")
@@ -3340,7 +3391,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			}
 			return
 		}
-		response, err := client.RevokeMessage(context.Background(), chatJID, req.MessageID)
+		revokeCtx, revokeCancel := requestIQContext(r, iqReadTimeout())
+		response, err := client.RevokeMessage(revokeCtx, chatJID, req.MessageID)
+		revokeCancel()
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", err.Error(), req.MessageID)
@@ -3407,9 +3460,11 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			writeOperationReplay(w, status, prior, req.IdempotencyKey, messageStore.bridgeOperationMessageID(req.IdempotencyKey))
 			return
 		}
-		response, sendErr := client.SendMessage(context.Background(), chatJID, message, whatsmeow.SendRequestExtra{ID: reservedMessageID})
+		sendCtx, sendCancel := outboundSendContext(90 * time.Second)
+		response, sendErr := client.SendMessage(sendCtx, chatJID, message, whatsmeow.SendRequestExtra{ID: reservedMessageID})
+		sendCancel()
+		w.Header().Set("Content-Type", "application/json")
 		if sendErr != nil {
-			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusInternalServerError)
 			json.NewEncoder(w).Encode(SendMessageResponse{Success: false, Message: "Delivery outcome is ambiguous; automatic retry blocked", DeliveryStatus: "ambiguous", IdempotencyKey: req.IdempotencyKey, MessageID: string(reservedMessageID)})
 			return
@@ -3423,7 +3478,6 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			writeOperationReplay(w, "pending", "", req.IdempotencyKey, messageID)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: "Reply sent", DeliveryStatus: "sent", IdempotencyKey: req.IdempotencyKey, MessageID: messageID})
 	})
 
@@ -3458,7 +3512,10 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			writeOperationReplay(w, status, prior, req.IdempotencyKey, req.MessageID)
 			return
 		}
-		response, sendErr := client.SendMessage(context.Background(), chatJID, client.BuildEdit(chatJID, req.MessageID, &waProto.Message{Conversation: proto.String(req.Message)}))
+		editCtx, editCancel := outboundSendContext(90 * time.Second)
+		response, sendErr := client.SendMessage(editCtx, chatJID, client.BuildEdit(chatJID, req.MessageID, &waProto.Message{Conversation: proto.String(req.Message)}))
+		editCancel()
+		w.Header().Set("Content-Type", "application/json")
 		if sendErr != nil {
 			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", sendErr.Error(), req.MessageID)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -3473,7 +3530,6 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			writeOperationReplay(w, "pending", "", req.IdempotencyKey, req.MessageID)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: "Message edited", DeliveryStatus: "sent", IdempotencyKey: req.IdempotencyKey, MessageID: req.MessageID})
 	})
 
@@ -3521,7 +3577,10 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 		if req.Starred {
 			action = "Message starred"
 		}
-		sendErr := client.SendAppState(context.Background(), appstate.BuildStar(chatJID, senderJID, req.MessageID, req.FromMe, req.Starred))
+		starCtx, starCancel := requestIQContext(r, iqReadTimeout())
+		sendErr := client.SendAppState(starCtx, appstate.BuildStar(chatJID, senderJID, req.MessageID, req.FromMe, req.Starred))
+		starCancel()
+		w.Header().Set("Content-Type", "application/json")
 		if sendErr != nil {
 			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", sendErr.Error(), req.MessageID)
 			w.WriteHeader(http.StatusInternalServerError)
@@ -3532,7 +3591,6 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			writeOperationReplay(w, "pending", "", req.IdempotencyKey, req.MessageID)
 			return
 		}
-		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: action, DeliveryStatus: "sent", IdempotencyKey: req.IdempotencyKey, MessageID: req.MessageID})
 	})
 
@@ -3573,8 +3631,11 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			default:
 				patch = appstate.BuildMute(chatJID, req.State, time.Duration(req.DurationSeconds)*time.Second)
 			}
-			sendErr := client.SendAppState(context.Background(), patch)
+			stateCtx, stateCancel := requestIQContext(r, iqReadTimeout())
+			sendErr := client.SendAppState(stateCtx, patch)
+			stateCancel()
 			action := strings.ReplaceAll(operation, "_", " ") + " updated"
+			w.Header().Set("Content-Type", "application/json")
 			if sendErr != nil {
 				_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", sendErr.Error(), "")
 				w.WriteHeader(http.StatusInternalServerError)
@@ -3585,7 +3646,6 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 				writeOperationReplay(w, "pending", "", req.IdempotencyKey, "")
 				return
 			}
-			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(SendMessageResponse{Success: true, Message: action, DeliveryStatus: "sent", IdempotencyKey: req.IdempotencyKey})
 		})
 	}
@@ -3726,7 +3786,8 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			return
 		}
 
-		ctx := context.Background()
+		ctx, ctxCancel := requestIQContext(r, iqReadTimeout())
+		defer ctxCancel()
 		var result interface{}
 		var operationErr error
 		resultMessage := "Group action completed"
@@ -3949,7 +4010,8 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			writeOperationReplay(w, status, prior, req.IdempotencyKey, "")
 			return
 		}
-		ctx := context.Background()
+		ctx, ctxCancel := requestIQContext(r, iqReadTimeout())
+		defer ctxCancel()
 		var result interface{}
 		resultMessage := "Account setting updated"
 		var operationErr error
@@ -4034,7 +4096,8 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			return
 		}
 		recipientJID, _ := parseRequiredJID(req.Recipient, "recipient")
-		ctx := context.Background()
+		ctx, ctxCancel := outboundSendContext(90 * time.Second)
+		defer ctxCancel()
 		var message *waProto.Message
 		var buildErr error
 		switch req.Action {
@@ -4239,7 +4302,8 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			return
 		}
 		jid, _ := parseChannelJID(req.ChannelJID)
-		ctx := context.Background()
+		ctx, ctxCancel := requestIQContext(r, iqReadTimeout())
+		defer ctxCancel()
 		result := map[string]interface{}{}
 		switch req.Action {
 		case "follow":
@@ -4345,7 +4409,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 				},
 			}
 			w.Header().Set("Content-Type", "application/json")
-			resp, sendErr := client.SendMessage(context.Background(), types.StatusBroadcastJID, msg, whatsmeow.SendRequestExtra{ID: reservedID})
+			statusSendCtx, statusSendCancel := outboundSendContext(90 * time.Second)
+			resp, sendErr := client.SendMessage(statusSendCtx, types.StatusBroadcastJID, msg, whatsmeow.SendRequestExtra{ID: reservedID})
+			statusSendCancel()
 			if sendErr != nil {
 				_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", sendErr.Error(), "")
 				w.WriteHeader(http.StatusUnprocessableEntity)
@@ -4378,7 +4444,8 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			writeOperationReplay(w, status, prior, req.IdempotencyKey, messageStore.bridgeOperationMessageID(req.IdempotencyKey))
 			return
 		}
-		ctx := context.Background()
+		ctx, ctxCancel := requestIQContext(r, iqReadTimeout())
+		defer ctxCancel()
 		messageID := ""
 		if req.Action == "view" {
 			err = client.MarkRead(ctx, []types.MessageID{req.MessageID}, timestamp, types.StatusBroadcastJID, senderJID)
@@ -4432,7 +4499,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			writeOperationReplay(w, status, prior, req.IdempotencyKey, "")
 			return
 		}
-		err = client.RejectCall(context.Background(), recordedCaller, req.CallID)
+		rejectCtx, rejectCancel := requestIQContext(r, iqReadTimeout())
+		err = client.RejectCall(rejectCtx, recordedCaller, req.CallID)
+		rejectCancel()
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", err.Error(), "")
@@ -5425,6 +5494,7 @@ func handleHistorySync(client *whatsmeow.Client, messageStore *MessageStore, his
 					logger.Warnf("Failed to store history message: %v", err)
 					storeHealth.failed(messageStore, err)
 				} else {
+					storeMessageDirectPath(convTx, msgID, chatJID, extractMediaDirectPath(msg.Message.GetMessage()))
 					convSynced++
 				}
 			}

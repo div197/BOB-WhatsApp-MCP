@@ -420,6 +420,17 @@ def resolve_preferred_listen_port(
     if not is_local_port_in_use(candidate):
         return candidate, False
 
+    existing_meta = read_runtime_metadata(state_dir)
+    if existing_meta and existing_meta.get("api_base_url"):
+        existing_port = _safe_int(existing_meta.get("port"), 0)
+        existing_url = str(existing_meta["api_base_url"]).rstrip("/")
+        if existing_port > 0:
+            existing_status = probe_bridge_status(existing_url, timeout=0.6)
+            if existing_status is not None and bridge_matches_state(
+                existing_url, state_dir, existing_status, from_runtime_file=True
+            ):
+                return existing_port, existing_port != preferred_default
+
     for port in range(fallback_start, fallback_start + 40):
         if not is_local_port_in_use(port):
             return port, True
