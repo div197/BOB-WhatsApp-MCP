@@ -30,10 +30,11 @@ function Try-PrebuiltWheel {
     $WheelNeedle = Get-WindowsWheelNeedle
     $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("bob-wa-rel-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $TempRoot | Out-Null
+    Write-Host "==> Resolving prebuilt v$ReleaseVersion release wheel..."
     try {
         $ReleaseBase = "https://github.com/$RepoSlug/releases/download/v$ReleaseVersion"
         $ChecksumsFile = Join-Path $TempRoot "CHECKSUMS.txt"
-        Invoke-WebRequest -Uri "$ReleaseBase/CHECKSUMS.txt" -OutFile $ChecksumsFile -ErrorAction Stop
+        Invoke-WebRequest -Uri "$ReleaseBase/CHECKSUMS.txt" -OutFile $ChecksumsFile -TimeoutSec 30 -ErrorAction Stop
         $MatchLine = Get-Content $ChecksumsFile | Where-Object { $_ -match "$WheelNeedle$" -and $_ -notmatch "^[0-9a-f]+\s+binaries/" } | Select-Object -First 1
         if ($MatchLine) {
             $Parts = $MatchLine -split "\s+", 2
@@ -41,7 +42,7 @@ function Try-PrebuiltWheel {
             $WheelName = [System.IO.Path]::GetFileName($Parts[1].Trim())
             $WheelOut = Join-Path $TempRoot $WheelName
             Write-Host "==> Downloading verified release wheel $WheelName..."
-            Invoke-WebRequest -Uri "$ReleaseBase/$WheelName" -OutFile $WheelOut -ErrorAction Stop
+            Invoke-WebRequest -Uri "$ReleaseBase/$WheelName" -OutFile $WheelOut -TimeoutSec 180 -ErrorAction Stop
             $ActualSha = (Get-FileHash -Path $WheelOut -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($ActualSha -ne $ExpectedSha) {
                 throw "Release wheel SHA-256 mismatch: expected $ExpectedSha, got $ActualSha"
@@ -70,7 +71,7 @@ if ($env:BOB_WHATSAPP_WHEEL_URL) {
     try {
         $WheelFile = Join-Path $TempRoot "bob_whatsapp_mcp.whl"
         Write-Host "==> Downloading verified platform wheel..."
-        Invoke-WebRequest -Uri $env:BOB_WHATSAPP_WHEEL_URL -OutFile $WheelFile
+        Invoke-WebRequest -Uri $env:BOB_WHATSAPP_WHEEL_URL -OutFile $WheelFile -TimeoutSec 180
         if ($env:BOB_WHATSAPP_WHEEL_SHA256) {
             $ActualHash = (Get-FileHash -Path $WheelFile -Algorithm SHA256).Hash.ToLowerInvariant()
             if ($ActualHash -ne $env:BOB_WHATSAPP_WHEEL_SHA256.ToLowerInvariant()) {

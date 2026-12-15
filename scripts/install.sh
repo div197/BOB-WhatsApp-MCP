@@ -53,16 +53,17 @@ try_prebuilt_wheel() {
   if [[ -z "$wheel_needle" ]]; then
     return 1
   fi
+  echo "==> Resolving prebuilt v${RELEASE_VERSION} release wheel..."
   tmp_rel="$(mktemp -d)"
   release_base="https://github.com/${REPO_SLUG}/releases/download/v${RELEASE_VERSION}"
-  if curl -fsSL "${release_base}/CHECKSUMS.txt" -o "$tmp_rel/CHECKSUMS.txt" 2>/dev/null; then
+  if curl -fsSL --connect-timeout 15 --max-time 30 "${release_base}/CHECKSUMS.txt" -o "$tmp_rel/CHECKSUMS.txt" 2>/dev/null; then
     match_line="$(awk -v needle="$wheel_needle" '$2 ~ needle "$" && $2 !~ /^binaries\// {print; exit}' "$tmp_rel/CHECKSUMS.txt")"
     if [[ -n "$match_line" ]]; then
       expected_sha="$(awk '{print $1}' <<<"$match_line")"
       rel_wheel="$(awk '{print $2}' <<<"$match_line")"
       wheel_out="$tmp_rel/$(basename "$rel_wheel")"
       echo "==> Downloading verified release wheel $(basename "$rel_wheel")..."
-      if curl -fsSL "${release_base}/$(basename "$rel_wheel")" -o "$wheel_out"; then
+      if curl -fsSL --connect-timeout 15 --max-time 180 "${release_base}/$(basename "$rel_wheel")" -o "$wheel_out"; then
         verify_sha256 "$expected_sha" "$wheel_out"
         uv tool install --force "$wheel_out"
         rm -rf "$tmp_rel"
@@ -88,7 +89,7 @@ if [[ -n "${BOB_WHATSAPP_WHEEL_URL:-}" ]]; then
   trap 'rm -rf "$TMP_DIR"' EXIT
   WHEEL_FILE="$TMP_DIR/bob_whatsapp_mcp.whl"
   echo "==> Downloading verified platform wheel..."
-  curl -fsSL "$BOB_WHATSAPP_WHEEL_URL" -o "$WHEEL_FILE"
+  curl -fsSL --connect-timeout 15 --max-time 180 "$BOB_WHATSAPP_WHEEL_URL" -o "$WHEEL_FILE"
   if [[ -n "${BOB_WHATSAPP_WHEEL_SHA256:-}" ]]; then
     verify_sha256 "$BOB_WHATSAPP_WHEEL_SHA256" "$WHEEL_FILE"
   fi
