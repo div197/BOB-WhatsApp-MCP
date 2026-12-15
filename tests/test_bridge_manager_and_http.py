@@ -353,12 +353,13 @@ s.serve_forever()
             reused_port, auto_sel = bridge_manager.resolve_preferred_listen_port(drift_state, None)
             assert reused_port == 18080 and auto_sel is True, (reused_port, auto_sel)
 
-    # Remote Streamable HTTP without bearer token must fail closed
-    try:
-        run_server(transport="streamable-http", host="0.0.0.0", port=8765)
-        raise AssertionError("Non-loopback streamable-http allowed without bearer token")
-    except ValueError:
-        pass
+    # Remote Streamable HTTP without bearer token or with weak/placeholder token must fail closed
+    for bad_token in ("", "change-me-in-env", "replace-with-strong-secret", "short"):
+        try:
+            run_server(transport="streamable-http", host="0.0.0.0", port=8765, bearer_token=bad_token)
+            raise AssertionError(f"Non-loopback streamable-http allowed weak bearer token: {bad_token!r}")
+        except ValueError:
+            pass
 
     anyio.run(verify_bearer_asgi_gate)
     print("PASS: bridge sidecar attach/spawn/stop lifecycle and Streamable HTTP bearer gate")

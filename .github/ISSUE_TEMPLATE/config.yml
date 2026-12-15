@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/div197/BOB-WhatsApp-MCP/blob/main/SECURITY.md
+    about: Read SECURITY.md before reporting security issues (do not disclose credentials or exploits publicly).
+  - name: AI Engineering School — ABCsteps.com
+    url: https://abcsteps.com/
+    about: Created by Divyanshu Singh Chouhan (@div197) at ABCsteps.com.

@@ -93,7 +93,7 @@ Pass `--toolset core` (default, 30 tools), `--toolset progressive` (14 tools wit
 - **Docker Streamable HTTP**: Pair once inside the named `/data` volume before starting the compose stack:
   ```sh
   docker compose run --rm -it bob-whatsapp-mcp pair --no-web   # or --phone "+1 555 123 4567"
-  BOB_WHATSAPP_HTTP_TOKEN="replace-with-strong-secret" docker compose up -d
+  BOB_WHATSAPP_HTTP_TOKEN="$(openssl rand -hex 32)" docker compose up -d
   ```
 - **Pre-Pairing & Transient Disconnect Protection**: If you open your AI client before pairing, the MCP server still loads cleanly and `get_runtime_health` / `whatsapp://status` returns `"action_required": "pair_required"`. Once paired, transient disconnects or upstream Meta server errors (e.g. `500/biz vname fetch error`) report `"action_required": "bridge_connecting"` rather than telling you to re-link—only run `bob-whatsapp pair --relink` if `"logged_out": true` (`"relink_required"`).
 

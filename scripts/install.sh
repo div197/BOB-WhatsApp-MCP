@@ -15,6 +15,65 @@ if [[ -n "$SCRIPT_PATH" && -f "$SCRIPT_PATH" ]]; then
   fi
 fi
 
+verify_sha256() {
+  local expected="$1"
+  local target_file="$2"
+  if command -v sha256sum >/dev/null 2>&1; then
+    echo "${expected}  ${target_file}" | sha256sum -c -
+  elif command -v shasum >/dev/null 2>&1; then
+    echo "${expected}  ${target_file}" | shasum -a 256 -c -
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$expected" "$target_file" <<'PY'
+import hashlib, sys
+expected, path = sys.argv[1].strip().lower(), sys.argv[2]
+actual = hashlib.sha256(open(path, "rb").read()).hexdigest().lower()
+if actual != expected:
+    raise SystemExit(f"SHA-256 mismatch for {path}: expected {expected}, got {actual}")
+print(f"{path}: OK")
+PY
+  else
+    echo "No SHA-256 verification utility found (sha256sum, shasum, or python3 required)" >&2
+    return 1
+  fi
+}
+
+try_prebuilt_wheel() {
+  local os_name arch_name wheel_needle="" tmp_rel="" release_base="" match_line="" expected_sha="" rel_wheel="" wheel_out=""
+  os_name="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  arch_name="$(uname -m)"
+  if [[ "$os_name" == "darwin" && "$arch_name" == "arm64" ]]; then
+    wheel_needle="macosx_11_0_arm64.whl"
+  elif [[ "$os_name" == "darwin" && ( "$arch_name" == "x86_64" || "$arch_name" == "amd64" ) ]]; then
+    wheel_needle="macosx_10_15_x86_64.whl"
+  elif [[ "$os_name" == "linux" && ( "$arch_name" == "x86_64" || "$arch_name" == "amd64" ) ]]; then
+    wheel_needle="x86_64.whl"
+  elif [[ "$os_name" == "linux" && ( "$arch_name" == "aarch64" || "$arch_name" == "arm64" ) ]]; then
+    wheel_needle="aarch64.whl"
+  fi
+  if [[ -z "$wheel_needle" ]]; then
+    return 1
+  fi
+  tmp_rel="$(mktemp -d)"
+  release_base="https://github.com/${REPO_SLUG}/releases/download/v${RELEASE_VERSION}"
+  if curl -fsSL "${release_base}/CHECKSUMS.txt" -o "$tmp_rel/CHECKSUMS.txt" 2>/dev/null; then
+    match_line="$(awk -v needle="$wheel_needle" '$2 ~ needle "$" && $2 !~ /^binaries\// {print; exit}' "$tmp_rel/CHECKSUMS.txt")"
+    if [[ -n "$match_line" ]]; then
+      expected_sha="$(awk '{print $1}' <<<"$match_line")"
+      rel_wheel="$(awk '{print $2}' <<<"$match_line")"
+      wheel_out="$tmp_rel/$(basename "$rel_wheel")"
+      echo "==> Downloading verified release wheel $(basename "$rel_wheel")..."
+      if curl -fsSL "${release_base}/$(basename "$rel_wheel")" -o "$wheel_out"; then
+        verify_sha256 "$expected_sha" "$wheel_out"
+        uv tool install --force "$wheel_out"
+        rm -rf "$tmp_rel"
+        return 0
+      fi
+    fi
+  fi
+  rm -rf "$tmp_rel"
+  return 1
+}
+
 echo "==> BOB WhatsApp MCP Installer (macOS / Linux)"
 
 if ! command -v uv >/dev/null 2>&1; then
@@ -24,32 +83,30 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 uv tool update-shell >/dev/null 2>&1 || true
 
-if [[ -n "$ROOT_DIR" ]] && command -v go >/dev/null 2>&1; then
-  echo "==> Building pure-Go WhatsApp bridge (CGO_ENABLED=0)..."
-  (
-    cd "$ROOT_DIR/bridge"
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge" .
-  )
-  chmod +x "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge"
-  echo "==> Installing bob-whatsapp-mcp from local checkout..."
-  uv tool install --force --editable "$ROOT_DIR"
-elif [[ -n "${BOB_WHATSAPP_WHEEL_URL:-}" ]]; then
+if [[ -n "${BOB_WHATSAPP_WHEEL_URL:-}" ]]; then
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
   WHEEL_FILE="$TMP_DIR/bob_whatsapp_mcp.whl"
   echo "==> Downloading verified platform wheel..."
   curl -fsSL "$BOB_WHATSAPP_WHEEL_URL" -o "$WHEEL_FILE"
   if [[ -n "${BOB_WHATSAPP_WHEEL_SHA256:-}" ]]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      echo "$BOB_WHATSAPP_WHEEL_SHA256  $WHEEL_FILE" | sha256sum -c -
-    elif command -v shasum >/dev/null 2>&1; then
-      echo "$BOB_WHATSAPP_WHEEL_SHA256  $WHEEL_FILE" | shasum -a 256 -c -
-    else
-      echo "No SHA-256 verification utility found to check BOB_WHATSAPP_WHEEL_SHA256" >&2
-      exit 1
-    fi
+    verify_sha256 "$BOB_WHATSAPP_WHEEL_SHA256" "$WHEEL_FILE"
   fi
   uv tool install --force "$WHEEL_FILE"
+elif [[ -n "$ROOT_DIR" ]] && command -v go >/dev/null 2>&1; then
+  echo "==> Building pure-Go WhatsApp bridge (CGO_ENABLED=0)..."
+  (
+    cd "$ROOT_DIR/bridge"
+    GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge" .
+  )
+  chmod +x "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge"
+  echo "==> Installing bob-whatsapp-mcp from local checkout..."
+  uv tool install --force --editable "$ROOT_DIR"
+elif [[ -n "$ROOT_DIR" && -x "$ROOT_DIR/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge" ]]; then
+  echo "==> Installing bob-whatsapp-mcp from local checkout with prebuilt bridge..."
+  uv tool install --force --editable "$ROOT_DIR"
+elif try_prebuilt_wheel; then
+  echo "==> Installed verified release wheel."
 elif command -v git >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
@@ -57,55 +114,16 @@ elif command -v git >/dev/null 2>&1 && command -v go >/dev/null 2>&1; then
   git clone --depth 1 "$REPO_URL" "$TMP_DIR/repo"
   (
     cd "$TMP_DIR/repo/bridge"
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP_DIR/repo/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge" .
+    GOTOOLCHAIN="${GOTOOLCHAIN:-auto}" CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP_DIR/repo/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge" .
   )
   chmod +x "$TMP_DIR/repo/src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge"
   echo "==> Installing bob-whatsapp-mcp with bundled bridge binary..."
   uv tool install --force "$TMP_DIR/repo"
 else
-  echo "==> Resolving prebuilt release wheel (no Go toolchain required)..."
-  OS_NAME="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  ARCH_NAME="$(uname -m)"
-  WHEEL_NEEDLE=""
-  if [[ "$OS_NAME" == "darwin" && "$ARCH_NAME" == "arm64" ]]; then
-    WHEEL_NEEDLE="macosx_11_0_arm64.whl"
-  elif [[ "$OS_NAME" == "darwin" && ( "$ARCH_NAME" == "x86_64" || "$ARCH_NAME" == "amd64" ) ]]; then
-    WHEEL_NEEDLE="macosx_10_15_x86_64.whl"
-  elif [[ "$OS_NAME" == "linux" && ( "$ARCH_NAME" == "x86_64" || "$ARCH_NAME" == "amd64" ) ]]; then
-    WHEEL_NEEDLE="x86_64.whl"
-  elif [[ "$OS_NAME" == "linux" && ( "$ARCH_NAME" == "aarch64" || "$ARCH_NAME" == "arm64" ) ]]; then
-    WHEEL_NEEDLE="aarch64.whl"
-  fi
-  INSTALLED_PREBUILT=0
-  if [[ -n "$WHEEL_NEEDLE" ]]; then
-    TMP_REL="$(mktemp -d)"
-    trap 'rm -rf "$TMP_REL"' EXIT
-    RELEASE_BASE="https://github.com/${REPO_SLUG}/releases/download/v${RELEASE_VERSION}"
-    if curl -fsSL "${RELEASE_BASE}/CHECKSUMS.txt" -o "$TMP_REL/CHECKSUMS.txt" 2>/dev/null; then
-      MATCH_LINE="$(awk -v needle="$WHEEL_NEEDLE" '$2 ~ needle "$" && $2 !~ /^binaries\// {print; exit}' "$TMP_REL/CHECKSUMS.txt")"
-      if [[ -n "$MATCH_LINE" ]]; then
-        EXPECTED_SHA="$(awk '{print $1}' <<<"$MATCH_LINE")"
-        REL_WHEEL="$(awk '{print $2}' <<<"$MATCH_LINE")"
-        WHEEL_OUT="$TMP_REL/$(basename "$REL_WHEEL")"
-        echo "==> Downloading verified release wheel $(basename "$REL_WHEEL")..."
-        if curl -fsSL "${RELEASE_BASE}/$(basename "$REL_WHEEL")" -o "$WHEEL_OUT"; then
-          if command -v sha256sum >/dev/null 2>&1; then
-            echo "$EXPECTED_SHA  $WHEEL_OUT" | sha256sum -c -
-          elif command -v shasum >/dev/null 2>&1; then
-            echo "$EXPECTED_SHA  $WHEEL_OUT" | shasum -a 256 -c -
-          fi
-          uv tool install --force "$WHEEL_OUT"
-          INSTALLED_PREBUILT=1
-        fi
-      fi
-    fi
-  fi
-  if [[ "$INSTALLED_PREBUILT" -eq 0 ]]; then
-    echo "==> Falling back to PyPI wheel installation..."
-    if ! uv tool install --force bob-whatsapp-mcp; then
-      echo "Prebuilt GitHub Release/PyPI wheel unavailable; install Go 1.26+ and Git to build from $REPO_URL cleanly, or use Docker." >&2
-      exit 1
-    fi
+  echo "==> Falling back to PyPI wheel installation..."
+  if ! uv tool install --force bob-whatsapp-mcp; then
+    echo "Prebuilt GitHub Release/PyPI wheel unavailable; install Go 1.26+ and Git to build from $REPO_URL cleanly, or use Docker." >&2
+    exit 1
   fi
 fi
 

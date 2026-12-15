@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new tool, safety boundary, or platform improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem & Use Case
+      description: What workflow or capability gap does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design & Safety Impact
+      description: How does this preserve `CGO_ENABLED=0`, cross-OS parity, and fail-closed confirmation gates?
+    validations:
+      required: true

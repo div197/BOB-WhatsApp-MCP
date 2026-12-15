@@ -15,6 +15,48 @@ if ($ScriptPath -and (Test-Path $ScriptPath)) {
     }
 }
 
+function Get-WindowsWheelNeedle {
+    $Arch = ""
+    try {
+        $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
+    } catch {
+        $Arch = "$($env:PROCESSOR_ARCHITECTURE)".ToLowerInvariant()
+    }
+    if ($Arch -eq "arm64") { return "win_arm64.whl" }
+    return "win_amd64.whl"
+}
+
+function Try-PrebuiltWheel {
+    $WheelNeedle = Get-WindowsWheelNeedle
+    $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("bob-wa-rel-" + [System.Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $TempRoot | Out-Null
+    try {
+        $ReleaseBase = "https://github.com/$RepoSlug/releases/download/v$ReleaseVersion"
+        $ChecksumsFile = Join-Path $TempRoot "CHECKSUMS.txt"
+        Invoke-WebRequest -Uri "$ReleaseBase/CHECKSUMS.txt" -OutFile $ChecksumsFile -ErrorAction Stop
+        $MatchLine = Get-Content $ChecksumsFile | Where-Object { $_ -match "$WheelNeedle$" -and $_ -notmatch "^[0-9a-f]+\s+binaries/" } | Select-Object -First 1
+        if ($MatchLine) {
+            $Parts = $MatchLine -split "\s+", 2
+            $ExpectedSha = $Parts[0].Trim().ToLowerInvariant()
+            $WheelName = [System.IO.Path]::GetFileName($Parts[1].Trim())
+            $WheelOut = Join-Path $TempRoot $WheelName
+            Write-Host "==> Downloading verified release wheel $WheelName..."
+            Invoke-WebRequest -Uri "$ReleaseBase/$WheelName" -OutFile $WheelOut -ErrorAction Stop
+            $ActualSha = (Get-FileHash -Path $WheelOut -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($ActualSha -ne $ExpectedSha) {
+                throw "Release wheel SHA-256 mismatch: expected $ExpectedSha, got $ActualSha"
+            }
+            uv tool install --force $WheelOut
+            if ($LASTEXITCODE -eq 0) { return $true }
+        }
+    } catch {
+        Write-Host "Prebuilt GitHub Release wheel unavailable ($($_.Exception.Message))."
+    } finally {
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TempRoot
+    }
+    return $false
+}
+
 if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
     Write-Host "Installing uv (Astral Python package runner)..."
     Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
@@ -22,21 +64,7 @@ if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
 }
 try { uv tool update-shell 2>$null | Out-Null } catch {}
 
-if ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
-    Write-Host "==> Building pure-Go WhatsApp bridge (CGO_ENABLED=0)..."
-    $OutBin = Join-Path $RootDir "src\bob_whatsapp_mcp\bin\bob-whatsapp-bridge.exe"
-    Push-Location (Join-Path $RootDir "bridge")
-    try {
-        $env:CGO_ENABLED = "0"
-        go build -trimpath -ldflags="-s -w" -o $OutBin .
-        if ($LASTEXITCODE -ne 0) { throw "go build failed" }
-    } finally {
-        Pop-Location
-    }
-    Write-Host "==> Installing bob-whatsapp-mcp from local checkout..."
-    uv tool install --force --editable $RootDir
-    if ($LASTEXITCODE -ne 0) { throw "uv tool install failed" }
-} elseif ($env:BOB_WHATSAPP_WHEEL_URL) {
+if ($env:BOB_WHATSAPP_WHEEL_URL) {
     $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("bob-wa-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $TempRoot | Out-Null
     try {
@@ -54,6 +82,27 @@ if ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
     } finally {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TempRoot
     }
+} elseif ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
+    Write-Host "==> Building pure-Go WhatsApp bridge (CGO_ENABLED=0)..."
+    $OutBin = Join-Path $RootDir "src\bob_whatsapp_mcp\bin\bob-whatsapp-bridge.exe"
+    Push-Location (Join-Path $RootDir "bridge")
+    try {
+        $env:CGO_ENABLED = "0"
+        if (-not $env:GOTOOLCHAIN) { $env:GOTOOLCHAIN = "auto" }
+        go build -trimpath -ldflags="-s -w" -o $OutBin .
+        if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+    } finally {
+        Pop-Location
+    }
+    Write-Host "==> Installing bob-whatsapp-mcp from local checkout..."
+    uv tool install --force --editable $RootDir
+    if ($LASTEXITCODE -ne 0) { throw "uv tool install failed" }
+} elseif ($RootDir -and (Test-Path (Join-Path $RootDir "src\bob_whatsapp_mcp\bin\bob-whatsapp-bridge.exe"))) {
+    Write-Host "==> Installing bob-whatsapp-mcp from local checkout with prebuilt bridge..."
+    uv tool install --force --editable $RootDir
+    if ($LASTEXITCODE -ne 0) { throw "uv tool install failed" }
+} elseif (Try-PrebuiltWheel) {
+    Write-Host "==> Installed verified release wheel."
 } elseif ((Get-Command git -ErrorAction SilentlyContinue) -and (Get-Command go -ErrorAction SilentlyContinue)) {
     $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("bob-wa-" + [System.Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $TempRoot | Out-Null
@@ -66,6 +115,7 @@ if ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
         Push-Location (Join-Path $RepoDir "bridge")
         try {
             $env:CGO_ENABLED = "0"
+            if (-not $env:GOTOOLCHAIN) { $env:GOTOOLCHAIN = "auto" }
             go build -trimpath -ldflags="-s -w" -o $OutBin .
             if ($LASTEXITCODE -ne 0) { throw "go build failed" }
         } finally {
@@ -78,41 +128,10 @@ if ($RootDir -and (Get-Command go -ErrorAction SilentlyContinue)) {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TempRoot
     }
 } else {
-    Write-Host "==> Resolving prebuilt release wheel (no Go toolchain required)..."
-    $Arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
-    $WheelNeedle = if ($Arch -eq "arm64") { "win_arm64.whl" } else { "win_amd64.whl" }
-    $InstalledPrebuilt = $false
-    $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("bob-wa-rel-" + [System.Guid]::NewGuid().ToString("N"))
-    New-Item -ItemType Directory -Path $TempRoot | Out-Null
-    try {
-        $ReleaseBase = "https://github.com/$RepoSlug/releases/download/v$ReleaseVersion"
-        $ChecksumsFile = Join-Path $TempRoot "CHECKSUMS.txt"
-        Invoke-WebRequest -Uri "$ReleaseBase/CHECKSUMS.txt" -OutFile $ChecksumsFile -ErrorAction Stop
-        $MatchLine = Get-Content $ChecksumsFile | Where-Object { $_ -match "$WheelNeedle$" -and $_ -notmatch "\sbinaries/" } | Select-Object -First 1
-        if ($MatchLine) {
-            $Parts = $MatchLine -split "\s+", 2
-            $ExpectedSha = $Parts[0].Trim().ToLowerInvariant()
-            $WheelName = [System.IO.Path]::GetFileName($Parts[1].Trim())
-            $WheelOut = Join-Path $TempRoot $WheelName
-            Write-Host "==> Downloading verified release wheel $WheelName..."
-            Invoke-WebRequest -Uri "$ReleaseBase/$WheelName" -OutFile $WheelOut -ErrorAction Stop
-            $ActualSha = (Get-FileHash -Path $WheelOut -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($ActualSha -ne $ExpectedSha) {
-                throw "Release wheel SHA-256 mismatch: expected $ExpectedSha, got $ActualSha"
-            }
-            uv tool install --force $WheelOut
-            if ($LASTEXITCODE -eq 0) { $InstalledPrebuilt = $true }
-        }
-    } catch {
-        Write-Host "GitHub Release wheel not fetched ($($_.Exception.Message)); falling back to PyPI..."
-    } finally {
-        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TempRoot
-    }
-    if (-not $InstalledPrebuilt) {
-        uv tool install --force bob-whatsapp-mcp
-        if ($LASTEXITCODE -ne 0) {
-            throw "Prebuilt GitHub Release/PyPI wheel unavailable; install Go 1.26+ and Git to build from $RepoUrl cleanly, or use Docker."
-        }
+    Write-Host "==> Falling back to PyPI wheel installation..."
+    uv tool install --force bob-whatsapp-mcp
+    if ($LASTEXITCODE -ne 0) {
+        throw "Prebuilt GitHub Release/PyPI wheel unavailable; install Go 1.26+ and Git to build from $RepoUrl cleanly, or use Docker."
     }
 }
 

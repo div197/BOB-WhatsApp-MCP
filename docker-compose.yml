@@ -9,7 +9,7 @@ services:
     environment:
       BOB_WHATSAPP_HOME: /data
       BOB_WHATSAPP_TOOLSET: ${BOB_WHATSAPP_TOOLSET:-core}
-      BOB_WHATSAPP_HTTP_TOKEN: ${BOB_WHATSAPP_HTTP_TOKEN:-change-me-in-env}
+      BOB_WHATSAPP_HTTP_TOKEN: ${BOB_WHATSAPP_HTTP_TOKEN:?Set a strong 16+ char BOB_WHATSAPP_HTTP_TOKEN before starting HTTP server}
       BOB_WHATSAPP_PORT: "8080"
     ports:
       - "127.0.0.1:8765:8765"

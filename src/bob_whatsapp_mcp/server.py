@@ -2857,8 +2857,15 @@ def run_server(
     if transport == "streamable-http":
         is_loopback = host in {"127.0.0.1", "localhost", "::1"}
         effective_token = bearer_token.strip() or os.environ.get("BOB_WHATSAPP_HTTP_TOKEN", "").strip()
-        if not is_loopback and not effective_token:
-            raise ValueError("Binding Streamable HTTP beyond loopback requires --bearer-token or BOB_WHATSAPP_HTTP_TOKEN.")
+        weak_placeholders = {"change-me-in-env", "replace-with-strong-secret", "changeme", "secret", "password", "token"}
+        if not is_loopback and (
+            not effective_token
+            or effective_token.lower() in weak_placeholders
+            or len(effective_token) < 16
+        ):
+            raise ValueError(
+                "Binding Streamable HTTP beyond loopback requires a strong 16+ char --bearer-token or BOB_WHATSAPP_HTTP_TOKEN (placeholder tokens are rejected)."
+            )
         if effective_token:
             import uvicorn
 

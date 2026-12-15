@@ -6,6 +6,7 @@ class BobWhatsappMcp < Formula
   desc "Universal local-first governed WhatsApp MCP server and pure-Go linked-device bridge"
   homepage "https://github.com/div197/BOB-WhatsApp-MCP"
   url "https://github.com/div197/BOB-WhatsApp-MCP/archive/refs/tags/v0.1.0.tar.gz"
+  # sha256 "REPLACE_WITH_SHA256_OF_v0.1.0_TAG_TARBALL"
   license "MIT"
 
   depends_on "go" => :build

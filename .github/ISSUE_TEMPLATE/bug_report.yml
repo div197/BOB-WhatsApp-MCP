@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a reproducible bug without posting private chats, numbers, or keys.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Never paste personal phone numbers, JIDs, auth tokens, `whatsapp.db`/`messages.db` extracts, or real chat transcripts into public issues.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows (x64)
+        - Windows (ARM64)
+        - Linux (x64)
+        - Linux (ARM64)
+        - Docker / Container
+    validations:
+      required: true
+  - type: input
+    id: client
+    attributes:
+      label: AI Client & Toolset
+      placeholder: "e.g. Codex CLI, Antigravity, Claude Desktop (`core`)"
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Synthetic Steps to Reproduce
+      description: Output of `bob-whatsapp doctor` (with any personal identifiers redacted) + minimal synthetic steps.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual Behavior
+    validations:
+      required: true
