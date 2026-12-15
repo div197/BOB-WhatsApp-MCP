@@ -344,6 +344,9 @@ func NewMessageStoreAt(storeDir string) (*MessageStore, error) {
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		);
 
+		CREATE INDEX IF NOT EXISTS idx_bridge_operations_status_updated
+			ON bridge_operations(status, updated_at);
+
 		CREATE TABLE IF NOT EXISTS bridge_events (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			event_type TEXT NOT NULL,
@@ -883,10 +886,25 @@ func (store *MessageStore) Close() error {
 	return nil
 }
 
+func pruneTerminalBridgeOperations(db *sql.DB, retention time.Duration) {
+	if db == nil || retention <= 0 {
+		return
+	}
+	cutoff := time.Now().UTC().Add(-retention)
+	// Never prune 'pending' blockers; only retire aged terminal 'sent'/'failed' entries.
+	_, _ = db.Exec(
+		`DELETE FROM bridge_operations
+		 WHERE status IN ('sent', 'failed')
+		   AND `+sqlTimestampJulianExpr("updated_at")+` < julianday(?)`,
+		cutoff,
+	)
+}
+
 func checkpointAndOptimizeStore(db *sql.DB) {
 	if db == nil {
 		return
 	}
+	pruneTerminalBridgeOperations(db, 180*24*time.Hour)
 	_, _ = db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
 	_, _ = db.Exec(`PRAGMA optimize`)
 }

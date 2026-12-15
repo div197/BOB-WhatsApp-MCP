@@ -1183,68 +1183,68 @@ def search_contacts(query: str) -> List[Contact]:
     if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
         return [_contact_from_dict(item) for item in bridge_data.get("contacts", [])]
     try:
-        conn = _connect_db()
-        cursor = conn.cursor()
-        
-        # Split query into characters to support partial matching
-        search_pattern = '%' +query + '%'
-        has_identities = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_identities'"
-        ).fetchone() is not None
-        if has_identities:
-            cursor.execute("""
-                SELECT jid, MAX(name) AS name FROM (
-                    SELECT jid, COALESCE(name, '') AS name FROM chats
-                    WHERE (LOWER(COALESCE(name, '')) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
-                      AND jid NOT LIKE '%@g.us'
-                      AND jid <> 'status@broadcast'
-                      AND jid NOT LIKE '%@newsletter'
-                    UNION ALL
-                    SELECT ci.canonical_jid AS jid,
-                           COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), '') AS name
-                    FROM contact_identities ci
-                    LEFT JOIN chats c ON c.jid = ci.canonical_jid
-                    WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) OR LOWER(ci.canonical_jid) LIKE LOWER(?) OR LOWER(ci.display_label) LIKE LOWER(?))
-                      AND ci.canonical_jid NOT LIKE '%@g.us'
-                      AND ci.canonical_jid <> 'status@broadcast'
-                      AND ci.canonical_jid NOT LIKE '%@newsletter'
-                )
-                GROUP BY jid
-                ORDER BY CASE WHEN name <> '' THEN 0 ELSE 1 END, LOWER(name), jid
-                LIMIT 50
-            """, (search_pattern, search_pattern, search_pattern, search_pattern, search_pattern))
-        else:
-            cursor.execute("""
-                SELECT DISTINCT 
-                    jid,
-                    name
-                FROM chats
-                WHERE 
-                    (LOWER(name) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
-                    AND jid NOT LIKE '%@g.us'
-                ORDER BY name, jid
-                LIMIT 50
-            """, (search_pattern, search_pattern))
-        
-        contacts = cursor.fetchall()
-        
-        result = []
-        for contact_data in contacts:
-            contact = Contact(
+        with closing(_connect_db()) as conn:
+            cursor = conn.cursor()
+
+            escaped = f"%{_escape_sql_like(query)}%"
+            bare_digits = _normalize_direct_lookup_bare(query)
+            bare_pattern = (
+                f"%{_escape_sql_like(bare_digits)}%"
+                if bare_digits and bare_digits != query.lower()
+                else escaped
+            )
+            has_identities = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='contact_identities'"
+            ).fetchone() is not None
+            if has_identities:
+                cursor.execute("""
+                    SELECT jid, MAX(name) AS name FROM (
+                        SELECT jid, COALESCE(name, '') AS name FROM chats
+                        WHERE (LOWER(COALESCE(name, '')) LIKE LOWER(?) ESCAPE '\\' OR LOWER(jid) LIKE LOWER(?) ESCAPE '\\' OR LOWER(jid) LIKE LOWER(?) ESCAPE '\\')
+                          AND jid NOT LIKE '%@g.us'
+                          AND jid <> 'status@broadcast'
+                          AND jid NOT LIKE '%@newsletter'
+                        UNION ALL
+                        SELECT ci.canonical_jid AS jid,
+                               COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), '') AS name
+                        FROM contact_identities ci
+                        LEFT JOIN chats c ON c.jid = ci.canonical_jid
+                        WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) ESCAPE '\\' OR LOWER(ci.canonical_jid) LIKE LOWER(?) ESCAPE '\\' OR LOWER(ci.display_label) LIKE LOWER(?) ESCAPE '\\' OR LOWER(ci.alias_jid) LIKE LOWER(?) ESCAPE '\\' OR LOWER(ci.canonical_jid) LIKE LOWER(?) ESCAPE '\\')
+                          AND ci.canonical_jid NOT LIKE '%@g.us'
+                          AND ci.canonical_jid <> 'status@broadcast'
+                          AND ci.canonical_jid NOT LIKE '%@newsletter'
+                    )
+                    GROUP BY jid
+                    ORDER BY CASE WHEN name <> '' THEN 0 ELSE 1 END, LOWER(name), jid
+                    LIMIT 50
+                """, (escaped, escaped, bare_pattern, escaped, escaped, escaped, bare_pattern, bare_pattern))
+            else:
+                cursor.execute("""
+                    SELECT DISTINCT 
+                        jid,
+                        name
+                    FROM chats
+                    WHERE 
+                        (LOWER(name) LIKE LOWER(?) ESCAPE '\\' OR LOWER(jid) LIKE LOWER(?) ESCAPE '\\' OR LOWER(jid) LIKE LOWER(?) ESCAPE '\\')
+                        AND jid NOT LIKE '%@g.us'
+                    ORDER BY name, jid
+                    LIMIT 50
+                """, (escaped, escaped, bare_pattern))
+
+            contacts = cursor.fetchall()
+
+        return [
+            Contact(
                 phone_number=contact_data[0].split('@')[0],
                 name=contact_data[1],
-                jid=contact_data[0]
+                jid=contact_data[0],
             )
-            result.append(contact)
-            
-        return result
-        
+            for contact_data in contacts
+        ]
+
     except sqlite3.Error as e:
         _diagnostic(f"Database error: {e}")
         return []
-    finally:
-        if 'conn' in locals():
-            conn.close()
 
 
 def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> List[Chat]:

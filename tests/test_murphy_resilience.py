@@ -609,6 +609,22 @@ def test_resilience_regressions_backup_whisper_completion_and_timestamps() -> No
             )
             assert comp.values == []
 
+        # 6. search_contacts handles formatted international phones and literal LIKE wildcards safely
+        db_file = root / "contacts.db"
+        with paths.connect_sqlite(db_file) as conn:
+            conn.execute("CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT)")
+            conn.execute("CREATE TABLE contact_identities (canonical_jid TEXT, alias_jid TEXT, identity_kind TEXT, display_label TEXT, updated_at TEXT)")
+            conn.execute("INSERT INTO chats VALUES ('919876543210@s.whatsapp.net', 'Aarav', '2026-12-15 08:00:00')")
+            conn.execute("INSERT INTO chats VALUES ('15550001111@s.whatsapp.net', 'alice_dev 100%', '2026-12-15 08:00:00')")
+            conn.execute("INSERT INTO chats VALUES ('15550002222@s.whatsapp.net', 'aliceXdev', '2026-12-15 08:00:00')")
+        with patch.object(whatsapp, "MESSAGES_DB_PATH", str(db_file)), patch.object(
+            whatsapp, "WHATSAPP_READ_VIA_BRIDGE", False
+        ), patch.object(whatsapp, "WHATSAPP_BRIDGE_UDS", ""):
+            by_phone = whatsapp.search_contacts("+91 98765-43210")
+            assert [c.jid for c in by_phone] == ["919876543210@s.whatsapp.net"], by_phone
+            by_underscore = whatsapp.search_contacts("alice_dev")
+            assert [c.jid for c in by_underscore] == ["15550001111@s.whatsapp.net"], by_underscore
+
 
 def main() -> int:
     test_corrupt_profile_fails_closed()

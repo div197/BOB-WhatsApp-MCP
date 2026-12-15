@@ -557,8 +557,9 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		var whereParts []string
 		var params []interface{}
 		if query != "" {
-			whereParts = append(whereParts, "(LOWER(chats.name) LIKE LOWER(?) OR chats.jid LIKE ?)")
-			params = append(params, "%"+query+"%", "%"+query+"%")
+			escaped := "%" + sqlLikeEscaper.Replace(query) + "%"
+			whereParts = append(whereParts, `(LOWER(chats.name) LIKE LOWER(?) ESCAPE '\' OR chats.jid LIKE ? ESCAPE '\')`)
+			params = append(params, escaped, escaped)
 		}
 		whereSQL := ""
 		if len(whereParts) > 0 {
@@ -686,11 +687,16 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			return
 		}
 		query := strings.TrimSpace(r.URL.Query().Get("query"))
-		pattern := "%" + query + "%"
+		escaped := "%" + sqlLikeEscaper.Replace(query) + "%"
+		bareDigits := normalizeDirectLookupBare(query)
+		barePattern := escaped
+		if bareDigits != "" && bareDigits != strings.ToLower(query) {
+			barePattern = "%" + sqlLikeEscaper.Replace(bareDigits) + "%"
+		}
 		rows, err := messageStore.db.Query(
 			`SELECT jid, MAX(name) AS name FROM (
 				SELECT jid, COALESCE(name, '') AS name FROM chats
-				WHERE (LOWER(COALESCE(name, '')) LIKE LOWER(?) OR LOWER(jid) LIKE LOWER(?))
+				WHERE (LOWER(COALESCE(name, '')) LIKE LOWER(?) ESCAPE '\' OR LOWER(jid) LIKE LOWER(?) ESCAPE '\' OR LOWER(jid) LIKE LOWER(?) ESCAPE '\')
 				  AND jid NOT LIKE '%@g.us'
 				  AND jid <> 'status@broadcast'
 				  AND jid NOT LIKE '%@newsletter'
@@ -699,7 +705,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 				       COALESCE(NULLIF(c.name, ''), NULLIF(ci.display_label, ''), '') AS name
 				FROM contact_identities ci
 				LEFT JOIN chats c ON c.jid = ci.canonical_jid
-				WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) OR LOWER(ci.canonical_jid) LIKE LOWER(?) OR LOWER(ci.display_label) LIKE LOWER(?))
+				WHERE (LOWER(ci.alias_jid) LIKE LOWER(?) ESCAPE '\' OR LOWER(ci.canonical_jid) LIKE LOWER(?) ESCAPE '\' OR LOWER(ci.display_label) LIKE LOWER(?) ESCAPE '\' OR LOWER(ci.alias_jid) LIKE LOWER(?) ESCAPE '\' OR LOWER(ci.canonical_jid) LIKE LOWER(?) ESCAPE '\')
 				  AND ci.canonical_jid NOT LIKE '%@g.us'
 				  AND ci.canonical_jid <> 'status@broadcast'
 				  AND ci.canonical_jid NOT LIKE '%@newsletter'
@@ -707,7 +713,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 			GROUP BY jid
 			ORDER BY CASE WHEN name <> '' THEN 0 ELSE 1 END, LOWER(name), jid
 			LIMIT 50`,
-			pattern, pattern, pattern, pattern, pattern,
+			escaped, escaped, barePattern, escaped, escaped, escaped, barePattern, barePattern,
 		)
 		if err != nil {
 			writeReadJSON(w, http.StatusInternalServerError, map[string]interface{}{"success": false, "message": err.Error()})

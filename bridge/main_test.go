@@ -1501,7 +1501,25 @@ func TestRequestIQContextAndBridgeEventRetention(t *testing.T) {
 		t.Fatalf("expected bridge_events pruned to 10000 rows, got %d", count)
 	}
 
+	oldTime := time.Now().UTC().Add(-200 * 24 * time.Hour)
+	_, err = store.db.Exec(
+		`INSERT INTO bridge_operations(idempotency_key, operation, status, updated_at) VALUES
+		 ('old-sent', 'send', 'sent', ?),
+		 ('old-pending', 'send', 'pending', ?)`,
+		oldTime, oldTime,
+	)
+	if err != nil {
+		t.Fatalf("seed bridge_operations failed: %v", err)
+	}
+
 	checkpointAndOptimizeStore(store.db)
+	var oldSentCount, oldPendingCount int
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM bridge_operations WHERE idempotency_key = 'old-sent'`).Scan(&oldSentCount)
+	_ = store.db.QueryRow(`SELECT COUNT(*) FROM bridge_operations WHERE idempotency_key = 'old-pending'`).Scan(&oldPendingCount)
+	if oldSentCount != 0 || oldPendingCount != 1 {
+		t.Fatalf("expected aged terminal op pruned and pending preserved, got sent=%d pending=%d", oldSentCount, oldPendingCount)
+	}
+
 	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
