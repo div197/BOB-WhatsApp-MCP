@@ -7,14 +7,19 @@ description: Operate BOB WhatsApp MCP as a universal, local-first governed Whats
 
 ## Ground the runtime
 
-1. Discover the live `bob-whatsapp-mcp` tool schemas (`--toolset` may be `core`, `social`, `orchestrator`, or `full`).
-2. Call `get_runtime_health` before current-data or live-action work.
+1. Discover the live `bob-whatsapp-mcp` tool schemas (`--toolset` may be `core`, `progressive`, `social`, `orchestrator`, or `full`). On `progressive`, call `discover_whatsapp_tools` and `invoke_governed_tool` to reach the full 127-tool catalog while keeping all `confirm=true` gates intact.
+2. Call `get_runtime_health` before current-data or live-action work, and inspect `onboarding.action_required`:
+   - `"ready"`: Proceed normally.
+   - `"bridge_connecting"` (`logged_out: false`): Transient reconnect in progress — wait briefly and re-check `get_runtime_health` without suggesting `--relink` or unlinking.
+   - `"relink_required"` (`logged_out: true`): Tell the user to stop any active bridge/service and run `bob-whatsapp pair --relink`.
 3. Require database availability for history and a connected, logged-in bridge for live operations.
 4. Obey capability flags, `confirm=true`, approved single-use drafts, recipient controls, quiet hours, rate caps, and audit controls.
 
 ## Compile intent before calls
 
-Resolve exact chat/JID/message identities via read-only tools first; never act on a display name alone. For contextual replies, use progressive retrieval: read 12–30 recent messages, run targeted FTS/message searches, expand context around matches, and re-read newest messages before drafting.
+Resolve exact chat/JID/message identities (`resolve_contact_identity` across phone, `@lid`, `@username`, and BSUID aliases; `get_pending_replies` for inbox triage) via read-only tools first; never act on a display name alone. For contextual replies, use progressive retrieval: read 12–30 recent messages, run targeted FTS/message searches, expand context around matches, and re-read newest messages before drafting.
+
+For attachments and voice notes, call `download_media` and then inspect with `read_downloaded_media` (extracts text safely from `.pdf`, `.docx`, `.xlsx`, `.pptx`, `.html`, `.ics`, images, and offline audio transcripts, or pass `include_audio_base64=true` when no local whisper binary is configured). If `download_media` returns `media_expired_or_unavailable` (404/410), request a re-upload via `request_media_retry` before retrying `download_media`.
 
 ## Govern mutations
 
