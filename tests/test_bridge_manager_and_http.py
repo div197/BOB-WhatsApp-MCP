@@ -48,6 +48,17 @@ class _FakeStatusHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif self.path == "/api/bridge-identity":
+            if self.headers.get("X-BOB-Bridge-Token") != "synthetic-id-token":
+                self.send_response(401)
+                self.end_headers()
+                return
+            body = json.dumps({"success": True, "bridge": "bob-whatsapp-mcp", "store_id": "deadbeef"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
         else:
             self.send_response(404)
             self.end_headers()
@@ -155,6 +166,12 @@ def main() -> None:
             assert managed.port == port
             assert managed.store_dir == str(state_dir / "bridge" / "store")
             assert probe_bridge_status(managed.api_base_url)["logged_in"] is True
+            # probe_bridge_identity must bypass ambient HTTP_PROXY/HTTPS_PROXY on loopback hosts
+            (state_dir / "bridge.token").write_text("synthetic-id-token\n", encoding="utf-8")
+            with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:9", "HTTPS_PROXY": "http://127.0.0.1:9"}):
+                identity = bridge_manager.probe_bridge_identity(managed.api_base_url, state_dir)
+                assert identity is not None and identity["store_id"] == "deadbeef"
+            (state_dir / "bridge.token").unlink()
 
             # Keychain/DPAPI-sealed token parity when plaintext bridge.token was purged
             sealed_state = Path(directory) / "sealed-state"

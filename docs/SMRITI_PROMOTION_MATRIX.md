@@ -2,6 +2,8 @@
 
 Checked at: 2026-08-16 Asia/Kolkata
 
+> **0.1.0 Release Note:** The registry/gateway substrate below promoted cleanly into `0.1.0`, joined by the shipped zero-dependency local BM25 + character-trigram engine (`src/bob_whatsapp_mcp/smriti_engine.py`, `index_chat_memory` / `search_chat_memory`, `bob-whatsapp smriti`) while keeping model-specific downloads out of core dependencies.
+
 Private research beneath the operator runtime remains evidence, not distributable source. This matrix records what each research class taught the stable product and prevents future work from either losing proven mechanisms or copying private/machine-specific artifacts blindly.
 
 | Private research class | Proven value | Stable disposition | Remaining gate |

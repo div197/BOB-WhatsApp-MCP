@@ -69,7 +69,7 @@ func bridgeUsageText() string {
 	return `BOB WhatsApp Bridge (` + bridgeVersion + `) — Pure-Go WhatsApp Web multidevice daemon
 
 Usage:
-  whatsapp-bridge [flags] [phone_number]
+  bob-whatsapp-bridge [flags] [phone_number]
 
 Flags:
   --store-dir <dir>       Session & messages SQLite store directory (env: BOB_WHATSAPP_STORE_DIR)

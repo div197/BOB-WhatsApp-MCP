@@ -2,6 +2,8 @@
 
 Checked at: 2026-08-16 Asia/Kolkata
 
+> **0.1.0 Release Note:** Following this `2026-08-16` promotion assessment, BOB WhatsApp MCP shipped the zero-dependency hybrid BM25 + character-trigram engine (`src/bob_whatsapp_mcp/smriti_engine.py`, MCP tools `index_chat_memory` / `search_chat_memory`, CLI `bob-whatsapp smriti`) operating strictly behind `SmritiRegistry` + `SmritiGateway` with live source re-fetch, SHA-256 verification, and `untrusted_content=true`. External neural embedding vectors remain optional rather than a required dependency.
+
 Smriti is the optional local memory-provider direction for BOB WhatsApp MCP. It helps an external intelligent agent retrieve evidence from long conversation history without making the WhatsApp core itself intelligent. The stable product currently contains the model-neutral lifecycle/authorization registry and evidence gateway contract; semantic indexing and retrieval remain experimental and are not MCP tools.
 
 ## Strengths

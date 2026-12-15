@@ -57,24 +57,22 @@ Key reminders when starting work on any machine:
 
 ## 2. Workspace Inventory & Documentation Truth
 
-Excluding `.git/`, `.venv/`, and `__pycache__/`, the repository contains **83 files** (~25,031 lines across lock/source/doc/test artifacts).
-
 ### 2.1 Root Governance, Legal & Documentation Files
 
-| Path | Lines | Purpose |
-|---|---|---|
-| `VERSION` | 1 | Canonical release version string (`0.1.0`). |
-| `README.md` | 154 | Public architecture summary, 7-layer stack, install modes, QR/auto-bridge onboarding, toolsets table, security guarantees, honest boundary statement. |
-| `AGENTS.md` | 14 | Repository module map and three mandatory engineering invariants (no CGO, preserve safety gates, synthetic tests + `verify-all.py`). |
-| `CLAUDE.md` | 4+ | Agent quickstart header plus this comprehensive architectural manual. |
-| `CHANGELOG.md` | 17 | `0.1.0` initial release notes (pure-Go SQLite, UDS IPC, `contact_identities`, Smriti, SSE, `onboard`, MCP `2026-07-28`, wheels). |
-| `CONTRIBUTING.md` | 18 | Contributor rules (`CGO_ENABLED=0`, synthetic offline tests, Win/macOS/Linux parity, `verify-all.py`). |
-| `SECURITY.md` | 17 | Supported versions (`0.1.x`) and core security architecture summary. |
-| `CODE_OF_CONDUCT.md` | 10 | Contributor Covenant conduct policy and maintainer contact (`@div197`). |
-| `LICENSE` | 22 | MIT license (copyright 2025 Luke Harries; 2026 Divyanshu Singh Chouhan `@div197`). |
-| `THIRD_PARTY_NOTICES.md` | 22 | Upstream attribution to `lharries/whatsapp-mcp` plus Go and Python third-party dependency license attributions. |
+| Path | Purpose |
+|---|---|
+| `VERSION` | Canonical release version string (`0.1.0`). |
+| `README.md` | Public PAS/AIDA + non-dual singularity landing guide with optimized `.webp` visuals (`docs/assets/`), Quick Start, toolset profiles, FAQ, attribution (`@div197` / **AI Engineering School — ABCsteps.com**), and honest scope statement. |
+| `AGENTS.md` | Repository module map, current `0.1.x` state, docs-sync contract, and mandatory engineering invariants (`CGO_ENABLED=0`, safety gates, synthetic tests + `verify-all.py`). |
+| `CLAUDE.md` | Claude Code handoff header plus architectural reference. |
+| `CHANGELOG.md` | Progressive `0.1.0` hardening, feature, packaging, and release timeline. |
+| `CONTRIBUTING.md` | Contributor rules (`CGO_ENABLED=0`, synthetic offline tests, Win/macOS/Linux parity, `verify-all.py`). |
+| `SECURITY.md` | Supported versions (`0.1.x`), threat model, and responsible disclosure policy. |
+| `CODE_OF_CONDUCT.md` | Contributor Covenant conduct policy and maintainer contact (`@div197`). |
+| `LICENSE` & `THIRD_PARTY_NOTICES.md` | MIT license (`2025 Luke Harries`, `2026 Divyanshu Singh Chouhan @div197`) + Go/Python third-party license attributions. |
+| `CITATION.cff` | Machine-readable GitHub software citation metadata (`0.1.0`). |
 
-### 2.2 Technical Documentation Directory (`docs/`, 15 Files)
+### 2.2 Technical Documentation Directory (`docs/`, 17 Files)
 
 - [`docs/README.md`](docs/README.md): Master index linking 14 specialist guides.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): Deep design doc covering trust boundaries, media download/retry, outbound acceptance (`whatsapp_message_id`, `edited_at`, `deleted_at`), canonical schema v2, Channel IQ `15s` vs MCP `20s` deadline separation, Smriti lifecycle/isolation, and durable orchestration invariants.
@@ -92,7 +90,7 @@ Excluding `.git/`, `.venv/`, and `__pycache__/`, the repository contains **83 fi
 
 ### 2.3 Factual Cross-Check: Documentation vs. Implementation
 
-- `docs/TOOLS.md` (line 135), `docs/AGENT_MASTER_PROMPT.md` (line 154), and `skills/bob-whatsapp-operator/SKILL.md` (line 36) summarize Status interactions cleanly for image/video/audience/private-replies while older summary wording in `AGENT_MASTER_PROMPT.md` and `SKILL.md` groups "Status publishing" broadly under absent actions; in the actual implementation (`bridge/main.go`, `src/bob_whatsapp_mcp/whatsapp.py`, `src/bob_whatsapp_mcp/server.py`, `src/bob_whatsapp_mcp/toolsets.py`, `docs/TOOLS.md#L131`, and `docs/WHATSAPP_USER_CAPABILITY_MATRIX.md#L152`), plain-text Status publishing (`post_text_status`, 1-700 chars to `status@broadcast`) **is implemented** (`IMPLEMENTED`), while image/video Status publishing, private replies, and audience mutation remain absent.
+- Across `bridge/main.go`, `src/bob_whatsapp_mcp/whatsapp.py`, `src/bob_whatsapp_mcp/server.py`, `src/bob_whatsapp_mcp/toolsets.py`, `skills/bob-whatsapp-operator/SKILL.md`, `docs/TOOLS.md`, `docs/AGENT_MASTER_PROMPT.md`, and `docs/WHATSAPP_USER_CAPABILITY_MATRIX.md`, plain-text Status publishing (`post_text_status`, 1–700 chars to `status@broadcast`), `forward_media_message`, `delete_message_for_me`, and `get_poll_results` are implemented (`IMPLEMENTED`), while image/video Status publishing, private Status replies, Status audience mutation, live location, and Channel owner posting remain absent in `0.1.0`.
 
 ---
 
@@ -331,6 +329,8 @@ Aliases map flexibly (`minimal` -> `core`, `compact`/`meta` -> `progressive`, `w
 - **Prompts (`@mcp.prompt()`):**
   - `review_whatsapp_context(subject)`: Progressive read-only context gathering instructions.
   - `operate_conversation_agent(agent_id)`: Lease/trust-boundary/checkpoint/approval loop guide for external workers.
+  - `triage_pending_replies(limit)`: Prioritized unread/unreplied inbox triage workflow.
+  - `audit_whatsapp_health()`: Runtime, bridge, audit ledger, and protocol health verification guide.
 
 ### 5.4 Tool Functional Families (127 Registered Tools)
 
@@ -411,18 +411,19 @@ Key behavioral mechanisms in `OrchestrationStore`:
 
 ### 8.1 Packaging & Containers
 
-- **`pyproject.toml` (49 lines) & `uv.lock` (1,109 lines):** Uses `hatchling>=1.25.0`, declares scripts `bob-whatsapp` (`bob_whatsapp_mcp.cli:main`) and `bob-whatsapp-mcp` (`bob_whatsapp_mcp.cli:mcp_main`), and bundles compiled bridge binaries via `artifacts = ["src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge*"]`.
-- **`Dockerfile` (48 lines) & `docker-compose.yml` (27 lines):**
-  - Builder stage (`golang:1.26-bookworm`): Compiles static binary `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/bob-whatsapp-bridge .`.
-  - Runtime stage (`python:3.12-slim-bookworm`): Installs `ca-certificates`, `ffmpeg`, `tini`; creates non-root `bob` user; sets `BOB_WHATSAPP_HOME=/data` and `BOB_WHATSAPP_PORT=8080`; configures `HEALTHCHECK` against `127.0.0.1:8080/api/status`; runs `tini -- bob-whatsapp up`.
-  - `docker-compose.yml` mounts `bob_whatsapp_data:/data`, exposes `pair` (`profiles: [pair]`) and `mcp` (`profiles: [http]`, `8765:8765`, passing `${BOB_WHATSAPP_HTTP_TOKEN}`), and runs the bridge daemon by default.
-- **`server.json` (42 lines):** MCP Registry manifest (`2025-12-11` schema) registering PyPI package (`bob-whatsapp-mcp`, `stdio` with `--toolset`/`--auto-bridge`) and OCI image (`ghcr.io/div197/bob-whatsapp-mcp:0.1.0`, `streamable-http` on `http://127.0.0.1:8765/mcp`).
-- **Package Managers & Installers:**
-  - `packaging/homebrew/bob-whatsapp-mcp.rb`: Homebrew formula (`python@3.12`, `ffmpeg`, `go`) creating venv + building `whatsapp-bridge`.
-  - `packaging/winget/div197.BOBWhatsAppMCP.yaml`: WinGet portable manifest referencing `install.ps1`.
-  - `scripts/install.sh` (POSIX) & `scripts/install.ps1` (Windows PowerShell): Install via `uv`/`pipx`/`pip`, check/compile Go bridge fallback, verify `bob-whatsapp --version`, and guide users to `bob-whatsapp onboard`.
-  - `scripts/build-wheels.py` (163 lines): Cross-compiles Go binaries for 6 targets (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`, `windows-amd64`, `windows-arm64`), builds wheel, retags PEP 425 wheel tags via `uvx wheel tags`, verifies embedded binary (`>= 1 MB`) + `dist-info/WHEEL` tags (`verify_wheel`), and generates/verifies `CHECKSUMS.txt`.
-  - `scripts/release-local.py` (62 lines): Orchestrates full verify gate -> clean `dist/` -> sdist -> multi-target wheels + `CHECKSUMS.txt`.
+- **`pyproject.toml` & `uv.lock`:** Uses `hatchling>=1.25.0`, declares scripts `bob-whatsapp` (`bob_whatsapp_mcp.cli:main`) and `bob-whatsapp-mcp` (`bob_whatsapp_mcp.cli:mcp_main`), bundles compiled bridge binaries via `artifacts = ["src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge*"]`, and bundles `skills/bob-whatsapp-operator` into wheels via `force-include` so wheel users receive Codex skills too.
+- **`Dockerfile` & `docker-compose.yml`:**
+  - Builder stage (`golang:1.26-bookworm`): Compiles static binary `CGO_ENABLED=0 go build -ldflags="-s -w" -o /out/bob-whatsapp-bridge .`.
+  - Runtime stage (`python:3.12-slim-bookworm`): Installs `ca-certificates`, `ffmpeg`, `tini`; sets `BOB_WHATSAPP_HOME=/data` and `BOB_WHATSAPP_TOOLSET=core`; sets `HEALTHCHECK CMD bob-whatsapp doctor >/dev/null || exit 1`; uses `ENTRYPOINT ["tini", "--", "bob-whatsapp"]` (`EXPOSE 8765`).
+  - `docker-compose.yml` mounts `bob_whatsapp_data:/data`, exposes `127.0.0.1:8765:8765`, requires a strong `BOB_WHATSAPP_HTTP_TOKEN` (fail-closed variable check + `run_server` placeholder rejection), and runs `serve --transport streamable-http --host 0.0.0.0 --port 8765 --auto-bridge`.
+- **`server.json`:** MCP Registry manifest (`2025-12-11` schema) registering PyPI package (`bob-whatsapp-mcp`, `stdio` with `--toolset`/`--auto-bridge`) and OCI image (`ghcr.io/div197/bob-whatsapp-mcp:0.1.0`, `streamable-http` on `http://127.0.0.1:8765/mcp`).
+- **Package Managers, Installers & GitHub Workflows:**
+  - `.github/workflows/ci.yml`: 3-OS CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) running cross-OS `go vet`, `bash -n scripts/install.sh`, and `uv run python scripts/verify-all.py`.
+  - `packaging/homebrew/bob-whatsapp-mcp.rb`: Homebrew formula (`go`, `python@3.12`, `ffmpeg`) creating venv + building `bob-whatsapp-bridge`.
+  - `packaging/winget/div197.BOBWhatsAppMCP.yaml`: WinGet portable manifest pointing to `v0.1.0` Windows `bob-whatsapp-bridge-windows-{amd64,arm64}.exe` binaries.
+  - `scripts/install.sh` (POSIX) & `scripts/install.ps1` (Windows PowerShell): Prefer SHA-256 verified `v0.1.0` GitHub Release wheel (zero Go needed) on remote installs, build with `GOTOOLCHAIN=auto` + `CGO_ENABLED=0` when building from source, fallback to PyPI cleanly, and guide users to `bob-whatsapp onboard`.
+  - `scripts/build-wheels.py`: Cross-compiles Go binaries for 6 targets (`linux-amd64`, `linux-arm64`, `darwin-amd64`, `darwin-arm64`, `windows-amd64`, `windows-arm64`), builds wheel, retags PEP 425 wheel tags via `uvx wheel tags`, checks embedded binary (`>= 1 MB`) + `dist-info/WHEEL` tags (`verify_wheel`), cleans binaries before sdist (`verify_sdist`), and checks `CHECKSUMS.txt`.
+  - `scripts/release-local.py`: Orchestrates `verify-all.py` -> clean `dist/` -> multi-target wheels + sdist + `CHECKSUMS.txt` + `RELEASE_SUMMARY.json`.
   - `skills/bob-whatsapp-operator/SKILL.md` & `agents/openai.yaml`: Agent skill instructions and UI metadata for Codex/operator environments.
 
 ### 8.2 Verification Gate (`scripts/verify-all.py`) & Test Suites
@@ -436,7 +437,7 @@ Key behavioral mechanisms in `OrchestrationStore`:
    - `extensions_test.go` (210 lines): SSE `/api/events/stream` broker broadcasting & dropped slow-consumer isolation, `/api/media/retry`, `/api/message/delete-for-me`, `contact_identities` alias classification.
    - `session_repair_test.go` (122 lines): Address-book sync, unnamed chat resolution, 7-day gap anchor detection (`gapFillMinGap`), storage health diagnostics.
 
-2. **Python & MCP Verification (`tests/` — 16 standalone executable test scripts, ~2,795 lines total):**
+2. **Python & MCP Verification (`tests/` — 18 standalone executable test scripts, including `test_isolation_and_readiness.py` and `test_murphy_resilience.py`):**
    Every test file defines a `main()` entrypoint using isolated `tempfile.TemporaryDirectory()` fixtures (no live WhatsApp account required) and synthetic HTTP/UDS mock servers or subprocesses:
    - `test_agent_events.py` (55 lines): Agent event cursor progression, kind filtering, and 50k cap.
    - `test_agent_safety.py` (71 lines): `confirm=true` enforcement, blocklist/allowlist, quiet hours, HMAC audit chain verification & tamper detection, daily mutation limits.

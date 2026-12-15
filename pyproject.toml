@@ -47,3 +47,6 @@ bob-whatsapp-mcp = "bob_whatsapp_mcp.cli:mcp_main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/bob_whatsapp_mcp"]
 artifacts = ["src/bob_whatsapp_mcp/bin/bob-whatsapp-bridge*"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"skills/bob-whatsapp-operator" = "bob_whatsapp_mcp/skills/bob-whatsapp-operator"

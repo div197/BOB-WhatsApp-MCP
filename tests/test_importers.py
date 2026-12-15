@@ -114,6 +114,27 @@ def main() -> None:
         )
         assert res_bom == {"parsed": 1, "inserted": 1, "skipped": 0}
 
+        # Mixed SQLite space timestamp newer than imported ISO-T entry must not be overwritten chronologically backward
+        with connect_sqlite(store / "messages.db") as msg:
+            msg.execute(
+                "UPDATE chats SET last_message_time = '2026-08-15 12:00:00+00:00' WHERE jid = '15550001111@s.whatsapp.net'"
+            )
+            msg.commit()
+        older_txt = Path(directory) / "older-export.txt"
+        older_txt.write_text("15/08/26, 11:10 AM - Alice Example: Older than 12:00\n", encoding="utf-8")
+        res_older = import_whatsapp_export(
+            older_txt,
+            chat_jid="15550001111@s.whatsapp.net",
+            chat_name="Alice Example",
+            state_dir=state,
+        )
+        assert res_older == {"parsed": 1, "inserted": 1, "skipped": 0}
+        with connect_sqlite(store / "messages.db") as msg:
+            assert (
+                msg.execute("SELECT last_message_time FROM chats WHERE jid = '15550001111@s.whatsapp.net'").fetchone()[0]
+                == "2026-08-15 12:00:00+00:00"
+            )
+
     print("PASS: LID chat unification and idempotent iOS/Android WhatsApp export import")
 
 

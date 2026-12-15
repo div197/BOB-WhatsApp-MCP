@@ -151,8 +151,8 @@ Do not overclaim:
 - calls expose signalling and exact incoming rejection, not call media;
 - location is static, not live;
 - Channels are subscriber controls, not creation/admin/posting;
-- Status publishing, private replies, and audience mutation are absent;
-- text forwarding does not imply media forwarding;
+- text Status publishing (`post_text_status`), viewing, and reactions work; media Status uploads, private replies, and audience mutation remain absent;
+- both text and media forwarding are implemented (`forward_text_message`, `forward_media_message`), while forwarding still requires exact confirmation;
 - observed call events are not synchronized historical call history;
 - the control plane coordinates agents but does not host intelligence.
 

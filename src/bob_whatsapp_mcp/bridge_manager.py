@@ -320,7 +320,8 @@ def probe_bridge_identity(api_base_url: str, state_dir: Path, timeout: float = 1
     url = f"{api_base_url.rstrip('/')}/bridge-identity"
     req = Request(url, headers={"X-BOB-Bridge-Token": token}, method="GET")
     try:
-        with urlopen(req, timeout=timeout) as response:
+        opener = _LOOPBACK_OPENER.open if is_loopback_url(url) else urlopen
+        with opener(req, timeout=timeout) as response:
             payload = json.loads(response.read().decode("utf-8"))
             if isinstance(payload, dict) and payload.get("success") is True:
                 return payload

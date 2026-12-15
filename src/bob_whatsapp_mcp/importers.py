@@ -262,7 +262,7 @@ def import_whatsapp_export(
             latest = max((e["timestamp"].isoformat() for e in parsed), default=None)
             if existing_chat is None:
                 conn.execute("INSERT INTO chats(jid, name, last_message_time) VALUES (?, ?, ?)", (chat_jid, chat_name or chat_jid, latest))
-            elif latest and (not existing_chat[1] or latest > str(existing_chat[1])):
+            elif latest and (not existing_chat[1] or _timestamp_sort_key(latest) > _timestamp_sort_key(existing_chat[1])):
                 conn.execute("UPDATE chats SET last_message_time = ? WHERE jid = ?", (latest, chat_jid))
 
         for entry in parsed:

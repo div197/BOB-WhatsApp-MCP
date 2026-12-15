@@ -95,7 +95,7 @@ verified during this audit.
 | 53 | Download received audio/document media | IMPLEMENTED | generic verified download path | yes |
 | 54 | Reuse downloaded media in another send | HOST | host composes download + approved send | composition |
 | 55 | Understand or summarize downloaded media | HOST | host/model concern | composition |
-| 56 | Transcribe a downloaded voice note | HOST | host/model concern | composition |
+| 56 | Transcribe a downloaded voice note | PARTIAL | `read_downloaded_media` supports offline `whisper`/`mlx_whisper` + Ogg/Opus duration; host fallback when absent | yes |
 | 57 | Send a sticker | IMPLEMENTED | bounded WebP `send_sticker` | yes |
 | 58 | Send an animated GIF | PARTIAL | may send file, but no GIF semantic contract | yes |
 | 59 | Share a contact card | IMPLEMENTED | bounded vCard `send_contact_card` | yes |
@@ -190,26 +190,11 @@ cursors, idempotency, approvals, and recovery. Host intelligence can turn those
 primitives into summaries, contextual drafts, translation, transcription, and
 connector workflows without hard-coding an agent into the WhatsApp core.
 
-The largest honest gap is **interaction breadth**, not intelligence. The next
-high-leverage slices are:
+The largest honest gap is **remaining interactive breadth**, not intelligence. As implemented across the toolsets above:
 
-1. Complete the remaining message semantics: media forwarding and delete-for-me;
-   text forwarding, native reply, edit, star, archive, pin, and mute are implemented.
-2. Complete the remaining rich-message semantics: aggregate poll-result
-   calculation and live-location updates remain; typed polls, vote updates,
-   contacts, static locations, stickers, replies, forwarding metadata, and
-   ordinary media/text are ingested under canonical schema v2.
-3. Live-prove the implemented group control plane on owner-selected reversible
-   fixtures; participants, settings, invitations, approvals, and community links
-   are now present behind confirmation and audit discipline.
-4. Complete Status publishing/reply/receipt controls after privacy and audience
-   contracts; the subscriber-side Channel control plane is implemented.
-5. Live-prove the implemented account/privacy surface on explicitly selected
-   settings; type/value validation and destructive policy are now designed.
-
-Calls, camera capture, OS contacts, screen sharing, and linked-device account
-management should not distort the near-term roadmap. They require device/media
-or account-control boundaries unlike the current message-oriented MCP.
+1. **Message & rich semantics now included (`0.1.0`):** Text forwarding (`forward_text_message`), media forwarding (`forward_media_message`), native replies, edits, revoke, local delete (`delete_message_for_me`), star, archive, pin, mute, encrypted polls with aggregated vote tallies (`get_poll_results`), group events, contacts, static locations, WebP stickers, text Status (`post_text_status`), subscriber Channel controls, and bounded pure-stdlib document/audio extraction (`read_downloaded_media`) are all implemented.
+2. **Remaining gaps intentionally open:** Image/video Status publishing, private Status replies, Status privacy mutation, live location streaming, group event RSVPs, and Channel creation/admin/posting remain absent or partial in `0.1.0`.
+3. **Host-side & hardware boundaries:** Calls remain signalling-only (`list_call_events`, `reject_incoming_call`), and live camera/microphone streaming, OS contacts editing, screen sharing, and multi-device account unlinking stay outside the MCP control boundary.
 
 ## Research basis
 

@@ -85,6 +85,20 @@ def main() -> None:
             ag_res = clients.setup_client("antigravity", toolset="core")
             assert Path(ag_res["path"]).resolve() == (ag_home / ".gemini" / "antigravity" / "mcp_config.json").resolve()
 
+        # Verify packaged wheel layout installs Codex operator skill cleanly when repo_root/skills is absent
+        fake_pkg_root = root / "site-packages" / "bob_whatsapp_mcp"
+        fake_pkg_skill = fake_pkg_root / "skills" / "bob-whatsapp-operator"
+        fake_pkg_skill.mkdir(parents=True)
+        (fake_pkg_skill / "SKILL.md").write_text("# Packaged Skill\n", encoding="utf-8")
+        codex_dest = root / "wheel-codex"
+        with (
+            patch.object(clients, "__file__", str(fake_pkg_root / "clients.py")),
+            patch.dict(os.environ, {"CODEX_HOME": str(codex_dest)}),
+        ):
+            installed_skill = clients._install_codex_skill(dry_run=False)
+            assert installed_skill == str(codex_dest / "skills" / "bob-whatsapp-operator")
+            assert (codex_dest / "skills" / "bob-whatsapp-operator" / "SKILL.md").is_file()
+
         # Verify sibling binary resolution when PATH lacks bob-whatsapp-mcp
         fake_bin_dir = root / "bin-sibling"
         fake_bin_dir.mkdir()

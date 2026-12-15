@@ -173,8 +173,18 @@ def _antigravity_config_path() -> Path:
 def _install_codex_skill(dry_run: bool) -> str | None:
     codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser()
     pkg_dir = Path(__file__).resolve().parent
-    repo_skill = pkg_dir.parent.parent / "skills" / "bob-whatsapp-operator"
-    if not repo_skill.is_dir():
+    repo_skill = next(
+        (
+            candidate
+            for candidate in (
+                pkg_dir / "skills" / "bob-whatsapp-operator",
+                pkg_dir.parent.parent / "skills" / "bob-whatsapp-operator",
+            )
+            if candidate.is_dir()
+        ),
+        None,
+    )
+    if repo_skill is None:
         return None
     dest = codex_home / "skills" / "bob-whatsapp-operator"
     if not dry_run:

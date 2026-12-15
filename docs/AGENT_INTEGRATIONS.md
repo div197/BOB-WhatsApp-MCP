@@ -20,7 +20,7 @@ bob-whatsapp setup --client vscode --workspace /path/to/repo --toolset core
 
 Inspect changes safely before writing with `--dry-run`, or remove only the `bob-whatsapp-mcp` entry with `--remove`.
 
-- Prefer `--toolset progressive` (12 schemas upfront with lazy `discover_whatsapp_tools` / `invoke_governed_tool`) on hosts with smaller tool-budget limits.
+- Prefer `--toolset progressive` (14 schemas upfront: 12 daily tools + lazy `discover_whatsapp_tools` / `invoke_governed_tool`) on hosts with smaller tool-budget limits.
 - When `setup` runs, it automatically writes the resolved absolute path of `bob-whatsapp-mcp` so GUI desktop apps on macOS and Windows launch reliably even when Finder/Desktop sessions lack interactive shell `PATH` hooks.
 
 ## Host Config Locations
@@ -65,7 +65,7 @@ Inspect changes safely before writing with `--dry-run`, or remove only the `bob-
 
 ### Streamable HTTP (Docker / Remote / Headless)
 ```sh
-BOB_WHATSAPP_HTTP_TOKEN="replace-with-strong-secret" \
+BOB_WHATSAPP_HTTP_TOKEN="$(openssl rand -hex 32)" \
 BOB_WHATSAPP_ALLOWED_ORIGINS="https://your-host.example" \
   bob-whatsapp serve --transport streamable-http --host 127.0.0.1 --port 8765 --auto-bridge
 ```

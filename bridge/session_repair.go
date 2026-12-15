@@ -302,7 +302,7 @@ func ensureSearchIndex(db *sql.DB) error {
 				return err
 			}
 		}
-		fmt.Println("WARNING: bridge built without sqlite_fts5; search index is not maintained (build with -tags sqlite_fts5)")
+		fmt.Println("WARNING: SQLite build lacks FTS5; search index is not maintained")
 		return nil
 	}
 	tx, err := db.Begin()
