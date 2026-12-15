@@ -11,6 +11,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import zipfile
 
 
@@ -44,6 +46,15 @@ def verify_wheel(wheel_path: Path, expected_bin_name: str, expected_tag: str) ->
         for sub_tag in expected_tag.split("."):
             if f"Tag: py3-none-{sub_tag}" not in wheel_meta:
                 raise RuntimeError(f"{wheel_path.name} missing expected PEP 425 tag {sub_tag}")
+
+
+def verify_sdist(sdist_path: Path) -> None:
+    """Validate that source distributions do not accidentally embed compiled bridge binaries."""
+    with tarfile.open(sdist_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            name = member.name.replace("\\", "/")
+            if "/src/bob_whatsapp_mcp/bin/" in name and not name.endswith("/.gitkeep"):
+                raise RuntimeError(f"{sdist_path.name} unexpectedly contains binary asset {member.name}")
 
 
 def verify_checksums(dist_dir: Path) -> None:
@@ -131,15 +142,33 @@ def main() -> int:
 
     artifacts: list[Path] = []
     built_wheels: list[tuple[str, Path]] = []
+    built_sdists: list[Path] = []
+    preserved_dir = tempfile.TemporaryDirectory()
+    preserved_bins: list[tuple[str, Path]] = []
+    if BIN_DIR.is_dir():
+        for item in BIN_DIR.iterdir():
+            if item.is_file() and item.name != ".gitkeep":
+                backup = Path(preserved_dir.name) / item.name
+                shutil.copy2(item, backup)
+                preserved_bins.append((item.name, backup))
     try:
         for name in selected:
             binary, wheel = build_target(name, dist_dir)
             artifacts.extend([binary, wheel])
             built_wheels.append((name, wheel))
+        clean_bin_dir()
         if args.sdist:
             subprocess.run(["uv", "build", "--sdist", "--out-dir", str(dist_dir)], cwd=ROOT, check=True)
+            built_sdists = sorted(dist_dir.glob("*.tar.gz"))
+            artifacts.extend(built_sdists)
     finally:
         clean_bin_dir()
+        for orig_name, backup in preserved_bins:
+            dest = BIN_DIR / orig_name
+            shutil.copy2(backup, dest)
+            if not orig_name.endswith(".exe"):
+                dest.chmod(0o755)
+        preserved_dir.cleanup()
 
     checksums = []
     for path in sorted(dist_dir.rglob("*")):
@@ -153,6 +182,8 @@ def main() -> int:
             goos, _, wheel_tag = TARGETS[name]
             expected_bin = "bob-whatsapp-bridge.exe" if goos == "windows" else "bob-whatsapp-bridge"
             verify_wheel(wheel, expected_bin, wheel_tag)
+        for sdist_path in built_sdists:
+            verify_sdist(sdist_path)
         verify_checksums(dist_dir)
 
     print(json.dumps({"built": [str(p) for p in artifacts], "verified": args.verify, "checksums": str(dist_dir / "CHECKSUMS.txt")}, indent=2))

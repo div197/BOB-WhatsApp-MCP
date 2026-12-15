@@ -33,4 +33,4 @@ For text sends, replies, and edits:
 - Linked-Device (`whatsmeow`) protocol works with personal and WhatsApp Business mobile accounts.
 - Calls are signalling-only (`list_call_events`, `reject_incoming_call`), not WebRTC media.
 - Location sends are static, not live tracking.
-- Channels are subscriber controls; Status publishing/private replies remain absent in `0.1.0`.
+- Channels are subscriber controls; text Status publishing, viewing, and reactions work via linked device, while media Status uploads and private Status replies remain absent in `0.1.0`.
