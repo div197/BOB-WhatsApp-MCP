@@ -94,7 +94,7 @@ def build_target(name: str, dist_dir: Path) -> tuple[Path, Path]:
         "GOARCH": goarch,
     }
     subprocess.run(
-        ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(out_bin), "."],
+        ["go", "build", "-trimpath", "-buildvcs=false", "-ldflags=-s -w", "-o", str(out_bin), "."],
         cwd=BRIDGE_DIR,
         env=env,
         check=True,

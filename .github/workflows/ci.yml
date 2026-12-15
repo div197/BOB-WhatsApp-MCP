@@ -1,10 +1,8 @@
 name: Cross-Platform Verification
 
+# Re-enable `push` / `pull_request` triggers once GitHub Actions billing is active on the repository account.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
