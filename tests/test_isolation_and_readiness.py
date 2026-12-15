@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import atexit
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -24,6 +25,10 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
 sys.path.insert(0, str(SRC_DIR))
+
+_TEST_STATE_DIR = tempfile.TemporaryDirectory()
+atexit.register(_TEST_STATE_DIR.cleanup)
+os.environ.setdefault("BOB_WHATSAPP_HOME", _TEST_STATE_DIR.name)
 
 from bob_whatsapp_mcp import backup, bridge_manager, clients, paths, secrets_store, whatsapp  # noqa: E402
 from bob_whatsapp_mcp.server import _onboarding_summary, _supervise_bridge_events_sse, mcp  # noqa: E402
@@ -234,7 +239,13 @@ def test_sealed_secrets_backup_and_state_dir_bridge_headers() -> None:
             whatsapp, "load_native_secret", side_effect=fake_load_native
         ), patch.dict(
             os.environ,
-            {"BOB_WHATSAPP_HOME": str(state_dir), "BOB_WHATSAPP_BRIDGE_TOKEN": "", "WHATSAPP_BRIDGE_TOKEN": ""},
+            {
+                "BOB_WHATSAPP_HOME": str(state_dir),
+                "BOB_WHATSAPP_BRIDGE_TOKEN": "",
+                "WHATSAPP_BRIDGE_TOKEN": "",
+                "BOB_WHATSAPP_BRIDGE_TOKEN_FILE": "",
+                "WHATSAPP_BRIDGE_TOKEN_FILE": "",
+            },
         ):
             headers = whatsapp._bridge_headers()
             assert headers.get("X-BOB-Bridge-Token") == "sealed-bridge-tok"

@@ -1,11 +1,17 @@
 #!/usr/bin/env python3
 """Deterministic adversarial checks for the local agent policy boundary."""
 
+import atexit
+import os
 from pathlib import Path
 import sys
 import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+
+_TEST_STATE_DIR = tempfile.TemporaryDirectory()
+atexit.register(_TEST_STATE_DIR.cleanup)
+os.environ.setdefault("BOB_WHATSAPP_HOME", _TEST_STATE_DIR.name)
 
 from unittest.mock import patch
 

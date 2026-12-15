@@ -541,11 +541,50 @@ def _posix_uid() -> int:
     return int(getuid()) if callable(getuid) else 0
 
 
+def _plist_targets_state_dir(plist_path: Path, state_dir: Path) -> bool:
+    """Return True when a launchd plist explicitly targets state_dir."""
+    resolved_state = state_dir.expanduser().resolve()
+    expected_store = (state_dir.expanduser() / "bridge" / "store").resolve()
+    try:
+        payload = plistlib.loads(plist_path.read_bytes())
+    except Exception:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    env = payload.get("EnvironmentVariables")
+    if isinstance(env, dict):
+        home_val = str(env.get("BOB_WHATSAPP_HOME", "")).strip()
+        if home_val:
+            return Path(home_val).expanduser().resolve() == resolved_state
+    args = payload.get("ProgramArguments")
+    if isinstance(args, list):
+        str_args = [str(item) for item in args]
+        if "--store-dir" in str_args:
+            idx = str_args.index("--store-dir")
+            if idx + 1 < len(str_args):
+                return Path(str_args[idx + 1]).expanduser().resolve() == expected_store
+    return False
+
+
+def _systemd_unit_targets_state_dir(unit_path: Path, state_dir: Path) -> bool:
+    """Return True when a systemd user unit explicitly targets state_dir."""
+    try:
+        content = unit_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    raw = str(state_dir)
+    resolved = str(state_dir.expanduser().resolve())
+    return any(
+        f"BOB_WHATSAPP_HOME={candidate}" in content or f"--store-dir {candidate}" in content
+        for candidate in (raw, resolved)
+    )
+
+
 def _installed_service_starting(state_dir: Path) -> bool:
     """Return True when an OS-managed bridge service is installed and actively starting/running."""
     if is_macos():
         plist_path = Path.home() / "Library" / "LaunchAgents" / f"{MACOS_LABEL}.plist"
-        if not plist_path.is_file():
+        if not plist_path.is_file() or not _plist_targets_state_dir(plist_path, state_dir):
             return False
         try:
             res = subprocess.run(
@@ -583,7 +622,7 @@ def _installed_service_starting(state_dir: Path) -> bool:
         )
     if shutil.which("systemctl"):
         unit_path = Path.home() / ".config" / "systemd" / "user" / LINUX_UNIT
-        if not unit_path.is_file():
+        if not unit_path.is_file() or not _systemd_unit_targets_state_dir(unit_path, state_dir):
             return False
         try:
             res = subprocess.run(

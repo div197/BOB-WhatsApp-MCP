@@ -51,10 +51,11 @@ WHATSAPP_API_BASE_URL = (
 ).rstrip("/")
 WHATSAPP_BRIDGE_UDS = os.environ.get("BOB_WHATSAPP_BRIDGE_UDS", "").strip()
 WHATSAPP_READ_VIA_BRIDGE = os.environ.get("BOB_WHATSAPP_READ_VIA_BRIDGE", "0") == "1"
+_DEFAULT_BRIDGE_TOKEN_FILE = str(_DEFAULT_STATE_DIR / "bridge.token")
 BRIDGE_TOKEN_FILE = (
     os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
     or os.environ.get("WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
-    or str(_DEFAULT_STATE_DIR / "bridge.token")
+    or _DEFAULT_BRIDGE_TOKEN_FILE
 )
 
 
@@ -148,6 +149,7 @@ def _refresh_runtime_from_state_dir() -> bool:
     global WHATSAPP_API_BASE_URL, WHATSAPP_BRIDGE_UDS, WHATSAPP_READ_VIA_BRIDGE, MESSAGES_DB_PATH
     state_dir = Path(
         os.environ.get("BOB_WHATSAPP_HOME", "").strip()
+        or os.environ.get("BOB_WHATSAPP_STATE_DIR", "").strip()
         or str(_DEFAULT_STATE_DIR)
     ).expanduser()
     runtime_file = state_dir / "bridge.runtime.json"
@@ -282,12 +284,23 @@ def _bridge_headers() -> Dict[str, str]:
         os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN", "").strip()
         or os.environ.get("WHATSAPP_BRIDGE_TOKEN", "").strip()
     )
+    state_dir_env = (
+        os.environ.get("BOB_WHATSAPP_HOME", "").strip()
+        or os.environ.get("BOB_WHATSAPP_STATE_DIR", "").strip()
+    )
     if not token:
-        token_file = (
+        explicit_token_file = (
             os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
             or os.environ.get("WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
-            or BRIDGE_TOKEN_FILE
         )
+        if explicit_token_file:
+            token_file = explicit_token_file
+        elif BRIDGE_TOKEN_FILE != _DEFAULT_BRIDGE_TOKEN_FILE:
+            token_file = BRIDGE_TOKEN_FILE
+        elif state_dir_env:
+            token_file = str(Path(state_dir_env).expanduser() / "bridge.token")
+        else:
+            token_file = BRIDGE_TOKEN_FILE
         try:
             with open(token_file, encoding="utf-8") as stream:
                 token = stream.read().strip()
@@ -295,10 +308,14 @@ def _bridge_headers() -> Dict[str, str]:
             token = ""
     if not token and detect_secret_backend() != "private_file":
         try:
-            active_token_file = os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", "").strip() or BRIDGE_TOKEN_FILE
+            active_token_file = (
+                os.environ.get("BOB_WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
+                or os.environ.get("WHATSAPP_BRIDGE_TOKEN_FILE", "").strip()
+                or BRIDGE_TOKEN_FILE
+            )
             token_state_dir = (
-                Path(os.environ.get("BOB_WHATSAPP_HOME") or os.environ.get("BOB_WHATSAPP_STATE_DIR") or "").expanduser()
-                if (os.environ.get("BOB_WHATSAPP_HOME") or os.environ.get("BOB_WHATSAPP_STATE_DIR"))
+                Path(state_dir_env).expanduser()
+                if state_dir_env
                 else Path(active_token_file).expanduser().resolve().parent
             )
             token = load_native_secret(token_state_dir, "bridge.token")
