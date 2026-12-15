@@ -209,11 +209,14 @@ async def test_sse_to_mcp_subscription_bus() -> None:
         assert "whatsapp://chat/15550001111@s.whatsapp.net" in received
 
         received.clear()
+        chat_uri = "whatsapp://chat/15550001111@s.whatsapp.net"
         async with anyio.create_task_group() as tg:
             tg.start_soon(_watch_bridge_events_sse_forever, f"http://127.0.0.1:{port}/api")
-            await anyio.sleep(0.1)
+            with anyio.move_on_after(3.0):
+                while chat_uri not in received:
+                    await anyio.sleep(0.01)
             tg.cancel_scope.cancel()
-        assert "whatsapp://chat/15550001111@s.whatsapp.net" in received
+        assert chat_uri in received
     finally:
         unsub()
         server.shutdown()

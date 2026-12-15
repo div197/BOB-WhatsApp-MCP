@@ -662,7 +662,7 @@ def get_runtime_health() -> Dict[str, Any]:
     """Check the local owner policy, audit chain, database, and WhatsApp bridge connection."""
     if blocked := _read_denied("get_runtime_health"):
         return blocked
-    database = {"available": False, "messages": 0, "latest_message": None}
+    database: Dict[str, Any] = {"available": False, "chats": 0, "messages": 0, "latest_message": None}
     try:
         with sqlite_connection(
             sqlite_ro_uri(_whatsapp_module.MESSAGES_DB_PATH),
@@ -671,7 +671,14 @@ def get_runtime_health() -> Dict[str, Any]:
             pragmas=("PRAGMA busy_timeout = 5000",),
         ) as connection:
             row = connection.execute("SELECT COUNT(*), MAX(timestamp) FROM messages").fetchone()
-            database = {"available": True, "messages": row[0], "latest_message": row[1]}
+            chat_row = connection.execute("SELECT COUNT(*) FROM chats").fetchone()
+            database = {
+                "available": True,
+                "chats": chat_row[0],
+                "messages": row[0],
+                "latest_message": row[1],
+                **message_schema_status(connection),
+            }
     except sqlite3.Error as error:
         database["error"] = str(error)
     bridge_health = _bridge_health()

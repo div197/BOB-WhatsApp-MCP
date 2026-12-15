@@ -392,6 +392,10 @@ async def verify_mcp_contract() -> None:
             health_payload = json.loads(" ".join(item.text for item in health_res.content if hasattr(item, "text")))
             assert health_payload["onboarding"]["action_required"] == status_payload["onboarding"]["action_required"]
             assert isinstance(health_payload["onboarding"]["next_step"], str) and health_payload["onboarding"]["next_step"]
+            assert health_payload["database"]["available"] is True
+            assert health_payload["database"]["chats"] == status_payload["chat_count"]
+            assert health_payload["database"]["messages"] == status_payload["message_count"]
+            assert health_payload["database"]["message_schema_version"] == status_payload["message_schema_version"]
 
             chat_snap = await session.read_resource("whatsapp://chat/15555550123@s.whatsapp.net")
             chat_snap_payload = json.loads(" ".join(item.text for item in chat_snap.contents if hasattr(item, "text")))

@@ -1,5 +1,8 @@
 import atexit
 import base64
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hashlib
 from html.parser import HTMLParser
 import io
@@ -7,15 +10,6 @@ import json
 import os
 from pathlib import Path
 import re
-import sqlite3
-import sys
-import threading
-from datetime import datetime, timedelta, timezone
-from dataclasses import dataclass
-from typing import Optional, List, Tuple, Any, Dict
-import os
-import requests
-from requests.adapters import HTTPAdapter
 import shutil
 import sqlite3
 import struct
@@ -23,10 +17,13 @@ import subprocess
 import sys
 import tempfile
 import threading
+from typing import Any, Dict, List, Optional, Tuple
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
-from contextlib import closing
+
+import requests
+from requests.adapters import HTTPAdapter
 
 from bob_whatsapp_mcp import audio
 from bob_whatsapp_mcp.paths import connect_sqlite, default_state_dir, resolve_system_binary, sqlite_ro_uri
@@ -220,10 +217,12 @@ def _bridge_http_request(
 ) -> Any:
     hdrs = headers if headers is not None else _bridge_headers()
     upper_method = method.upper()
+    old_base = WHATSAPP_API_BASE_URL.rstrip("/")
     is_relative = not endpoint_or_url.startswith(("http://", "https://"))
+    is_bridge_url = is_relative or (bool(old_base) and endpoint_or_url.startswith(old_base + "/"))
     eff_timeout = timeout if timeout is not None else (3.05, _default_http_read_timeout())
 
-    def _send_once() -> Any:
+    def _send_once(target: str) -> Any:
         uds = _active_uds_socket()
         if uds:
             import httpx
@@ -233,7 +232,7 @@ def _bridge_http_request(
                 client = _get_uds_client(uds)
                 return client.request(
                     upper_method,
-                    _normalize_bridge_path(endpoint_or_url),
+                    _normalize_bridge_path(target),
                     params=params,
                     json=json_payload,
                     headers=hdrs,
@@ -243,9 +242,9 @@ def _bridge_http_request(
                 _drop_uds_client(uds)
                 raise requests.ConnectionError(str(exc)) from exc
         url = (
-            endpoint_or_url
+            target
             if not is_relative
-            else f"{WHATSAPP_API_BASE_URL}/{endpoint_or_url.lstrip('/')}"
+            else f"{WHATSAPP_API_BASE_URL}/{target.lstrip('/')}"
         )
         req_kwargs: Dict[str, Any] = {"headers": hdrs, "timeout": eff_timeout}
         if _has_ambient_proxy() and _is_loopback_http_url(url):
@@ -259,10 +258,13 @@ def _bridge_http_request(
         return _get_tcp_session().post(url, json=json_payload, **req_kwargs)
 
     try:
-        return _send_once()
+        return _send_once(endpoint_or_url)
     except requests.ConnectionError:
-        if upper_method == "GET" and is_relative and _refresh_runtime_from_state_dir():
-            return _send_once()
+        if upper_method == "GET" and is_bridge_url and _refresh_runtime_from_state_dir():
+            rewritten = endpoint_or_url
+            if not is_relative and old_base and endpoint_or_url.startswith(old_base + "/"):
+                rewritten = f"{WHATSAPP_API_BASE_URL.rstrip('/')}/{endpoint_or_url[len(old_base) + 1:].lstrip('/')}"
+            return _send_once(rewritten)
         raise
 
 
@@ -2085,7 +2087,7 @@ def search_historical_messages(query: str, chat_jid: str = "", limit: int = 20) 
     status_code, bridge_data = _try_bridge_read("fts", {"query": cleaned_query, "chat_jid": chat_jid, "limit": limit})
     if bridge_data is not None and status_code == 200 and bridge_data.get("success"):
         return True, list(bridge_data.get("results", []))
-    if not os.path.exists(MESSAGES_DB_PATH):
+    if not os.path.exists(_active_messages_db_path()):
         return False, []
     conn = None
     try:

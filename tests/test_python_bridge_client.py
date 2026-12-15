@@ -453,6 +453,18 @@ def main() -> None:
                 "http://127.0.0.1:59999/api/reads/chats",
             ]
 
+            # Full bridge GET URLs (e.g. list_joined_groups / _get_bridge_data) must also recover when port shifts
+            seen_urls.clear()
+            whatsapp.WHATSAPP_API_BASE_URL = "http://127.0.0.1:50001/api"
+            whatsapp.WHATSAPP_BRIDGE_UDS = ""
+            with patch.object(whatsapp.requests, "get", side_effect=fake_get):
+                groups_res = whatsapp.list_joined_groups()
+                assert groups_res["success"] is True
+            assert seen_urls == [
+                "http://127.0.0.1:50001/api/groups",
+                "http://127.0.0.1:59999/api/groups",
+            ]
+
             with patch.object(whatsapp.requests, "post", side_effect=fake_post):
                 try:
                     whatsapp._bridge_http_request("POST", "send", json_payload={}, headers={"X-BOB-Bridge-Token": "tok"})
@@ -460,6 +472,37 @@ def main() -> None:
                 except whatsapp.requests.ConnectionError:
                     pass
             assert post_urls == ["http://127.0.0.1:59999/api/send"]
+
+            # search_historical_messages must honor dynamic BOB_WHATSAPP_MESSAGES_DB even when MESSAGES_DB_PATH is absent
+            dyn_fts_db = Path(directory) / "dyn-fts.db"
+            with connect_sqlite(dyn_fts_db) as conn:
+                conn.executescript(
+                    """
+                    CREATE TABLE chats (jid TEXT PRIMARY KEY, name TEXT, last_message_time TEXT);
+                    CREATE TABLE messages (id TEXT, chat_jid TEXT, sender TEXT, content TEXT, timestamp TEXT, is_from_me INTEGER);
+                    CREATE VIRTUAL TABLE messages_fts USING fts5(id, chat_jid, sender, content, timestamp);
+                    INSERT INTO chats VALUES ('15550009999@s.whatsapp.net', 'Dyn Test', '2026-12-15 10:00:00');
+                    INSERT INTO messages VALUES ('dyn1', '15550009999@s.whatsapp.net', '15550009999@s.whatsapp.net', 'nishkaam clarity token', '2026-12-15 10:00:00', 0);
+                    INSERT INTO messages_fts VALUES ('dyn1', '15550009999@s.whatsapp.net', '15550009999@s.whatsapp.net', 'nishkaam clarity token', '2026-12-15 10:00:00');
+                    """
+                )
+            prev_db_global = whatsapp.MESSAGES_DB_PATH
+            prev_db_initial = whatsapp._INITIAL_MESSAGES_DB_PATH
+            prev_db_env = os.environ.get("BOB_WHATSAPP_MESSAGES_DB")
+            sentinel_missing = str(Path(directory) / "nonexistent-import-time.db")
+            whatsapp._INITIAL_MESSAGES_DB_PATH = sentinel_missing
+            whatsapp.MESSAGES_DB_PATH = sentinel_missing
+            os.environ["BOB_WHATSAPP_MESSAGES_DB"] = str(dyn_fts_db)
+            try:
+                ok_fts, hits = whatsapp.search_historical_messages("nishkaam")
+                assert ok_fts is True and len(hits) == 1 and hits[0]["id"] == "dyn1"
+            finally:
+                whatsapp._INITIAL_MESSAGES_DB_PATH = prev_db_initial
+                whatsapp.MESSAGES_DB_PATH = prev_db_global
+                if prev_db_env is None:
+                    os.environ.pop("BOB_WHATSAPP_MESSAGES_DB", None)
+                else:
+                    os.environ["BOB_WHATSAPP_MESSAGES_DB"] = prev_db_env
         finally:
             whatsapp.WHATSAPP_API_BASE_URL = prev_url
             whatsapp.WHATSAPP_BRIDGE_UDS = prev_uds
