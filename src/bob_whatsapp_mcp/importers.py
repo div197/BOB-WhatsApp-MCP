@@ -50,6 +50,20 @@ def _is_unresolved_name(name: str | None, user: str) -> bool:
     return not cleaned or cleaned == user or cleaned.strip("+0123456789 @.lidswhatsapp") == ""
 
 
+def _timestamp_sort_key(raw: Any) -> tuple[float, str]:
+    text = str(raw or "").strip()
+    if not text:
+        return (0.0, "")
+    normalized = text.replace(" +0000 UTC", "+00:00").replace("Z", "+00:00")
+    try:
+        parsed = datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return (parsed.timestamp(), text)
+    except ValueError:
+        return (0.0, text)
+
+
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
 
@@ -108,7 +122,7 @@ def unify_lid_chats(state_dir: Path | None = None, *, dry_run: bool = False) -> 
                 if _is_unresolved_name(pn_name, pn_user) and not _is_unresolved_name(lid_name, lid_user):
                     updates.append("name = ?")
                     params.append(lid_name)
-                if lid_last and (not pn_last or str(lid_last) > str(pn_last)):
+                if lid_last and (not pn_last or _timestamp_sort_key(lid_last) > _timestamp_sort_key(pn_last)):
                     updates.append("last_message_time = ?")
                     params.append(lid_last)
                 if updates:

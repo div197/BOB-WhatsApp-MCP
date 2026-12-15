@@ -22,6 +22,7 @@ from bob_whatsapp_mcp.paths import (
 )
 from bob_whatsapp_mcp.smriti_contract import CONTRACT_VERSION, Candidate, ProviderDescriptor, SmritiGateway
 from bob_whatsapp_mcp.smriti_registry import SmritiRegistry
+from bob_whatsapp_mcp.whatsapp import _sqlite_julian_expr
 
 
 DEFAULT_PROVIDER_ID = "local-hybrid"
@@ -357,7 +358,7 @@ class LocalHybridSmritiEngine:
                     f"""
                     SELECT id, content, timestamp FROM messages
                     WHERE chat_jid = ? {deleted_filter} AND content IS NOT NULL AND content <> ''
-                    ORDER BY timestamp DESC
+                    ORDER BY {_sqlite_julian_expr('timestamp')} DESC, rowid DESC
                     LIMIT ?
                     """,
                     (chat_jid, limit),
@@ -407,7 +408,7 @@ class LocalHybridSmritiEngine:
                   AND jid NOT LIKE '%@newsletter'
                   AND jid NOT LIKE '%@broadcast'
                   {group_clause}
-                ORDER BY COALESCE(last_message_time, '') DESC, jid ASC
+                ORDER BY {_sqlite_julian_expr('last_message_time')} DESC, jid ASC
                 LIMIT ?
                 """,
                 (limit_chats,),

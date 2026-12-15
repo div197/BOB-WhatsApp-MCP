@@ -854,10 +854,13 @@ func registerExtensionRoutes(mux *http.ServeMux, client *whatsmeow.Client, messa
 			ID: req.MessageID,
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if err := client.SendMediaRetryReceipt(context.Background(), info, mediaKey); err != nil {
-			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", err.Error(), "")
+		iqCtx, iqCancel := requestIQContext(r, iqReadTimeout())
+		retryErr := client.SendMediaRetryReceipt(iqCtx, info, mediaKey)
+		iqCancel()
+		if retryErr != nil {
+			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", retryErr.Error(), "")
 			w.WriteHeader(http.StatusUnprocessableEntity)
-			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": fmt.Sprintf("Failed to send media retry receipt: %v", err), "delivery_status": "failed", "idempotency_key": req.IdempotencyKey})
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": fmt.Sprintf("Failed to send media retry receipt: %v", retryErr), "delivery_status": "failed", "idempotency_key": req.IdempotencyKey})
 			return
 		}
 		_ = messageStore.recordMediaRetryState(req.MessageID, req.ChatJID, "pending", "", "")
@@ -913,10 +916,13 @@ func registerExtensionRoutes(mux *http.ServeMux, client *whatsmeow.Client, messa
 		_ = messageStore.db.QueryRow(`SELECT timestamp FROM messages WHERE id = ? AND chat_jid = ?`, req.MessageID, req.ChatJID).Scan(&msgTime)
 		patch := buildDeleteForMePatch(chatJID, senderJID, req.MessageID, fromMe, req.DeleteMedia, msgTime)
 		w.Header().Set("Content-Type", "application/json")
-		if err := client.SendAppState(context.Background(), patch); err != nil {
-			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", err.Error(), "")
+		iqCtx, iqCancel := requestIQContext(r, iqReadTimeout())
+		stateErr := client.SendAppState(iqCtx, patch)
+		iqCancel()
+		if stateErr != nil {
+			_ = messageStore.finishBridgeOperation(req.IdempotencyKey, "failed", stateErr.Error(), "")
 			w.WriteHeader(http.StatusUnprocessableEntity)
-			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": fmt.Sprintf("Failed to sync delete-for-me: %v", err), "delivery_status": "failed", "idempotency_key": req.IdempotencyKey})
+			json.NewEncoder(w).Encode(map[string]interface{}{"success": false, "message": fmt.Sprintf("Failed to sync delete-for-me: %v", stateErr), "delivery_status": "failed", "idempotency_key": req.IdempotencyKey})
 			return
 		}
 		_ = messageStore.markMessageDeletedLocal(req.MessageID, req.ChatJID, time.Now().UTC())

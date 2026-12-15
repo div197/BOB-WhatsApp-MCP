@@ -29,7 +29,7 @@ import zlib
 from contextlib import closing
 
 from bob_whatsapp_mcp import audio
-from bob_whatsapp_mcp.paths import connect_sqlite, default_state_dir, sqlite_ro_uri
+from bob_whatsapp_mcp.paths import connect_sqlite, default_state_dir, resolve_system_binary, sqlite_ro_uri
 from bob_whatsapp_mcp.secrets_store import detect_secret_backend, load_native_secret
 
 _DEFAULT_STATE_DIR = default_state_dir()
@@ -39,11 +39,12 @@ MESSAGE_SEMANTIC_COLUMNS = {
     "message_kind", "structured_data", "quoted_message_id", "quoted_sender_jid",
     "is_forwarded", "forwarding_score",
 }
-MESSAGES_DB_PATH = (
+_INITIAL_MESSAGES_DB_PATH = (
     os.environ.get("BOB_WHATSAPP_MESSAGES_DB", "").strip()
     or os.environ.get("WHATSAPP_MESSAGES_DB", "").strip()
     or DEFAULT_MESSAGES_DB_PATH
 )
+MESSAGES_DB_PATH = _INITIAL_MESSAGES_DB_PATH
 WHATSAPP_API_BASE_URL = (
     os.environ.get("BOB_WHATSAPP_API_BASE_URL", "").strip()
     or os.environ.get("WHATSAPP_API_BASE_URL", "").strip()
@@ -331,8 +332,26 @@ def _diagnostic(*args: Any, **kwargs: Any) -> None:
     print(*args, file=sys.stderr, **kwargs)
 
 
+def _active_messages_db_path() -> str:
+    if MESSAGES_DB_PATH != _INITIAL_MESSAGES_DB_PATH:
+        return MESSAGES_DB_PATH
+    explicit = (
+        os.environ.get("BOB_WHATSAPP_MESSAGES_DB", "").strip()
+        or os.environ.get("WHATSAPP_MESSAGES_DB", "").strip()
+    )
+    if explicit:
+        return explicit
+    state_dir_env = (
+        os.environ.get("BOB_WHATSAPP_HOME", "").strip()
+        or os.environ.get("BOB_WHATSAPP_STATE_DIR", "").strip()
+    )
+    if state_dir_env:
+        return str(Path(state_dir_env).expanduser() / "bridge" / "store" / "messages.db")
+    return MESSAGES_DB_PATH
+
+
 def _connect_db() -> sqlite3.Connection:
-    connection = connect_sqlite(sqlite_ro_uri(MESSAGES_DB_PATH), uri=True, timeout=5)
+    connection = connect_sqlite(sqlite_ro_uri(_active_messages_db_path()), uri=True, timeout=5)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA busy_timeout = 5000")
     return connection
@@ -2681,7 +2700,7 @@ def _extract_ics_text(raw: bytes, max_chars: int) -> str:
 
 def _resolve_store_media_file(chat_jid: str, message_id: str, db_filename: str, media_type: str) -> Optional[Path]:
     """Confine downloaded attachment resolution strictly within `<store_dir>/media/<chat_hash>/`."""
-    store_dir = Path(MESSAGES_DB_PATH).expanduser().resolve().parent
+    store_dir = Path(_active_messages_db_path()).expanduser().resolve().parent
     media_root = (store_dir / "media").resolve()
     chat_hash = hashlib.sha256(chat_jid.encode("utf-8")).hexdigest()[:16]
     msg_hash = hashlib.sha256(message_id.encode("utf-8")).hexdigest()[:16]
@@ -2739,52 +2758,59 @@ def _ogg_opus_duration_seconds(raw_bytes: bytes) -> Optional[float]:
 
 
 def _transcribe_audio_offline(file_path: Path, max_chars: int) -> Tuple[Optional[str], Optional[str]]:
-    """Run local-only offline speech-to-text when whisper CLI tools exist on PATH (no cloud calls)."""
-    whisper_cli = shutil.which("whisper-cli") or shutil.which("whisper") or shutil.which("mlx_whisper")
-    if not whisper_cli:
+    """Run local-only offline speech-to-text when whisper CLI tools exist (GUI PATH-safe, no cloud calls)."""
+    backends = [
+        resolved
+        for tool in ("whisper-cli", "whisper", "mlx_whisper")
+        if (resolved := resolve_system_binary(tool))
+    ]
+    if not backends:
         return None, None
-    cli_name = Path(whisper_cli).name.lower()
-    try:
-        if cli_name == "whisper-cli":
-            model_env = os.environ.get("BOB_WHATSAPP_WHISPER_MODEL", "").strip()
-            if not model_env or not Path(model_env).is_file():
-                return None, "whisper-cli found but BOB_WHATSAPP_WHISPER_MODEL is not set."
-            cmd = [whisper_cli, "-m", model_env, "-f", str(file_path), "-nt"]
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=60,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                return proc.stdout.strip()[:max_chars], "whisper-cli"
-            return None, None
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            if cli_name == "mlx_whisper":
-                cmd = [whisper_cli, str(file_path), "--output-format", "txt", "--output-dir", tmp_dir]
-            else:
-                cmd = [whisper_cli, str(file_path), "--output_format", "txt", "--output_dir", tmp_dir]
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=120,
-                check=False,
-            )
-            if proc.returncode == 0:
-                txt_files = sorted(Path(tmp_dir).glob("*.txt"))
-                if txt_files:
-                    text = txt_files[0].read_text(encoding="utf-8", errors="replace").strip()
-                    if text:
-                        return text[:max_chars], cli_name
-    except (subprocess.TimeoutExpired, OSError):
-        return None, "Local offline speech-to-text timed out or failed."
-    return None, None
+    diagnostic_note: Optional[str] = None
+    for whisper_cli in backends:
+        cli_name = Path(whisper_cli).name.lower()
+        try:
+            if cli_name == "whisper-cli":
+                model_env = os.environ.get("BOB_WHATSAPP_WHISPER_MODEL", "").strip()
+                if not model_env or not Path(model_env).is_file():
+                    diagnostic_note = "whisper-cli found but BOB_WHATSAPP_WHISPER_MODEL is not set."
+                    continue
+                cmd = [whisper_cli, "-m", model_env, "-f", str(file_path), "-nt"]
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=60,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    return proc.stdout.strip()[:max_chars], "whisper-cli"
+                continue
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                if cli_name == "mlx_whisper":
+                    cmd = [whisper_cli, str(file_path), "--output-format", "txt", "--output-dir", tmp_dir]
+                else:
+                    cmd = [whisper_cli, str(file_path), "--output_format", "txt", "--output_dir", tmp_dir]
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=120,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    txt_files = sorted(Path(tmp_dir).glob("*.txt"))
+                    if txt_files:
+                        text = txt_files[0].read_text(encoding="utf-8", errors="replace").strip()
+                        if text:
+                            return text[:max_chars], cli_name
+        except (subprocess.TimeoutExpired, OSError):
+            diagnostic_note = "Local offline speech-to-text timed out or failed."
+    return None, diagnostic_note
 
 
 _MAX_INLINE_MEDIA_BYTES = 2 * 1024 * 1024
@@ -2906,13 +2932,15 @@ def read_downloaded_media(
             result["transcript"] = transcript
             result["transcription_backend"] = backend
         else:
-            result["note"] = (
+            result["note"] = backend or (
                 "Audio voice note ready at file_path. No local offline speech-to-text backend "
                 "(whisper / mlx_whisper / whisper-cli with BOB_WHATSAPP_WHISPER_MODEL) detected on PATH."
             )
         if include_audio_base64:
             if size_bytes <= _MAX_INLINE_MEDIA_BYTES:
-                result["audio_base64"] = base64.b64encode(file_path.read_bytes()).decode("ascii")
+                result["audio_base64"] = base64.b64encode(
+                    _read_bounded_prefix(file_path, _MAX_INLINE_MEDIA_BYTES)
+                ).decode("ascii")
             else:
                 result["audio_base64_note"] = "Audio exceeds 2 MB inline base64 cap; read via file_path."
     else:

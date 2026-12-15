@@ -190,7 +190,10 @@ def load_native_secret(state_dir: Path, name: str, *, backend: str | None = None
     if selected == "windows_dpapi" and is_windows():
         dpapi_file = _dpapi_path(state_dir, name)
         if dpapi_file.is_file():
-            return _dpapi_unprotect(dpapi_file.read_bytes()).decode("utf-8").strip()
+            try:
+                return _dpapi_unprotect(dpapi_file.read_bytes()).decode("utf-8").strip()
+            except (OSError, UnicodeDecodeError):
+                pass
 
     if selected == "macos_keychain" and is_macos() and shutil.which("security"):
         probe = subprocess.run(
@@ -280,13 +283,16 @@ def _native_secret_exists(state_dir: Path, name: str, backend: str) -> bool:
             timeout=5,
         )
         return probe.returncode == 0
-    if backend == "linux_secret_service" and shutil.which("secret-tool") and os.environ.get("DBUS_SESSION_BUS_ADDRESS", "").strip():
+    if backend == "linux_secret_service" and shutil.which("secret-tool") and _linux_dbus_address():
         probe = subprocess.run(
             ["secret-tool", "lookup", "service", SERVICE_NAME, "account", _account_key(state_dir, name)],
             check=False,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
+            env=_secret_tool_env(),
         )
         return probe.returncode == 0 and bool(probe.stdout.strip())
     return False

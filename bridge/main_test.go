@@ -1516,3 +1516,38 @@ func TestRequestIQContextAndBridgeEventRetention(t *testing.T) {
 		t.Fatal("periodic store maintenance did not exit cleanly")
 	}
 }
+
+func TestGetMediaInfoNullableColumnsAndDirectPathCheck(t *testing.T) {
+	store, err := NewMessageStoreAt(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewMessageStoreAt failed: %v", err)
+	}
+	defer store.Close()
+
+	chat := "15550007777@s.whatsapp.net"
+	if err := store.StoreChat(chat, "DirectPath Chat", time.Now().UTC()); err != nil {
+		t.Fatalf("StoreChat failed: %v", err)
+	}
+	_, err = store.db.Exec(
+		`INSERT INTO messages(id, chat_jid, sender, content, timestamp, is_from_me, media_type, filename, url, direct_path, media_key, file_sha256, file_enc_sha256, file_length)
+		 VALUES (?, ?, ?, '', CURRENT_TIMESTAMP, 0, 'audio', NULL, NULL, ?, ?, ?, ?, ?)`,
+		"null-url-media-1", chat, chat, "/v/t62.7117-24/recovered", []byte("1234"), []byte("abcd"), []byte("efgh"), 42,
+	)
+	if err != nil {
+		t.Fatalf("insert media row failed: %v", err)
+	}
+
+	mType, fname, rawURL, mKey, sha, encSHA, flen, err := store.GetMediaInfo("null-url-media-1", chat)
+	if err != nil {
+		t.Fatalf("GetMediaInfo with NULL url/filename failed: %v", err)
+	}
+	if mType != "audio" || fname != "" || rawURL != "" || len(mKey) != 4 || len(sha) != 4 || len(encSHA) != 4 || flen != 42 {
+		t.Fatalf("unexpected GetMediaInfo result: %q %q %q len=%d flen=%d", mType, fname, rawURL, len(mKey), flen)
+	}
+
+	// DirectPath populated without url must pass locator validation and fail on unconnected client rather than incomplete metadata.
+	_, _, _, _, dlErr := downloadMedia(context.Background(), nil, store, "null-url-media-1", chat)
+	if !errors.Is(dlErr, whatsmeow.ErrNotConnected) {
+		t.Fatalf("expected ErrNotConnected for direct_path-only download with nil client, got: %v", dlErr)
+	}
+}

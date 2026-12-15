@@ -250,7 +250,8 @@ def decrypt_and_stage(
     destination.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as directory:
         decrypted = Path(directory) / "runtime.tar"
-        raw_head = archive.read_bytes()[: len(MAGIC)]
+        with archive.open("rb") as stream:
+            raw_head = stream.read(len(MAGIC))
         if raw_head == MAGIC:
             if not passphrase:
                 raise ValueError("Passphrase is required to decrypt a .bobenc backup archive.")
@@ -289,6 +290,7 @@ def bridge_is_running(state_dir: Path) -> bool:
     profile_path = state_dir / "profile.json"
     if profile_path.is_file():
         try:
+            configured_url = ""
             profile = json.loads(profile_path.read_text(encoding="utf-8"))
             if isinstance(profile, dict):
                 configured_url = str(profile.get("bridge_api_base_url", "")).strip()

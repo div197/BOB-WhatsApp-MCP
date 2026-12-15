@@ -465,6 +465,7 @@ def _interprocess_lock(lock_path: Path) -> Iterator[None]:
             deadline = time.monotonic() + 10.0
             while True:
                 try:
+                    handle.seek(0)
                     msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                     break
                 except OSError:
@@ -873,6 +874,15 @@ def install_service(state_dir: Path, *, port: int | None = 8080, proxy_url: str 
         raise RuntimeError("WhatsApp session is not paired yet. Run `bob-whatsapp pair` in a terminal first.")
 
     actual_port, port_auto_selected = resolve_preferred_listen_port(state_dir, port)
+    if is_windows():
+        # Stop any active Windows task or state-owned bridge process before overwriting .exe.
+        subprocess.run(["schtasks", "/End", "/TN", WINDOWS_TASK_NAME], check=False, capture_output=True)
+        existing_meta = read_runtime_metadata(state_dir)
+        existing_pid = _safe_int(existing_meta.get("pid"), 0) if existing_meta else 0
+        if existing_pid > 0:
+            for child_pid in _windows_descendant_pids(existing_pid):
+                _terminate_windows_pid(child_pid)
+            _terminate_windows_pid(existing_pid)
     bridge_bin = _ensure_installed_bridge_binary(state_dir)
     store_dir = ensure_private_dir(state_dir / "bridge" / "store")
     log_dir = ensure_private_dir(state_dir / "logs")
@@ -900,7 +910,12 @@ def install_service(state_dir: Path, *, port: int | None = 8080, proxy_url: str 
     else:
         # Sealed OS secret backend: delegate startup through `bob-whatsapp up` so the
         # token is fetched from Keychain/DPAPI at runtime rather than embedded in service files.
-        cli_bin = shutil.which("bob-whatsapp.exe" if is_windows() else "bob-whatsapp")
+        cli_name = "bob-whatsapp.exe" if is_windows() else "bob-whatsapp"
+        cli_bin = shutil.which(cli_name)
+        if not cli_bin:
+            sibling_cli = Path(sys.executable).resolve().parent / cli_name
+            if sibling_cli.is_file():
+                cli_bin = str(sibling_cli)
         if cli_bin:
             args = [cli_bin, "--state-dir", str(state_dir), "up", "--port", str(actual_port)]
         else:
@@ -1081,8 +1096,16 @@ def install_service(state_dir: Path, *, port: int | None = 8080, proxy_url: str 
     )
     ensure_private_file(unit_path)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+    was_active = subprocess.run(
+        ["systemctl", "--user", "is-active", "--quiet", LINUX_UNIT],
+        check=False,
+        capture_output=True,
+    )
     enable_res = subprocess.run(["systemctl", "--user", "enable", "--now", LINUX_UNIT], check=True)
     enable_rc = getattr(enable_res, "returncode", None)
+    if isinstance(getattr(was_active, "returncode", None), int) and was_active.returncode == 0:
+        enable_res = subprocess.run(["systemctl", "--user", "restart", LINUX_UNIT], check=True)
+        enable_rc = getattr(enable_res, "returncode", None)
     bridge_live = _wait_for_service_ready(actual_port) if isinstance(enable_rc, int) and enable_rc == 0 else False
     linger = _linux_linger_enabled()
     user = os.environ.get("USER") or getpass.getuser()

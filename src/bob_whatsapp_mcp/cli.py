@@ -450,8 +450,7 @@ def _cmd_service(args: argparse.Namespace) -> int:
         return 0
     if args.service_action == "install":
         _ensure_initialized(state_dir)
-        selected_port, _ = resolve_preferred_listen_port(state_dir, args.port)
-        print(json.dumps(install_service(state_dir, port=selected_port, proxy_url=args.proxy or ""), indent=2))
+        print(json.dumps(install_service(state_dir, port=args.port, proxy_url=args.proxy or ""), indent=2))
         return 0
     if args.service_action == "uninstall":
         print(json.dumps(uninstall_service(state_dir), indent=2))

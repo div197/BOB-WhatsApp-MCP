@@ -210,14 +210,13 @@ async def _watch_bridge_events_sse(
                 candidate_uds = str(latest_meta.get("uds_path", "")).strip()
                 if candidate_api != current_api.rstrip("/") or candidate_uds != current_uds:
                     current_api = candidate_api
-                    current_uds = candidate_uds or current_uds
+                    current_uds = candidate_uds
                     _sync_runtime_targets(
                         current_api,
                         current_uds,
                         enable_bridge_reads=True,
                         store_dir=str(latest_meta.get("store_dir", "")).strip(),
                     )
-        del saw_any_stream
 
 
 async def _supervise_bridge_events_sse(api_base_url: str, uds_path: str = "") -> None:
@@ -513,7 +512,12 @@ async def handle_completion(ref: Any, argument: Any, context: Any) -> Completion
     prefix = str(getattr(argument, "value", "") or "").strip()
     arg_name = str(getattr(argument, "name", "") or "").strip()
     if arg_name in {"chat_jid", "subject"}:
-        chats = whatsapp_list_chats(query=prefix or None, limit=20, include_last_message=False)
+        if not RUNTIME.profile.capabilities.get("read", False):
+            return Completion(values=[], total=0, has_more=False)
+        try:
+            chats = whatsapp_list_chats(query=prefix or None, limit=20, include_last_message=False)
+        except Exception:
+            return Completion(values=[], total=0, has_more=False)
         values = [str(chat.jid) for chat in chats]
         return Completion(values=values, total=len(values), has_more=False)
     if arg_name == "agent_id":

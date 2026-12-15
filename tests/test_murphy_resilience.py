@@ -21,6 +21,7 @@ import tempfile
 import threading
 import zipfile
 import zlib
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import anyio
@@ -552,6 +553,63 @@ def test_http_pooling_office_pdf_ics_html_and_sse_cursor() -> None:
             http_srv.server_close()
 
 
+def test_resilience_regressions_backup_whisper_completion_and_timestamps() -> None:
+    from bob_whatsapp_mcp import importers, secrets_store
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        # 1. Valid non-dict JSON in profile.json must fail closed without UnboundLocalError
+        (root / "profile.json").write_text("[]", encoding="utf-8")
+        assert backup.bridge_is_running(root) is False
+
+        # 2. _transcribe_audio_offline checks resolve_system_binary and falls back cleanly from unconfigured whisper-cli
+        audio_sample = root / "voice.ogg"
+        audio_sample.write_bytes(b"OggS\x00\x02" + b"\x00" * 64)
+
+        def fake_resolve(tool: str) -> str | None:
+            if tool == "whisper-cli":
+                return "/opt/homebrew/bin/whisper-cli"
+            if tool == "mlx_whisper":
+                return "/opt/homebrew/bin/mlx_whisper"
+            return None
+
+        def fake_run(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+            if cmd[0].endswith("mlx_whisper"):
+                out_dir = Path(cmd[cmd.index("--output-dir") + 1])
+                (out_dir / "voice.txt").write_text("Krishna offline transcription", encoding="utf-8")
+                return SimpleNamespace(returncode=0, stdout="")
+            return SimpleNamespace(returncode=1, stdout="")
+
+        with patch.object(whatsapp, "resolve_system_binary", side_effect=fake_resolve), patch.object(
+            whatsapp.subprocess, "run", side_effect=fake_run
+        ), patch.dict(os.environ, {"BOB_WHATSAPP_WHISPER_MODEL": ""}):
+            text, backend = whatsapp._transcribe_audio_offline(audio_sample, 500)
+            assert text == "Krishna offline transcription" and backend == "mlx_whisper"
+
+        # 3. Linux _native_secret_exists uses _linux_dbus_address() even when DBUS_SESSION_BUS_ADDRESS env is unset
+        with patch.object(secrets_store, "_linux_dbus_address", return_value="unix:path=/run/user/1000/bus"), patch.object(
+            secrets_store.shutil, "which", return_value="/usr/bin/secret-tool"
+        ), patch.object(
+            secrets_store.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="tok")
+        ) as mock_run, patch.dict(os.environ, {"DBUS_SESSION_BUS_ADDRESS": ""}):
+            assert secrets_store._native_secret_exists(root, "bridge.token", "linux_secret_service") is True
+            assert mock_run.call_args.kwargs["env"]["DBUS_SESSION_BUS_ADDRESS"] == "unix:path=/run/user/1000/bus"
+
+        # 4. importers._timestamp_sort_key compares mixed ISO-T vs SQLite-space chronologically
+        t_space = "2026-12-15 08:00:00"
+        t_iso = "2026-12-14T23:00:00Z"
+        assert importers._timestamp_sort_key(t_space) > importers._timestamp_sort_key(t_iso)
+
+        # 5. handle_completion fails closed when read capability is False
+        with patch.dict(server.RUNTIME.profile.capabilities, {"read": False}):
+            comp = anyio.run(
+                lambda: server.handle_completion(
+                    None, SimpleNamespace(name="chat_jid", value="1555"), None
+                )
+            )
+            assert comp.values == []
+
+
 def main() -> int:
     test_corrupt_profile_fails_closed()
     test_multithread_sqlite_rw_contention_and_snapshots()
@@ -559,6 +617,7 @@ def main() -> int:
     test_aes_gcm_tamper_and_tarslip_rejection()
     test_python_fts_punctuation_and_corrupt_media_guards()
     test_http_pooling_office_pdf_ics_html_and_sse_cursor()
+    test_resilience_regressions_backup_whisper_completion_and_timestamps()
     print("PASS: Murphy's Law chaos & stress suite (fail-closed profiles, SQLite contention, crashed sidecar, tamper/tar-slip, FTS/media edge cases, pooling, SSE cursor)")
     return 0
 

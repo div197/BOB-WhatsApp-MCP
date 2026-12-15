@@ -1304,7 +1304,7 @@ func registerReadRoutes(mux *http.ServeMux, _ *whatsmeow.Client, messageStore *M
 		voteRows, err := messageStore.db.Query(
 			`SELECT id, sender, timestamp, COALESCE(structured_data, '{}') FROM messages
 			 WHERE chat_jid = ? AND message_kind = 'poll_vote' AND deleted_at IS NULL
-			 ORDER BY timestamp ASC, rowid ASC`,
+			 ORDER BY `+messageTimestampJulianExpr+` ASC, rowid ASC`,
 			targetChat,
 		)
 		if err != nil {

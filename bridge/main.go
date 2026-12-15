@@ -2571,7 +2571,9 @@ func (store *MessageStore) GetMediaInfo(id, chatJID string) (string, string, str
 	var fileLength uint64
 
 	err := store.db.QueryRow(
-		"SELECT media_type, filename, url, media_key, file_sha256, file_enc_sha256, file_length FROM messages WHERE id = ? AND chat_jid = ?",
+		`SELECT COALESCE(media_type, ''), COALESCE(filename, ''), COALESCE(url, ''),
+		 media_key, file_sha256, file_enc_sha256, COALESCE(file_length, 0)
+		 FROM messages WHERE id = ? AND chat_jid = ?`,
 		id, chatJID,
 	).Scan(&mediaType, &filename, &url, &mediaKey, &fileSHA256, &fileEncSHA256, &fileLength)
 
@@ -2697,21 +2699,11 @@ func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *
 		return false, "", "", "", fmt.Errorf("failed to get absolute path: %v", err)
 	}
 
-	// Check if file already exists
-	if _, err := os.Stat(localPath); err == nil {
+	// Check if file already exists cleanly (non-empty regular file)
+	if info, err := os.Stat(localPath); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
 		// File exists, return it
 		return true, mediaType, filename, absPath, nil
 	}
-
-	// If we don't have all the media info we need, we can't download
-	if url == "" || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
-		return false, "", "", "", fmt.Errorf("incomplete media information for download")
-	}
-	if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
-		return false, "", "", "", whatsmeow.ErrNotConnected
-	}
-
-	fmt.Printf("Attempting governed media download...\n")
 
 	// Extract direct path from recovered direct_path column or stored URL
 	var directPath string
@@ -2719,9 +2711,20 @@ func downloadMedia(ctx context.Context, client *whatsmeow.Client, messageStore *
 		"SELECT COALESCE(direct_path, '') FROM messages WHERE id = ? AND chat_jid = ?",
 		messageID, chatJID,
 	).Scan(&directPath)
-	if strings.TrimSpace(directPath) == "" {
+	directPath = strings.TrimSpace(directPath)
+	if directPath == "" {
 		directPath = extractDirectPathFromURL(url)
 	}
+
+	// If we don't have usable download locator + crypto metadata, we can't download
+	if (strings.TrimSpace(url) == "" && directPath == "") || len(mediaKey) == 0 || len(fileSHA256) == 0 || len(fileEncSHA256) == 0 || fileLength == 0 {
+		return false, "", "", "", fmt.Errorf("incomplete media information for download")
+	}
+	if client == nil || !client.IsConnected() || !client.IsLoggedIn() {
+		return false, "", "", "", whatsmeow.ErrNotConnected
+	}
+
+	fmt.Printf("Attempting governed media download...\n")
 
 	// Create a downloader that implements DownloadableMessage
 	var waMediaType whatsmeow.MediaType
@@ -4505,7 +4508,9 @@ func startRESTServerWithUDS(client *whatsmeow.Client, messageStore *MessageStore
 			ID: req.MessageID,
 		}
 		historyMsg := client.BuildHistorySyncRequest(lastKnown, count)
-		_, err = client.SendPeerMessage(context.Background(), historyMsg)
+		iqCtx, iqCancel := requestIQContext(r, iqReadTimeout())
+		_, err = client.SendPeerMessage(iqCtx, historyMsg)
+		iqCancel()
 		w.Header().Set("Content-Type", "application/json")
 		if err != nil {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -4974,8 +4979,14 @@ func runBridge() int {
 		client.Disconnect()
 		return 1
 	}
+	shutdownServer := func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_ = server.Shutdown(shutdownCtx)
+		shutdownCancel()
+		_ = server.Close()
+	}
 	defer client.RemoveEventHandler(handlerID)
-	defer server.Close()
+	defer shutdownServer()
 	defer removeUDSSocketFile(cfg.udsPath)
 
 	if err := writeRuntimeFileWithUDS(cfg.runtimeFile, server.Addr, cfg.storeDir, cfg.udsPath); err != nil {
@@ -5007,9 +5018,9 @@ func runBridge() int {
 		client.Disconnect()
 		return 0
 	case reason := <-fatalExit:
-		logger.Errorf("Exiting for supervised restart: %s", reason)
+		logger.Errorf("Exiting without supervisor restart (%s); re-pair or ensure single bridge instance before restarting.", reason)
 		client.Disconnect()
-		return 3
+		return 0
 	case err := <-serverExit:
 		logger.Errorf("The loopback REST API stopped: %v", err)
 		client.Disconnect()
